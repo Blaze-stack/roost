@@ -1,0 +1,30 @@
+# Roost server
+
+Self-hosted LAN backend for a VicoHome bird-feeder camera, with a built-in
+bird identification visit log. It does not contact the VicoHome cloud.
+
+See the repository [README](../README.md) for the full overview, and
+[docs/BIRD_ID.md](../docs/BIRD_ID.md) for the visit log and classifier backends.
+
+## Run
+
+```bash
+ROOST_DATA_DIR=./data ROOST_CONFIG=./config.yaml python3 server.py
+python3 -m unittest discover -s tests -v
+```
+
+## Docker
+
+From the repository root:
+
+```bash
+docker compose up -d --build
+```
+
+The data volume holds `roost.sqlite3`, snapshots, clips, settings, and shares.
+
+## Optional legacy bridge
+
+`unsubscribird.py` can read status from an existing un-subscribird instance.
+It is unused unless `unsubscribird_url` is set, and forwarding stays off by
+default. Roost's own visit database does not depend on it.

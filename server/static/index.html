@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Roost</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true">R</span>
+    <div>
+      <h1>Roost</h1>
+      <p>Local VicoHome camera hub and bird visit log</p>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab on" data-tab="live">Live &amp; Camera</button>
+    <button class="tab" data-tab="birds">Bird Visits &amp; Species</button>
+    <button class="tab" data-tab="controls">Camera Controls</button>
+    <button class="tab" data-tab="sharing">Sharing &amp; Integrations</button>
+  </nav>
+</header>
+<main>
+  <section id="live" class="panel on"></section>
+  <section id="birds" class="panel"></section>
+  <section id="controls" class="panel"></section>
+  <section id="sharing" class="panel"></section>
+</main>
+<dialog id="review">
+  <form method="dialog" id="review-form">
+    <h2>Review visit</h2>
+    <p id="review-meta" class="muted"></p>
+    <img id="review-img" alt="Visit snapshot">
+    <label>Species
+      <input id="review-species" list="species-list" placeholder="Species name">
+    </label>
+    <datalist id="species-list"></datalist>
+    <label>Notes
+      <textarea id="review-notes" rows="3"></textarea>
+    </label>
+    <div class="row">
+      <button value="save" class="primary">Save correction</button>
+      <button value="verify" class="primary">Verify</button>
+      <button value="empty">Mark empty</button>
+      <button value="cancel">Close</button>
+    </div>
+  </form>
+</dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>

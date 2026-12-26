@@ -1,0 +1,12 @@
+FROM python:3.13-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY server.py native_features.py unsubscribird.py bird_id.py db.py config.yaml /app/
+COPY static /app/static
+ENV ROOST_CONFIG=/app/config.yaml
+ENV VICO_CONFIG=/app/config.yaml
+ENV ROOST_DATA_DIR=/data
+ENV VICO_DATA_DIR=/data
+EXPOSE 8787
+VOLUME ["/data"]
+CMD ["python3", "/app/server.py"]

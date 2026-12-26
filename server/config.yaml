@@ -1,0 +1,42 @@
+http_host: 0.0.0.0
+http_port: 8787
+data_dir: /data
+camera_name: birdfeeder
+# Pull this URL when the camera RTSP server is reachable, for example:
+# camera_rtsp_url: rtsp://192.168.1.50/MainStream
+camera_rtsp_url:
+enable_hls: false
+mqtt_host:
+mqtt_port: 1883
+mqtt_user:
+mqtt_password:
+mqtt_prefix: roost
+discovery_prefix: homeassistant
+public_base_url:
+admin_token:
+device_token:
+timezone: UTC
+
+# Built-in bird identification. auto uses the first installed backend.
+# pending keeps every visit for manual review.
+bird_backend: auto
+bird_model_path:
+bird_labels_path:
+bird_hf_model:
+bird_openai_base_url:
+bird_openai_api_key:
+bird_openai_model:
+bird_visit_window: 120
+
+# Optional read-only MQTT shadow listener. Off by default.
+shadow_mqtt_enabled: false
+shadow_mqtt_topic:
+
+# Optional legacy read-only bridge to an existing un-subscribird instance.
+# Leave unset. Roost keeps its own visit database.
+unsubscribird_url:
+unsubscribird_public_url:
+unsubscribird_bridge_topic: vicohome_mqtt
+unsubscribird_serial:
+unsubscribird_forward: false
+unsubscribird_clip_url:
