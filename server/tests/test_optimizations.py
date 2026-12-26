@@ -135,6 +135,24 @@ class AuthOffTests(ServerCase):
         self.assertFalse(info["auth_enabled"])
         self.assertTrue(info["authenticated"])
 
+    def test_other_sites_cannot_write_without_a_token(self):
+        share = {"name": "x", "role": "operator"}
+        for origin in ("https://evil.example", "null", self.base + "1"):
+            for path in ("/api/shares", "/api/shares?token=x", "/api/settings", "/api/ha/command", "/api/event"):
+                status, body, _ = call(self.base + path, "POST", share, {"Origin": origin})
+                self.assertEqual(status, 403, (origin, path))
+                self.assertIn(b"cross-origin", body)
+        self.assertEqual(self.state.shares, [])
+
+    def test_own_page_and_scripts_can_still_write_without_a_token(self):
+        for headers in ({}, {"Origin": self.base}):
+            self.assertEqual(call(self.base + "/api/shares", "POST", {"name": "x"}, headers)[0], 200)
+            self.assertEqual(call(self.base + "/api/event", "POST", {"event": "status"}, headers)[0], 200)
+
+    def test_public_base_url_allows_a_proxy_without_a_token(self):
+        self.state.cfg["public_base_url"] = "https://roost.example"
+        self.assertEqual(call(self.base + "/api/shares", "POST", {"name": "x"}, {"Origin": "https://roost.example"})[0], 200)
+
 
 class HttpTests(ServerCase):
     def test_versioned_assets_are_immutable(self):

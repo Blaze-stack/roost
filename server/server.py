@@ -1436,8 +1436,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _role(self) -> str | None:
         assert STATE is not None
+        if not STATE.auth_enabled():
+            # Everyone on the LAN is an admin here, so another web site open in a LAN
+            # browser would be too. Checked before the token, which means nothing yet.
+            return "admin" if self.command in ("GET", "HEAD") or self._same_origin() else None
         token = self._explicit_token()
-        if token or not STATE.auth_enabled():
+        if token:
             return STATE.role_for_token(token)
         if self.command not in ("GET", "HEAD") and not self._same_origin():
             return None
@@ -1493,8 +1497,10 @@ class Handler(BaseHTTPRequestHandler):
         role = self._role()
         order = {"viewer": 1, "operator": 2, "admin": 3}
         if role is None:
-            if self._cookie_role() and not self._explicit_token() and not self._same_origin():
-                self._json(403, {"error": "cross-origin request blocked; set public_base_url if Roost is behind a proxy"})
+            if not self._same_origin() and (
+                not STATE.auth_enabled() or (self._cookie_role() and not self._explicit_token())
+            ):
+                self._cross_origin()
             else:
                 self._json(401, {"error": "authentication required"})
             return None
@@ -1503,11 +1509,18 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return role
 
+    def _cross_origin(self) -> None:
+        self._json(403, {"error": "cross-origin request blocked; set public_base_url if Roost is behind a proxy"})
+
     def _device_ok(self) -> bool:
         assert STATE is not None
         expected = str(STATE.cfg.get("device_token") or "")
         if not expected:
-            return True
+            # Cameras and scripts send no Origin, so only browsers on other sites are refused.
+            if self._same_origin():
+                return True
+            self._cross_origin()
+            return False
         candidates = [self._token() or "", self.headers.get("X-Device-Token") or ""]
         for token in candidates:
             if token and _digest_eq(token, expected):
