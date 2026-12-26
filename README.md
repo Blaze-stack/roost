@@ -123,6 +123,8 @@ Roost does not need that bridge.
 | GET | `/api/birds/classifier` | Active classifier backend |
 | GET | `/api/birds/review` | Review queue of visits awaiting confirmation |
 | POST | `/api/birds/review/<id>/confirm`, `/empty`, `/reopen` | Confirm a species, mark empty, or send back to review |
+| GET | `/api/birds/review/groups` | Unreviewed visits per species at or above `min_confidence` |
+| POST | `/api/birds/review/bulk-confirm`, `/bulk-reopen` | Confirm all of one species at once, or undo that by visit id |
 | GET | `/api/birds/gallery` | Filterable visit gallery (species, status, date range, media) |
 | GET | `/api/birds/patterns` | Hourly and daily species patterns and trends |
 | GET | `/api/birds/dataset` | Dataset statistics |

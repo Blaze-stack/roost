@@ -556,7 +556,7 @@ class State:
         image = self._read_media(visit.get("snapshot_path"))
         if image is None:
             image = self._frame_from_clip(visit.get("clip_path"))
-        result = self.birds.identify(image)
+        result = self.birds_api.apply_thresholds(self.birds.identify(image))
         updated = self.db.set_identification(
             visit_id,
             species=result.get("species"),

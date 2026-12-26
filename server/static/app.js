@@ -1254,10 +1254,21 @@
     const top = list ? list.scrollTop : 0;
     setHtml($("#rv-pos"), '<button class="btn sm" data-rv="prev" type="button"' + (i === 0 ? " disabled" : "") + ">" + icon("chevLeft") + 'Previous</button><span class="muted small">' + (i + 1) + " of " + items.length + '</span><button class="btn sm" data-rv="next" type="button"' + (i >= items.length - 1 ? " disabled" : "") + ">Skip" + icon("chevRight") + "</button>");
     setHtml($("#rv-queue"), '<div class="card-title"><h3>Queue</h3><span class="pill warn">' + S.pending + " pending</span></div>" +
+      (items.some((q) => q.species && q.confidence != null) ? '<button class="btn sm soft bulk-open" data-rv="bulk" type="button">' + icon("check") + "Confirm several at once</button>" : "") +
       '<div class="queue-list">' + items.map((q, idx) => '<button class="queue-item' + (idx === i ? " on" : "") + '" data-rv-jump="' + idx + '" type="button">' +
         (q.snapshot_url ? imgHtml(q.snapshot_url, "thumb") : '<span class="thumb">' + icon("birds") + "</span>") +
         '<span class="qi-main"><strong>' + esc(q.species || "Unidentified") + "</strong><span>" + esc(fmtTime(q.time || q.ts)) + "</span></span></button>").join("") + "</div>");
     if (top) $(".queue-list").scrollTop = top;
+  }
+
+  /* The classifier's other ideas; tapping one fills in the species. */
+  function guessesHtml(v) {
+    const other = (v.suggested || []).filter((g) => g.species && g.species !== v.species);
+    if (!other.length) return "";
+    return '<div class="guesses"><span class="muted small">' + (v.species ? "Could also be" : "Best guesses") + "</span>" + other.map((g) => {
+      const c = pct(g.confidence);
+      return '<button class="btn sm" data-rv="guess" data-guess="' + esc(g.species) + '" type="button">' + esc(g.species) + (c != null ? " · " + c + "%" : "") + "</button>";
+    }).join("") + "</div>";
   }
 
   function reviewCardHtml(v) {
@@ -1270,6 +1281,7 @@
           '<div class="review-detect"><div class="grow"><div class="muted small">Detected species</div><h3>' + esc(v.species || "Unidentified") + "</h3></div>" +
             (conf != null ? '<span class="conf">Confidence<div class="bar-track"><i style="width:' + conf + '%"></i></div><b>' + conf + "%</b></span>" : "") + statusPill(v) + "</div>" +
           '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (v.camera ? " · " + esc(titleCase(v.camera)) : "") + "</div>" +
+          guessesHtml(v) +
           '<div class="form-grid"><label class="field">Correct species<input id="rv-species" list="species-list" placeholder="Start typing a species" value="' + esc(v.species || "") + '"></label>' +
           '<label class="field">Notes<input id="rv-notes" placeholder="Optional notes" value="' + esc(v.notes || "") + '"></label></div>' +
           '<div class="review-actions">' +
@@ -1279,6 +1291,54 @@
           "</div>" +
           '<p class="muted small kbd-hint"><kbd>C</kbd> confirm · <kbd>E</kbd> empty · <kbd>←</kbd> <kbd>→</kbd> move through the queue</p>' +
         "</div>";
+  }
+
+  /* Confirm every confident visit of one species in a single tap, with undo. */
+  function openBulkConfirm() {
+    let floor = 0.9, last = null, changed = false, load = 0;
+    const draw = async (el) => {
+      const mine = ++load;
+      const r = await api("/api/birds/review/groups?min_confidence=" + floor);
+      const box = $("#bulk-list", el);
+      if (!box || mine !== load) return;
+      if (!r.ok) { box.innerHTML = '<div class="empty">' + icon("info") + "<span>" + esc(r.error) + "</span></div>"; return; }
+      S.pending = r.data.pending_count;
+      box.innerHTML = (last ? '<div class="banner info bulk-done">' + icon("check") + '<div class="grow">Confirmed ' + last.ids.length + " × " + esc(last.species) + '</div><button class="btn sm" data-bulk-undo type="button">Undo</button></div>' : "") +
+        (r.data.groups.length ? r.data.groups.map((g, i) =>
+          '<div class="bulk-row"><span class="grow"><strong>' + esc(g.species) + "</strong><small>" + g.count + (g.count === 1 ? " visit" : " visits") + '</small></span><button class="btn sm primary" data-bulk="' + i + '" type="button" aria-label="Confirm ' + g.count + " " + esc(g.species) + '">Confirm ' + g.count + "</button></div>").join("")
+          : '<div class="empty">' + icon("birds") + "<span>No unreviewed birds at this confidence.</span></div>");
+      $$("[data-bulk]", box).forEach((b) => b.addEventListener("click", async () => {
+        const g = r.data.groups[Number(b.dataset.bulk)];
+        $$("button", box).forEach((x) => { x.disabled = true; });
+        const done = await api("/api/birds/review/bulk-confirm", { method: "POST", json: { species: g.species, min_confidence: floor, up_to_id: g.up_to_id } });
+        if (done.ok && done.data.ids.length) { last = { species: g.species, ids: done.data.ids }; changed = true; }
+        else if (!done.ok) toast("Not confirmed: " + done.error, true);
+        draw(el);
+      }));
+      const undo = $("[data-bulk-undo]", box);
+      if (undo) undo.addEventListener("click", async () => {
+        $$("button", box).forEach((x) => { x.disabled = true; });
+        const back = await api("/api/birds/review/bulk-reopen", { method: "POST", json: { ids: last.ids } });
+        if (back.ok) { toast(back.data.reopened + " sent back to review"); last = null; }
+        else toast("Could not undo: " + back.error, true);
+        draw(el);
+      });
+    };
+    openSheet({
+      title: "Confirm several at once",
+      body: '<p class="muted small">Only includes birds the classifier was at least this sure about:</p>' +
+        '<div class="seg bulk-floor" role="group" aria-label="Minimum confidence">' + [0.95, 0.9, 0.8, 0.7].map((f) => '<button data-floor="' + f + '" class="' + (f === floor ? "on" : "") + '" aria-pressed="' + (f === floor) + '" type="button">' + Math.round(f * 100) + "%</button>").join("") + "</div>" +
+        '<div id="bulk-list" aria-live="polite">' + skeletonCard(3) + "</div>",
+      onMount: (el) => {
+        $$("[data-floor]", el).forEach((b) => b.addEventListener("click", () => {
+          floor = Number(b.dataset.floor);
+          $$("[data-floor]", el).forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", String(x === b)); });
+          draw(el);
+        }));
+        draw(el);
+      },
+      onClose: () => { if (changed && showing("birds", "review")) renderReview($("#birds-body")); },
+    });
   }
 
   function stepReview(by) {
@@ -1514,6 +1574,9 @@
             '<label class="field">Model path<input name="model_path" value="' + esc(m.model_path) + '" placeholder="/data/models/birds.onnx"></label>' +
             '<label class="field">Vision endpoint URL<input name="vision_endpoint" value="' + esc(m.endpoint_url) + '" placeholder="http://vision-host:port/v1"></label>' +
             '<label class="field">Confidence threshold<input name="confidence_threshold" type="number" min="0" max="1" step="0.01" value="' + esc(m.confidence_threshold) + '" placeholder="0.50"></label>' +
+            '<p class="muted small">Guesses below this stay Unidentified and show up as suggestions in the Review Queue.</p>' +
+            '<label class="check"><input name="auto_verify_enabled" type="checkbox"' + (m.auto_verify_enabled ? " checked" : "") + "> Confirm very confident birds automatically</label>" +
+            '<label class="field">Confirm automatically at<input name="auto_verify_threshold" type="number" min="0" max="1" step="0.01" value="' + esc(m.auto_verify_threshold) + '" placeholder="0.90"></label>' +
             '<div class="row"><button class="btn primary" type="submit">Save classifier settings</button><span class="muted small" id="model-msg"></span></div>' +
           "</form></div>" +
         '<div class="card pad"><div class="card-title"><h3>Test Bird ID</h3></div>' +
@@ -1528,6 +1591,8 @@
       const fd = new FormData(e.target);
       const payload = { backend: fd.get("backend"), model_path: fd.get("model_path"), endpoint_url: fd.get("vision_endpoint") };
       if (fd.get("confidence_threshold") !== "") payload.confidence_threshold = Number(fd.get("confidence_threshold"));
+      if (fd.get("auto_verify_threshold") !== "") payload.auto_verify_threshold = Number(fd.get("auto_verify_threshold"));
+      payload.auto_verify_enabled = fd.get("auto_verify_enabled") != null;
       const r = await api("/api/birds/model", { method: "PUT", json: payload });
       const msg = $("#model-msg");
       toast(r.ok ? "Classifier settings saved" : r.error, !r.ok);
@@ -2225,6 +2290,8 @@
     if (t.dataset.rv != null) {
       const a = t.dataset.rv;
       if (a === "prev" || a === "next") stepReview(a === "next" ? 1 : -1);
+      else if (a === "bulk") openBulkConfirm();
+      else if (a === "guess") $("#rv-species").value = t.dataset.guess;
       else reviewAction(a);
       return;
     }

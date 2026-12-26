@@ -74,6 +74,16 @@ plus common feeder-bird suggestions for the correction box.
 `POST /api/birds/identify` runs the classifier on an uploaded image and returns
 the result without creating a visit.
 
+## Confidence and confirming in bulk
+
+A guess below the confidence threshold (0.50 by default) is not logged as a
+species. The visit stays Unidentified and the guess is offered as a suggestion.
+Automatic confirmation of very confident birds is off until you turn it on under
+Dataset & Model.
+
+In the Review Queue, **Confirm several at once** confirms every visit of one
+species at or above the confidence you pick. Undo is offered until you close it.
+
 ## Shadow listener
 
 `shadow_mqtt_enabled` is false by default. When enabled, Roost subscribes to

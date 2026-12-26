@@ -299,13 +299,14 @@ class VisitDB:
         with self.lock, self._connect() as conn:
             changed = conn.execute(
                 """UPDATE visits
-                   SET species = ?, confidence = ?, detections = ?, status = ?, backend = ?, updated = ?
+                   SET species = ?, confidence = ?, detections = ?, status = ?, verified = ?, backend = ?, updated = ?
                    WHERE id = ? AND verified = 0""",
                 (
                     species,
                     confidence,
                     json.dumps(detections or []),
                     status,
+                    1 if status == "verified" else 0,
                     backend or "",
                     time.time(),
                     int(visit_id),

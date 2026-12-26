@@ -517,6 +517,16 @@ button.kpi:hover { transform: translateY(-2px); }
 .conf .bar-track { width: 90px; }
 .review-actions { display: flex; gap: 10px; flex-wrap: wrap; }
 .review-actions .btn { flex: 1 1 140px; padding: 11px 14px; }
+.guesses { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bulk-open { width: 100%; margin-bottom: 12px; }
+.bulk-floor { margin: 10px 0 14px; justify-self: start; align-self: flex-start; }
+.bulk-row { display: flex; align-items: center; gap: 12px; padding: 11px 2px; border-bottom: 1px solid var(--line); }
+.bulk-row:last-child { border-bottom: 0; }
+.bulk-row .grow, .bulk-done .grow { flex: 1; min-width: 0; }
+.bulk-row small { display: block; color: var(--muted); font-size: 12.5px; }
+.bulk-done { align-items: center; }
+.check { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 550; }
+.check input { width: 18px; height: 18px; accent-color: var(--accent-fill); }
 .queue-list { display: flex; flex-direction: column; gap: 8px; max-height: 620px; overflow: auto; }
 .queue-item { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 12px; border: 1px solid transparent; background: none; text-align: left; color: var(--text); width: 100%; }
 .queue-item:hover { background: var(--surface-2); }

@@ -51,6 +51,7 @@ MODEL_FILE = "birds_model.json"
 BACKENDS = ["auto", "onnx", "tflite", "huggingface", "speciesnet", "openai", "pending"]
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
 DEFAULT_AUTO_VERIFY_THRESHOLD = 0.9
+MAX_BULK = 5000  # visits confirmed or reopened by one bulk request
 MAX_LIMIT = 500
 MAX_DAYS = 3660
 
@@ -279,6 +280,9 @@ class BirdsRouter:
 
         routes = {
             "/api/birds/review": {"GET": self.review},
+            "/api/birds/review/groups": {"GET": self.review_groups},
+            "/api/birds/review/bulk-confirm": {"POST": self.bulk_confirm},
+            "/api/birds/review/bulk-reopen": {"POST": self.bulk_reopen},
             "/api/birds/gallery": {"GET": self.gallery},
             "/api/birds/patterns": {"GET": self.patterns},
             "/api/birds/dataset": {"GET": self.dataset},
@@ -297,7 +301,7 @@ class BirdsRouter:
                 return self._method_not_allowed(sorted(routes[p]))
             if p == "/api/birds/identify":
                 return fn(body, content_type)
-            if p == "/api/birds/model" and method != "GET":
+            if method != "GET":
                 return fn(body)
             return fn(q)
 
@@ -442,6 +446,60 @@ class BirdsRouter:
         if visit is None:
             return error_response(404, "visit not found")
         return json_response(200, {"ok": True, "visit": visit, "pending_count": self._pending_count()})
+
+    def review_groups(self, q: dict) -> BirdsResponse:
+        """Unreviewed visits per species at or above a confidence, for confirming them together."""
+        raw = _q1(q, "min_confidence")
+        floor = _threshold(DEFAULT_AUTO_VERIFY_THRESHOLD if raw is None else raw, "min_confidence")
+        rows = self._rows(
+            """SELECT species, COUNT(*) AS count, MAX(id) AS up_to_id FROM visits
+               WHERE verified = 0 AND empty = 0 AND species IS NOT NULL AND species != '' AND confidence >= ?
+               GROUP BY species ORDER BY count DESC, species ASC""",
+            (floor,),
+        )
+        return json_response(200, {
+            "groups": rows, "min_confidence": floor, "pending_count": self._pending_count()})
+
+    def bulk_confirm(self, body) -> BirdsResponse:
+        """Confirm every unreviewed visit of one species at or above a confidence.
+
+        ``up_to_id`` limits it to visits that existed when the caller looked, so a
+        bird that lands meanwhile is not confirmed unseen. The model's confidence is kept.
+        """
+        data = _parse_json_body(body)
+        species = data.get("species")
+        if not isinstance(species, str) or not species.strip():
+            raise ValueError("species is required")
+        floor = _threshold(data.get("min_confidence"), "min_confidence")
+        up_to = data.get("up_to_id")
+        if isinstance(up_to, bool) or not isinstance(up_to, int):
+            raise ValueError("up_to_id must be a visit id")
+        with self.db.lock, self.db._connect() as conn:
+            ids = [r["id"] for r in conn.execute(
+                """SELECT id FROM visits WHERE verified = 0 AND empty = 0
+                   AND species = ? AND confidence >= ? AND id <= ? ORDER BY id DESC LIMIT ?""",
+                (species.strip(), floor, up_to, MAX_BULK),
+            )]
+            now = time.time()
+            conn.executemany("UPDATE visits SET verified = 1, status = 'verified', updated = ? WHERE id = ?",
+                             [(now, i) for i in ids])
+        return json_response(200, {
+            "ok": True, "confirmed": len(ids), "ids": ids, "pending_count": self._pending_count()})
+
+    def bulk_reopen(self, body) -> BirdsResponse:
+        """Undo a bulk confirm: send those visits back to the review queue."""
+        ids = _parse_json_body(body).get("ids")
+        if not isinstance(ids, list) or not ids or len(ids) > MAX_BULK or not all(type(i) is int for i in ids):
+            raise ValueError("ids must be a list of 1 to %d visit ids" % MAX_BULK)
+        with self.db.lock, self.db._connect() as conn:
+            now = time.time()
+            reopened = conn.executemany(
+                """UPDATE visits SET verified = 0, updated = ?,
+                          status = CASE WHEN COALESCE(species, '') = '' THEN 'pending' ELSE 'identified' END
+                   WHERE id = ? AND verified = 1 AND empty = 0""",
+                [(now, i) for i in ids],
+            ).rowcount
+        return json_response(200, {"ok": True, "reopened": reopened, "pending_count": self._pending_count()})
 
     def mark_empty(self, visit_id: int, body) -> BirdsResponse:
         data = _parse_json_body(body)
@@ -796,6 +854,7 @@ class BirdsRouter:
             "endpoint_key_set": bool(self._cfg_get("bird_openai_api_key", "")),
             "confidence_threshold": float(self._saved.get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD)),
             "auto_verify_threshold": float(self._saved.get("auto_verify_threshold", DEFAULT_AUTO_VERIFY_THRESHOLD)),
+            "auto_verify_enabled": self._saved.get("auto_verify_enabled") is True,
             "status": status,
             "supports": supports,
             "available": list(status.get("available") or ["pending"]),
@@ -803,12 +862,31 @@ class BirdsRouter:
             "persisted": self.model_path_file.is_file(),
         }
 
+    def apply_thresholds(self, result: dict) -> dict:
+        """Apply the saved thresholds to a classifier result.
+
+        A weak guess is not logged as a species; it stays in ``detections`` as a
+        suggestion for the reviewer. A strong one is verified only if that was turned on.
+        """
+        confidence = _as_float(result.get("confidence"))
+        if not result.get("species") or confidence is None:
+            return result
+        with self.lock:
+            low = float(self._saved.get("confidence_threshold", DEFAULT_CONFIDENCE_THRESHOLD))
+            high = float(self._saved.get("auto_verify_threshold", DEFAULT_AUTO_VERIFY_THRESHOLD))
+            auto = self._saved.get("auto_verify_enabled") is True
+        if confidence < low:
+            return {**result, "species": None, "confidence": None, "status": "pending"}
+        if auto and confidence >= high:
+            return {**result, "status": "verified"}
+        return result
+
     def model_get(self, q: dict | None = None) -> BirdsResponse:
         with self.lock:
             return json_response(200, self.model_info())
 
     _MODEL_KEYS = {"backend", "model_path", "labels_path", "hf_model", "endpoint_url", "endpoint_model",
-                   "confidence_threshold", "auto_verify_threshold"}
+                   "confidence_threshold", "auto_verify_threshold", "auto_verify_enabled"}
 
     def model_put(self, body) -> BirdsResponse:
         data = _parse_json_body(body)
@@ -831,6 +909,10 @@ class BirdsRouter:
         for key in ("confidence_threshold", "auto_verify_threshold"):
             if key in data:
                 updates[key] = _threshold(data.get(key), key)
+        if "auto_verify_enabled" in data:
+            if not isinstance(data["auto_verify_enabled"], bool):
+                raise ValueError("auto_verify_enabled must be true or false")
+            updates["auto_verify_enabled"] = data["auto_verify_enabled"]
         unknown = set(data) - self._MODEL_KEYS
         if unknown:
             raise ValueError("unknown model setting: " + ", ".join(sorted(unknown)))
