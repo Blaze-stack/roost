@@ -1,0 +1,47 @@
+# Vendor firmware and extracted vendor binaries must never be committed.
+*.fw
+*.fw.json
+*.fw.md5
+*.bin
+*.lzo
+*.fot
+*.img
+*.apk
+*.dex
+*.jar
+ota/
+unpacked*/
+work/
+build/
+out/
+firmware/overlay/system/local/dropbear
+firmware/overlay/system/local/dropbearkey
+firmware/overlay/system/local/local.conf
+bin/
+
+# Credentials and runtime state
+.env
+*.env
+!.env.example
+.vicohome-token.json
+devices.json
+otalist.json
+selectsingledevice.json
+otadetail.json
+otastatus.json
+data/
+*.sqlite
+*.db
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+*.sqlite3

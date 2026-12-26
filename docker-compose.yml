@@ -1,0 +1,16 @@
+services:
+  roost:
+    build: ./server
+    container_name: roost
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    # Copy .env.example to .env if you want environment overrides.
+    environment:
+      ROOST_CONFIG: /app/config.yaml
+      ROOST_DATA_DIR: /data
+    volumes:
+      - roost-data:/data
+
+volumes:
+  roost-data:
