@@ -768,13 +768,18 @@
       "</div>";
   }
 
+  /* Whether Roost can really drive the camera. Until it can, saved settings are only a
+     wish list, so controls that promise an immediate effect stay disabled. */
+  function controlReady() { return S.applied === true; }
+
   function camQuickHtml() {
-    const quick = (action, ico, label, title, on) =>
-      '<button class="quick" data-action="' + action + '" type="button" title="' + title + '"' + (on == null ? "" : ' aria-pressed="' + on + '"') + '><span class="q-ico">' + icon(ico) + "</span><span>" + label + "</span></button>";
+    const ready = controlReady();
+    const quick = (action, ico, label, title, on, needsCamera) =>
+      '<button class="quick" data-action="' + action + '" type="button" title="' + title + (needsCamera && !ready ? " (camera control not connected)" : "") + '"' + (needsCamera && !ready ? " disabled" : on == null ? "" : ' aria-pressed="' + on + '"') + '><span class="q-ico">' + icon(ico) + "</span><span>" + label + "</span></button>";
     return quick("sound", S.muted ? "mute" : "sound", "Sound", "Live sound", !S.muted) +
-      quick("light", "bulb", "Light", "White light", Number(setting("image", "whiteLight", 0)) === 1) +
-      quick("magicpix", "magic", "MagicPix", "Low-light night vision", Number(setting("image", "nightVisionMode", 0)) === 1) +
-      quick("alarm", "alarm", "Alarm", "Sound the audible alarm") +
+      quick("light", "bulb", "Light", "White light", Number(setting("image", "whiteLight", 0)) === 1, true) +
+      quick("magicpix", "magic", "MagicPix", "Low-light night vision", Number(setting("image", "nightVisionMode", 0)) === 1, true) +
+      quick("alarm", "alarm", "Alarm", "Sound the audible alarm", null, true) +
       quick("more", "more", "More", "More actions");
   }
 
@@ -782,6 +787,9 @@
     setHtml($("#cam-head"), camHeadHtml());
     setHtml($("#cam-quick"), camQuickHtml());
     setHtml($("#stage-state"), liveStatePill());
+    const talk = $("#talk-btn"), note = $("#cam-note");
+    if (talk) talk.disabled = !controlReady();
+    if (note) note.hidden = S.applied !== false;
   }
 
   function cameraCardHtml() {
@@ -802,6 +810,7 @@
         "</div>" +
       "</div>" +
       '<div class="quick-row" id="cam-quick"></div>' +
+      '<p class="cam-note" id="cam-note" hidden>' + icon("info") + "<span>Camera control isn't connected yet, so Light, MagicPix, Alarm and talk are off.</span></p>" +
       '<div class="talk">' +
         '<button class="talk-btn" id="talk-btn" type="button" aria-label="Press to speak">' + icon("mic") + "</button>" +
         '<div class="talk-label" id="talk-label">Press to speak</div>' +
@@ -1037,7 +1046,7 @@
     openSheet({
       title: "More",
       body:
-        '<button class="menu-item" data-more="sleep" type="button">' + icon("moonSleep") + "<span>Sleep Now<small>Ask the camera to enter its sleep mode</small></span></button>" +
+        '<button class="menu-item" data-more="sleep" type="button"' + (controlReady() ? "" : " disabled") + ">" + icon("moonSleep") + "<span>Sleep Now<small>" + (controlReady() ? "Ask the camera to enter its sleep mode" : "Camera control isn't connected yet") + "</small></span></button>" +
         '<button class="menu-item" data-more="refresh" type="button">' + icon("refresh") + "<span>Refresh<small>Reload status and latest snapshot</small></span></button>" +
         '<button class="menu-item" data-more="settings" type="button">' + icon("gear") + "<span>Camera Settings</span></button>",
       onMount: (el) => {

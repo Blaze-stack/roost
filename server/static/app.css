@@ -401,6 +401,11 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .quick .q-ico svg { width: 24px; height: 24px; }
 .quick[aria-pressed="true"] .q-ico { background: var(--accent-soft); color: var(--accent-ink); border-color: transparent; }
 
+.quick:disabled, .talk-btn:disabled, .menu-item:disabled { opacity: .45; cursor: not-allowed; }
+.quick:disabled .q-ico, .talk-btn:disabled { transform: none; }
+.cam-note { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 12px; color: var(--text-2); font-size: 13px; }
+.cam-note svg { width: 17px; height: 17px; flex: none; color: var(--muted); }
+
 .talk { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 14px 0 2px; }
 .talk-btn {
   width: 84px; height: 84px; border-radius: 50%; border: 0; background: var(--surface-2);
