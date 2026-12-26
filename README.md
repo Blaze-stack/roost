@@ -102,6 +102,13 @@ The optional legacy bridge to an external un-subscribird instance is off unless
 you set `unsubscribird_url`, and forwarding stays off unless you enable it.
 Roost does not need that bridge.
 
+## Remote access
+
+To use Roost away from home, point a tunnel such as Cloudflare Tunnel at port 8787,
+then open **User > Remote Access**, enter the tunnel's `https://` address and choose a
+password. Remote access is off by default and cannot be turned on without a password.
+See [SECURITY.md](SECURITY.md).
+
 ## API
 
 | Method | Path | Description |
@@ -137,6 +144,7 @@ Roost does not need that bridge.
 | GET | `/api/ha/discovery` | Enhanced MQTT discovery payloads |
 | GET | `/snapshot/latest.jpg` | Latest snapshot (alias used by the HA camera entity) |
 | GET | `/api/version` | Server version |
+| GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
 | GET / POST | `/api/shares` | List or create viewer/operator share links |
 | POST | `/api/shares/<id>/revoke` | Revoke a share link |
 | POST | `/api/discovery` | Republish Home Assistant MQTT discovery |

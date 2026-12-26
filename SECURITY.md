@@ -27,8 +27,15 @@ steps to reproduce. Do not include real credentials, tokens, or camera serials.
   require a token.
 - Share links carry their token in the URL. Revoke links you no longer need with
   `POST /api/shares/<id>/revoke`.
-- Do not expose the server, RTSP, or telnet directly to the internet. Use a VPN
-  such as WireGuard if you need remote access.
+- **Remote access** is off until you turn it on under User > Remote Access, and it
+  cannot be on without a password. Use it with an outbound tunnel such as Cloudflare
+  Tunnel. Do not forward a router port to Roost, and never expose RTSP or telnet.
+  - The password is stored as a scrypt hash in `remote.json`. Delete that file and
+    restart Roost to reset a forgotten one.
+  - After 10 wrong passwords in 10 minutes, an address has to wait.
+  - Camera uploads through the tunnel need `device_token` or a signed-in operator.
+  - Traffic from a Cloudflare tunnel is refused while there is no password. Other
+    tunnels cannot be recognised until their address is saved, so set a password first.
 - The zero-flash SD card option `telnet=1` starts an unauthenticated root telnet
   service on the camera. Disable it when you are done inspecting.
 - The optional Dropbear SSH server is built with password authentication disabled.

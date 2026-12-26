@@ -59,6 +59,8 @@ SESSION_COOKIE = "roost_session"
 SHARE_COOKIE = "vico_token"
 SESSION_SECONDS = 30 * 24 * 3600
 MAX_SESSIONS = 200
+MAX_FAILURES = 10  # wrong passwords from one address before it has to wait
+FAILURE_WINDOW = 10 * 60  # seconds
 
 DEFAULTS = {
     "http_host": "0.0.0.0",
@@ -364,6 +366,11 @@ class State:
                     self.shares = loaded
             except Exception:
                 pass
+        self.remote_path = self.data / "remote.json"
+        self.remote = self._load_remote()
+        self._password_seen = ""
+        self._password_lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
         self.sessions_path = self.data / "sessions.json"
         self.sessions: dict[str, dict] = self._load_sessions()
         self._latest_snapshot: tuple[int, Path | None] | None = None
@@ -858,19 +865,113 @@ class State:
             total = free = None
         return {**used, "total": total, "free": free}
 
+    # ---- remote access -------------------------------------------------------
+    # remote.json: {"enabled": bool, "url": "https://...", "password": "scrypt$..."}.
+    # Remote access can only be on while sign-in is, so a tunnel never serves an open hub.
+
+    def _load_remote(self) -> dict:
+        try:
+            saved = json.loads(self.remote_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            # Fail closed: a password may have been set, so don't quietly open the hub.
+            raise SystemExit(f"roost: remote.json is unreadable ({exc}). Fix it, or delete it to reset the password.")
+        if not isinstance(saved, dict):
+            raise SystemExit("roost: remote.json is damaged. Delete it to reset the password.")
+        return saved
+
+    def remote_info(self) -> dict:
+        return {
+            "enabled": self.remote.get("enabled") is True and self.auth_enabled(),
+            "never_set": self.remote.get("enabled") is None,
+            "url": str(self.remote.get("url") or ""),
+            "auth": "config" if self.cfg.get("admin_token") else "password" if self.remote.get("password") else None,
+            "device_token_set": bool(self.cfg.get("device_token")),
+        }
+
+    def update_remote(self, data: dict) -> None:
+        """Apply {enabled, url, password, remove_password}; raises ValueError if it would be unsafe."""
+        if not isinstance(data, dict):
+            raise ValueError("remote settings must be an object")
+        unknown = set(data) - {"enabled", "url", "password", "remove_password"}
+        if unknown:
+            raise ValueError("unknown remote setting: " + ", ".join(sorted(unknown)))
+        with self._password_lock:
+            new = dict(self.remote)
+            if "url" in data:
+                new["url"] = _remote_url(data["url"])
+            if "enabled" in data:
+                if not isinstance(data["enabled"], bool):
+                    raise ValueError("enabled must be true or false")
+                new["enabled"] = data["enabled"]
+            if data.get("password") is not None:
+                password = data["password"]
+                if self.cfg.get("admin_token"):
+                    raise ValueError("sign-in already uses admin_token from the server configuration")
+                if not isinstance(password, str) or password != password.strip() or not 12 <= len(password) <= 200:
+                    raise ValueError("the password must be 12 to 200 characters, with no spaces at the ends")
+                new["password"] = _hash_password(password)
+            if data.get("remove_password") is True:
+                new.pop("password", None)
+            if new.get("enabled"):
+                if not new.get("url"):
+                    raise ValueError("enter the https address your tunnel uses")
+                if not (self.cfg.get("admin_token") or new.get("password")):
+                    raise ValueError("remote access needs a password")
+            tmp = self.remote_path.with_name("remote.json.tmp")
+            tmp.unlink(missing_ok=True)
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+                json.dump(new, fh, indent=2)
+            os.replace(tmp, self.remote_path)
+            self.remote = new
+            self._password_seen = ""
+
+    def _admin_secret(self) -> str:
+        """What proves an admin: the configured token, or the hash of the password set in the UI."""
+        return str(self.cfg.get("admin_token") or self.remote.get("password") or "")
+
+    def _is_admin_token(self, token: str) -> bool:
+        configured = str(self.cfg.get("admin_token") or "")
+        if configured:
+            return _digest_eq(token, configured)
+        stored = str(self.remote.get("password") or "")
+        if not stored:
+            return False
+        seen = _keyed_hash(stored, token)
+        if self._password_seen and hmac.compare_digest(seen, self._password_seen):
+            return True  # scrypt is slow on purpose; integrations send the password every time
+        with self._password_lock:
+            if not _check_password(token, stored):
+                return False
+            self._password_seen = seen
+        return True
+
+    def too_many_failures(self, client: str) -> bool:
+        with self.lock:
+            recent = [t for t in self._failures.get(client, ()) if t > time.monotonic() - FAILURE_WINDOW]
+            return len(recent) >= MAX_FAILURES
+
+    def note_failure(self, client: str) -> None:
+        now = time.monotonic()
+        with self.lock:
+            if len(self._failures) >= 1000:
+                self._failures = {k: v for k, v in self._failures.items() if v[-1] > now - FAILURE_WINDOW}
+            recent = [t for t in self._failures.get(client, ()) if t > now - FAILURE_WINDOW]
+            self._failures[client] = (recent + [now])[-MAX_FAILURES:]
+
     def auth_enabled(self) -> bool:
-        return bool(self.cfg.get("admin_token"))
+        return bool(self._admin_secret())
 
     def role_for_token(self, token: str | None) -> str | None:
         if not self.auth_enabled():
             return "admin"
         if not token:
             return None
-        admin = str(self.cfg.get("admin_token") or "")
-        if admin and _digest_eq(token, admin):
-            return "admin"
         share = self.share_for_token(token)
-        return (share.get("role") or "viewer") if share else None
+        if share:
+            return share.get("role") or "viewer"
+        return "admin" if self._is_admin_token(token) else None
 
     def share_for_token(self, token: str) -> dict | None:
         """The active share link this token belongs to, whether or not auth is enabled."""
@@ -908,9 +1009,8 @@ class State:
         sid = secrets.token_urlsafe(32)
         now = int(time.time())
         record: dict = {"created": now, "expires": now + SESSION_SECONDS}
-        admin = str(self.cfg.get("admin_token") or "")
-        if admin and _digest_eq(token, admin):
-            record["admin"] = _keyed_hash(sid, admin)
+        if self._is_admin_token(token):
+            record["admin"] = _keyed_hash(sid, self._admin_secret())
         else:
             share = self.share_for_token(token)
             if share is None:
@@ -940,7 +1040,7 @@ class State:
                     if share.get("id") == share_id and _share_active(share):
                         return share.get("role") or "viewer"
                 return None
-        admin = str(self.cfg.get("admin_token") or "")
+        admin = self._admin_secret()
         if admin and hmac.compare_digest(str(record.get("admin", "")), _keyed_hash(sid, admin)):
             return "admin"
         return None
@@ -1216,6 +1316,38 @@ def _keyed_hash(key: str, text: str) -> str:
     return hmac.new(key.encode("utf-8"), text.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=2 ** 14, r=8, p=1)
+    return "scrypt$%s$%s" % (salt.hex(), digest.hex())
+
+
+def _check_password(password: str, stored: str) -> bool:
+    try:
+        _, salt, digest = stored.split("$")
+        found = hashlib.scrypt(password.encode("utf-8"), salt=bytes.fromhex(salt), n=2 ** 14, r=8, p=1)
+        return hmac.compare_digest(found, bytes.fromhex(digest))
+    except ValueError:
+        return False
+
+
+def _remote_url(value) -> str:
+    """An https origin such as https://roost.example.com, or "" to clear it."""
+    if not isinstance(value, str) or len(value) > 253:
+        raise ValueError("the address is not valid")
+    value = value.strip().rstrip("/")
+    if not value:
+        return ""
+    if "://" not in value:
+        value = "https://" + value
+    parts = urlparse(value)
+    if parts.scheme != "https":
+        raise ValueError("the address must start with https://")
+    if parts.path or parts.query or parts.fragment or not re.fullmatch(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?", parts.netloc):
+        raise ValueError("enter only the address, like https://roost.example.com")
+    return "https://" + parts.netloc.lower()
+
+
 def _share_active(share: dict) -> bool:
     if share.get("revoked"):
         return False
@@ -1425,6 +1557,26 @@ class Handler(BaseHTTPRequestHandler):
     def _token(self) -> str | None:
         return self._explicit_token() or self._cookie(SHARE_COOKIE)
 
+    def _tunnelled(self) -> bool:
+        """Whether this request came in through the tunnel. Cloudflare always adds Cf-* headers
+        and a visitor cannot remove them; other tunnels are recognised by the address used."""
+        assert STATE is not None
+        if self.headers.get("Cf-Ray") or self.headers.get("Cf-Connecting-Ip"):
+            return True
+        host = urlparse(str(STATE.remote.get("url") or "")).netloc
+        return bool(host) and (self.headers.get("Host") or "").lower() == host
+
+    def _client(self) -> str:
+        return (self._tunnelled() and self.headers.get("Cf-Connecting-Ip")) or self.client_address[0]
+
+    def _remote_blocked(self) -> bool:
+        """Refuse tunnel traffic when remote access is off or nothing would ask for a password."""
+        assert STATE is not None
+        if not self._tunnelled() or (STATE.auth_enabled() and STATE.remote.get("enabled") is not False):
+            return False
+        self._json(403, {"error": "Remote access to this Roost is off. Turn it on under User > Remote Access from your home network."})
+        return True
+
     def _same_origin(self) -> bool:
         """Whether a cookie may authorize this request.
 
@@ -1436,6 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
         if not origin:
             return True
         ours = {self.headers.get("Host"), self.headers.get("X-Forwarded-Host"),
+                urlparse(str(STATE.remote.get("url") or "")).netloc if STATE.remote.get("enabled") else "",
                 urlparse(str(STATE.cfg.get("public_base_url") or "")).netloc,
                 urlparse(str(STATE.ha.ha_config().get("public_base_url") or "")).netloc}
         return urlparse(origin).netloc.lower() in {host.lower() for host in ours if host}
@@ -1453,7 +1606,14 @@ class Handler(BaseHTTPRequestHandler):
             return "admin" if self.command in ("GET", "HEAD") or self._same_origin() else None
         token = self._explicit_token()
         if token:
-            return STATE.role_for_token(token)
+            if not self._tunnelled():
+                return STATE.role_for_token(token)
+            if STATE.too_many_failures(self._client()):
+                return None
+            role = STATE.role_for_token(token)
+            if role is None:
+                STATE.note_failure(self._client())
+            return role
         if self.command not in ("GET", "HEAD") and not self._same_origin():
             return None
         return self._cookie_role()
@@ -1481,8 +1641,13 @@ class Handler(BaseHTTPRequestHandler):
         if not STATE.auth_enabled():
             self._json(200, {"ok": True, **self._session_info()})
             return
+        if STATE.too_many_failures(self._client()):
+            self._json(429, {"error": "Too many wrong passwords. Wait 10 minutes and try again."},
+                       {"Retry-After": str(FAILURE_WINDOW)})
+            return
         sid = STATE.create_session(token or "")
         if sid is None:
+            STATE.note_failure(self._client())
             self._json(401, {"error": "invalid token"})
             return
         STATE.end_session(self._cookie(SESSION_COOKIE))
@@ -1527,6 +1692,9 @@ class Handler(BaseHTTPRequestHandler):
         assert STATE is not None
         expected = str(STATE.cfg.get("device_token") or "")
         if not expected:
+            if self._tunnelled() and self._role() not in ("operator", "admin"):
+                self._json(401, {"error": "uploads through the tunnel need device_token or a signed-in operator"})
+                return False
             # Cameras and scripts send no Origin, so only browsers on other sites are refused.
             if self._same_origin():
                 return True
@@ -1597,12 +1765,16 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_HEAD(self):
+        if self._remote_blocked():
+            return
         if self._route_modules("HEAD"):
             return
         self.do_GET()
 
     def do_GET(self):
         assert STATE is not None
+        if self._remote_blocked():
+            return
         path = urlparse(self.path).path
         if self._route_modules("GET"):
             return
@@ -1775,23 +1947,36 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/shares":
             if self._require("admin") is None:
                 return
-            self._json(200, {"shares": STATE.list_shares(), "auth_enabled": STATE.auth_enabled()})
+            remote = STATE.remote_info()
+            self._json(200, {"shares": STATE.list_shares(), "auth_enabled": STATE.auth_enabled(),
+                             "remote_url": remote["url"] if remote["enabled"] else ""})
+            return
+        if path == "/api/remote":
+            if self._require("admin") is None:
+                return
+            self._json(200, {**STATE.remote_info(), "via_tunnel": self._tunnelled()})
             return
         self._json(404, {"error": "not found"})
 
 
     def do_PUT(self):
+        if self._remote_blocked():
+            return
         if self._route_modules("PUT"):
             return
         self.do_POST()
 
     def do_PATCH(self):
+        if self._remote_blocked():
+            return
         if self._route_modules("PATCH"):
             return
         self._json(404, {"error": "not found"})
 
     def do_DELETE(self):
         assert STATE is not None
+        if self._remote_blocked():
+            return
         path = urlparse(self.path).path
         if path == "/api/auth/session":
             self._logout()
@@ -1809,6 +1994,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         assert STATE is not None
+        if self._remote_blocked():
+            return
         path = urlparse(self.path).path
         if self._route_modules("POST"):
             return
@@ -1879,6 +2066,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": str(exc)})
                 return
             self._json(200, {"ok": True, "settings": saved, "applied_to_camera": False})
+            return
+        if path == "/api/remote":
+            if self._require("admin") is None:
+                return
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+                STATE.update_remote(data)
+            except ValueError as exc:
+                self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
+                return
+            headers = None
+            if data.get("password"):
+                # A new password ends every admin session, so sign this browser straight back in.
+                sid = STATE.create_session(data["password"])
+                headers = {"Set-Cookie": self._set_cookie(SESSION_COOKIE, sid, SESSION_SECONDS)}
+            self._json(200, {"ok": True, **STATE.remote_info(), "via_tunnel": self._tunnelled()}, headers)
             return
         if path == "/api/shares":
             if self._require("admin") is None:

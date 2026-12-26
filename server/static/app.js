@@ -273,7 +273,7 @@
   /* Returns "" on success, otherwise a message to show. */
   async function signIn(token) {
     const r = await api("/api/auth/session", { method: "POST", json: { token }, anon: true });
-    if (!r.ok) return r.status === 401 ? "That token was not accepted." : (r.error || "Sign-in failed");
+    if (!r.ok) return r.status === 401 ? "That password or token was not accepted." : (r.error || "Sign-in failed");
     setAuth(r.data);
     const check = await api("/api/auth/session", { anon: true });
     if (!S.auth.enabled || (check.ok && check.data && check.data.session)) store.del("token");
@@ -299,8 +299,8 @@
   function renderSignIn() {
     if ($("#signin")) return; // already showing; don't discard what was typed
     $("#view").innerHTML = '<form class="card signin" id="signin"><span class="brand-mark">' + LOGO + "</span>" +
-      '<div><h2>Sign in to Roost</h2><p class="muted">Enter the server\'s access token or a share token.</p></div>' +
-      '<label class="field">Access token<input id="signin-token" type="password" autocomplete="current-password" required></label>' +
+      '<div><h2>Sign in to Roost</h2><p class="muted">Enter your Roost password, access token, or a share token.</p></div>' +
+      '<label class="field">Password or token<input id="signin-token" type="password" autocomplete="current-password" required></label>' +
       '<p class="form-error" id="signin-error" role="alert" hidden></p>' +
       '<button class="btn primary" type="submit">Sign in</button></form>';
     $("#signin-token").focus();
@@ -1783,8 +1783,9 @@
         row("location", "pin", "Home &amp; Location", homeName()) +
       "</div>" +
       '<div class="list">' +
+        (!S.auth.enabled || S.auth.role === "admin" ? row("remote", "link", "Remote Access", "", "Use Roost away from home through your tunnel") : "") +
         (S.auth.enabled ? row("signout", "key", "Sign Out", "", "Signed in as " + esc(titleCase(S.auth.role || "viewer")))
-          : '<div class="list-row static"><span class="li-ico">' + icon("key") + '</span><span class="li-label">Sign-in<small>Set <code>admin_token</code> on the server to require a token</small></span><span class="li-value">Off</span></div>') +
+          : '<div class="list-row static"><span class="li-ico">' + icon("key") + '</span><span class="li-label">Sign-in<small>Set a password under Remote Access to require it</small></span><span class="li-value">Off</span></div>') +
         row("install", "wrench", "Installation Guide") +
         row("about", "about", "About Roost") +
       "</div>";
@@ -1797,8 +1798,56 @@
     if (a === "theme") return openAppearance();
     if (a === "location") return openLocation();
     if (a === "signout") return signOut();
+    if (a === "remote") return openRemote();
     if (a === "install") return openSheet({ title: "Installation Guide", body: sdGuideHtml(""), onMount: bindSdGuide });
     if (a === "about") return openAbout();
+  }
+
+  async function openRemote() {
+    const r = await api("/api/remote");
+    if (!r.ok) { toast(r.error, true); return; }
+    const m = r.data, hasAuth = !!m.auth;
+    openSheet({
+      title: "Remote Access",
+      body:
+        '<div class="banner info">' + icon("shield") + "<div>" + (m.enabled ? "On at <strong>" + esc(m.url) + "</strong>. Everyone has to sign in." : m.never_set && hasAuth ? "Not set up here yet. People who sign in can still come in through a tunnel; save with access off to block them." : "Off. Roost refuses visitors who come in through a Cloudflare tunnel.") + (m.via_tunnel ? " You are connected through the tunnel now." : "") + "</div></div>" +
+        '<form id="remote-form" class="stack" style="gap:14px">' +
+          '<label class="check"><input name="enabled" type="checkbox"' + (m.enabled ? " checked" : "") + "> Allow access from the internet</label>" +
+          '<label class="field">Your tunnel address<input name="url" value="' + esc(m.url) + '" placeholder="https://roost.example.com" inputmode="url" autocapitalize="none" autocomplete="off"></label>' +
+          (m.auth === "config"
+            ? '<p class="muted small">Sign-in uses <code>admin_token</code> from the server configuration.</p>'
+            : '<label class="field">' + (hasAuth ? "New password (leave empty to keep it)" : "Choose a password") + '<input name="password" type="password" minlength="12" maxlength="200" autocomplete="new-password" placeholder="At least 12 characters"></label>' +
+              '<p class="muted small">The password is needed at home too. Give Home Assistant the same one as its Roost access token.</p>') +
+          '<p class="form-error" id="remote-error" role="alert" hidden></p>' +
+          '<div class="row"><button class="btn primary" type="submit">Save</button>' + (m.auth === "password" && !m.enabled ? '<button class="btn" data-nopass type="button">Remove password</button>' : "") + "</div>" +
+        "</form>" +
+        "<details class=\"tunnel-help\"><summary>Set up the Cloudflare side</summary><ol class=\"steps\"><li>In Cloudflare Zero Trust, open <strong>Networks</strong>, then your tunnel.</li><li>Add a public hostname, such as <code>roost</code> on your domain.</li><li>Choose <strong>HTTP</strong> and enter Roost's home address with its port, such as <code>192.168.1.20:8787</code>.</li><li>Enter the new address above, turn access on and save.</li></ol><p class=\"muted small\">For a second lock, put Cloudflare Access in front of the hostname. Never publish the camera's own RTSP or telnet ports.</p></details>",
+      onMount: (el) => {
+        const save = async (json, btn) => {
+          const out = $("#remote-error", el);
+          btn.disabled = true;
+          const res = await api("/api/remote", { method: "PUT", json });
+          btn.disabled = false;
+          out.hidden = res.ok;
+          if (!res.ok) { out.textContent = res.error; return; }
+          store.del("token"); // the session cookie from this response replaces any older token
+          const who = await api("/api/auth/session");
+          if (who.ok) setAuth(who.data);
+          closeOverlay();
+          toast(res.data.enabled ? "Remote access is on" : "Saved");
+          if (S.route.tab === "user") renderUser();
+          if (signInNeeded()) render();
+        };
+        $("#remote-form", el).addEventListener("submit", (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target), json = { enabled: fd.get("enabled") != null, url: fd.get("url").trim() };
+          if (fd.get("password")) json.password = fd.get("password");
+          save(json, $("[type=submit]", el));
+        });
+        const drop = $("[data-nopass]", el);
+        if (drop) drop.addEventListener("click", () => save({ remove_password: true }, drop));
+      },
+    });
   }
 
   async function openDevices() {
@@ -1951,6 +2000,7 @@
     const body = $(".sheet-body", sheet);
     if (!body) return;
     const shares = r.ok ? asArray(r.data, ["shares"]) : [];
+    const remoteUrl = r.ok && r.data.remote_url; // links should work away from home when that is set up
     body.innerHTML =
       (r.ok ? "" : '<div class="banner">' + icon("info") + "<div>" + esc(r.status === 403 || r.status === 401 ? "Managing shares requires signing in with the admin token." : "Share list unavailable: " + (r.error || "")) + "</div></div>") +
       (created ? '<div class="banner info">' + icon("link") + '<div class="grow"><strong>Share link created — shown once.</strong><div class="code" style="margin-top:6px">' + esc(created) + '</div><button class="btn sm" data-copy-link type="button" style="margin-top:8px">' + icon("copy") + "Copy link</button></div></div>" : "") +
@@ -1971,7 +2021,7 @@
       const res = await api("/api/shares", { method: "POST", json: payload });
       if (!res.ok) { toast(res.error || "Could not create share", true); return; }
       const sh = (res.data && res.data.share) || {};
-      const link = sh.share_path ? location.origin + sh.share_path : (sh.url || "");
+      const link = sh.share_path ? (remoteUrl || location.origin) + sh.share_path : (sh.url || "");
       drawShare(sheet, link);
     });
     const cp = $("[data-copy-link]", body);

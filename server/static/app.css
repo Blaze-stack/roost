@@ -529,6 +529,8 @@ button.kpi:hover { transform: translateY(-2px); }
 .bulk-done { align-items: center; }
 .check { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 550; }
 .check input { width: 18px; height: 18px; accent-color: var(--accent-fill); }
+.tunnel-help summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.tunnel-help .steps { margin: 10px 0; }
 .queue-list { display: flex; flex-direction: column; gap: 8px; max-height: 620px; overflow: auto; }
 .queue-item { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 12px; border: 1px solid transparent; background: none; text-align: left; color: var(--text); width: 100%; }
 .queue-item:hover { background: var(--surface-2); }
