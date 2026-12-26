@@ -329,9 +329,6 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .promo .promo-go {
   margin-left: auto; display: flex; align-items: center; gap: 6px; border: 0; background: none; color: #fff; padding: 6px;
 }
-.promo .promo-go .badge {
-  min-width: 22px; height: 22px; border-radius: 11px; background: var(--danger-fill); font-size: 12px; font-weight: 700; display: grid; place-items: center; padding: 0 6px;
-}
 .promo .promo-go svg { width: 20px; height: 20px; }
 
 .home-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
@@ -355,10 +352,6 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .cam-actions { display: flex; align-items: center; gap: 2px; }
 .cam-actions .icon-btn { width: 38px; height: 38px; color: var(--text-2); }
 .cam-actions .icon-btn svg { width: 22px; height: 22px; }
-.badge-count {
-  position: absolute; top: -2px; right: -6px; background: var(--surface-3); color: var(--text-2);
-  border: 1.5px solid var(--text-2); border-radius: 9px; font-size: 10px; font-weight: 700; padding: 0 4px; line-height: 14px;
-}
 
 .stage {
   position: relative; aspect-ratio: 16 / 9; border-radius: 16px; overflow: hidden; background: #0b0f12;
@@ -369,6 +362,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   color: #9aa6ad; display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 13.5px; text-align: center; padding: 16px;
 }
 .stage .placeholder svg { width: 46px; height: 46px; opacity: .7; }
+/* Nothing to record, save or enlarge until there is a picture. */
+.stage .placeholder:not([hidden]) ~ .stage-tools { display: none; }
 .stage-state { position: absolute; top: 12px; left: 12px; }
 .live-pill {
   display: inline-flex; align-items: center; gap: 6px;
@@ -458,6 +453,12 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 14px; scrollbar-width: none; -webkit-overflow-scrolling: touch;
 }
 .subnav::-webkit-scrollbar { display: none; }
+.subnav.more-left, .subnav.more-right {
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade-l, 0px), #000 calc(100% - var(--fade-r, 0px)), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 var(--fade-l, 0px), #000 calc(100% - var(--fade-r, 0px)), transparent);
+}
+.subnav.more-left { --fade-l: 44px; }
+.subnav.more-right { --fade-r: 44px; }
 .subnav button {
   flex: none; border: 1px solid var(--line); background: var(--surface); color: var(--text-2);
   border-radius: 999px; padding: 8px 15px; font-size: 14px; font-weight: 600; display: inline-flex; align-items: center; gap: 7px;
@@ -588,6 +589,14 @@ table.data td.num { font-variant-numeric: tabular-nums; }
 .clip-card .cc-body .grow { min-width: 0; }
 .clip-card .cc-body strong { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .clip-card .cc-body small { color: var(--muted); font-size: 12.5px; }
+/* Phones: snapshots two across. Clips keep the full width their player controls need. */
+@media (max-width: 679px) {
+  .clip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .clip-card.is-clip { grid-column: 1 / -1; }
+  .clip-card:not(.is-clip) .cc-body { flex-direction: column; align-items: flex-start; gap: 6px; padding: 9px 11px 11px; }
+  .clip-card:not(.is-clip) .cc-body .grow { width: 100%; }
+  .clip-card:not(.is-clip) .cc-body > .pill:first-child { display: none; }
+}
 
 /* ---------- User ---------- */
 .profile { display: flex; align-items: center; gap: 16px; padding: 10px 4px 18px; }

@@ -752,8 +752,6 @@
   function camHeadHtml() {
     const st = cam();
     const pirOn = setting("pir", "pirSensor", true) !== false;
-    const events = (S.events || []).length;
-    const evBadge = events ? '<span class="badge-count">' + (events > 99 ? "99+" : events) + "</span>" : "";
     return '<div class="cam-avatar">' + FEEDER_SMALL + "</div>" +
       '<div class="cam-id"><div class="cam-title"><span class="cam-name">' + esc(cameraName()) + "</span>" + (S.status ? cameraPill() : "") + "</div>" +
         '<div class="cam-meta">' +
@@ -764,7 +762,7 @@
       '<div class="cam-actions">' +
         '<button class="icon-btn" data-action="share" type="button" aria-label="Share" title="Share">' + icon("share") + "</button>" +
         '<button class="icon-btn" data-action="camera-settings" type="button" aria-label="Camera settings" title="Camera settings">' + icon("gear") + "</button>" +
-        '<button class="icon-btn" data-action="library" type="button" aria-label="Events and library" title="Events &amp; Library">' + icon("mail") + evBadge + "</button>" +
+        '<button class="icon-btn" data-action="library" type="button" aria-label="Events and library" title="Events &amp; Library">' + icon("mail") + "</button>" +
       "</div>";
   }
 
@@ -799,7 +797,8 @@
     return '<section class="cam-card" aria-label="Camera">' +
       '<div class="cam-head" id="cam-head"></div>' +
       '<div class="stage" id="stage">' +
-        '<div class="placeholder" id="stage-ph">' + icon("camera") + "<span>Waiting for the first snapshot or stream</span></div>" +
+        '<div class="placeholder" id="stage-ph">' + icon("camera") + "<span>Waiting for the first snapshot or stream</span>" +
+          '<button class="btn sm" id="stage-setup" data-action="install-guide" type="button" hidden>Connect your camera</button></div>' +
         '<img id="stage-img" alt="Latest camera snapshot" decoding="async" hidden>' +
         '<video id="stage-video" playsinline muted autoplay hidden></video>' +
         '<div class="stage-state" id="stage-state"></div>' +
@@ -855,7 +854,7 @@
   function promoHtml() {
     return '<div class="promo-ico"><svg viewBox="0 0 24 24" aria-hidden="true">' + P.envelope + "</svg></div>" +
       "<div><h2>Your local feeder hub</h2><p>" + (S.pending ? S.pending + (S.pending === 1 ? " visit is" : " visits are") + " waiting for review" : "See what happened at home — all on your own network") + "</p></div>" +
-      '<button class="promo-go" data-go="birds/review" type="button" aria-label="Open review queue">' + (S.pending ? '<span class="badge">' + (S.pending > 99 ? "99+" : S.pending) + "</span>" : "") + icon("arrowRight") + "</button>";
+      '<button class="promo-go" data-go="birds/review" type="button" aria-label="Open review queue">' + icon("arrowRight") + "</button>";
   }
 
   let homeVisits = null; // null until the first load, which shows skeletons
@@ -950,6 +949,7 @@
     } else if (r.status === 404) {
       S.snapshotOk = false;
       img.hidden = true; ph.hidden = false;
+      $("#stage-setup").hidden = false;
     } // on any other failure keep showing the last picture
     paintCamera();
   }
@@ -1149,14 +1149,26 @@
       const on = S.route.sub === v.id;
       return '<button class="' + (on ? "on" : "") + '"' + (on ? ' aria-current="page"' : "") + ' data-go="birds/' + v.id + '" type="button">' + v.label + c + "</button>";
     }).join(""));
+    fadeBirdsNav();
+  }
+
+  /* Fade the edge that hides more tabs, so it is clear the row scrolls. */
+  function fadeBirdsNav() {
+    const nav = $("#birds-nav");
+    if (!nav) return;
+    nav.classList.toggle("more-left", nav.scrollLeft > 4);
+    nav.classList.toggle("more-right", nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 4);
   }
 
   async function renderBirds() {
     // Keep the sub-navigation in place when moving between Birds screens.
-    if (!$("#birds-body")) $("#view").innerHTML = '<nav class="subnav" id="birds-nav" aria-label="Birds sections"></nav><div id="birds-body"></div>';
+    if (!$("#birds-body")) {
+      $("#view").innerHTML = '<nav class="subnav" id="birds-nav" aria-label="Birds sections"></nav><div id="birds-body"></div>';
+      $("#birds-nav").addEventListener("scroll", fadeBirdsNav, { passive: true });
+    }
     paintBirdsNav();
     const current = $("#birds-nav .on");
-    if (current) current.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (current) current.scrollIntoView({ block: "nearest", inline: "center" }); // clear of the faded edges
     const body = $("#birds-body"), sub = S.route.sub;
     const counts = loadSummary().then(() => { renderNav(); paintBirdsNav(); });
     if (sub === "review") await renderReview(body);
@@ -1676,7 +1688,7 @@
   function libraryItem(it) {
     if (it.kind === "clip") {
       const c = it.c;
-      return '<div class="clip-card"><video src="' + esc(c.url) + '" controls preload="none" playsinline></video>' +
+      return '<div class="clip-card is-clip"><video src="' + esc(c.url) + '" controls preload="none" playsinline></video>' +
         '<div class="cc-body"><span class="pill accent">Clip</span><div class="grow"><strong>' + esc(c.file) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + (c.bytes ? " · " + bytes(c.bytes) : "") + "</small></div>" +
         '<a class="icon-btn" href="' + esc(c.url) + '" download aria-label="Download clip">' + icon("download") + "</a></div></div>";
     }
@@ -2235,6 +2247,7 @@
       paintCamera();
     }
     else if (a === "alarm") audibleAlarm();
+    else if (a === "install-guide") openSheet({ title: "Installation Guide", body: sdGuideHtml(""), onMount: bindSdGuide });
     else if (a === "magicpix") toggleImageSetting("nightVisionMode", "MagicPix (low-light night vision)");
     else if (a === "light") toggleImageSetting("whiteLight", "White light");
     else if (a === "gallery-more") loadGallery(true);
@@ -2249,6 +2262,7 @@
   if (sideTheme) sideTheme.addEventListener("click", toggleTheme);
 
   window.addEventListener("hashchange", onRoute);
+  window.addEventListener("resize", fadeBirdsNav);
   window.addEventListener("unhandledrejection", (e) => { e.preventDefault(); });
 
   // Arrow keys step through the lightbox and the review queue; C and E settle a review.
