@@ -282,6 +282,10 @@ def prepare_overlay(overlay: Path, dropbear: Path | None, work: Path) -> Path:
         shutil.copy2(example, local / "local.conf")
     if example.is_file():
         example.unlink()
+    agent = local / "local_agent.sh"
+    if agent.is_file():
+        # Keep the agent executable even if the checkout lost the mode bit.
+        agent.chmod(agent.stat().st_mode | 0o111)
     if dropbear is not None:
         if not dropbear.is_file():
             raise SystemExit(f"dropbear binary not found: {dropbear}")

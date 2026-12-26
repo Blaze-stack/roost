@@ -93,7 +93,8 @@ class UnsubTests(unittest.TestCase):
         with request.urlopen(self.base + "/", timeout=8) as resp:
             html = resp.read().decode()
         self.assertIn("Roost", html)
-        self.assertIn("Bird Visits", html)
+        self.assertIn('id="side-tabs"', html)
+        self.assertIn("/static/app.js", html)
         self.assertIn("Roost", html)
 
     def test_forward_disabled_does_not_publish(self):

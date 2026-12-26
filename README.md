@@ -17,13 +17,22 @@ is independent and starts empty.
   SD card recording, live audio and speaker volume, white light, night vision,
   mirror/flip, and resolution are represented in the local settings model.
   The firmware overlay only adds files; stock partitions stay untouched.
+- **VicoHome-style dashboard.** A responsive four-tab layout (Home, Birds,
+  Library, User) with light and dark themes, a live view, alerts, and a full
+  Camera Settings area for the native VicoHome options.
 - **Built-in Bird ID and visit log.** Snapshots, clips, and motion or bird
   events create visits in `roost.sqlite3`. Species can be corrected, verified,
   or marked empty from the dashboard.
+- **Full Birds hub.** Review Queue with one-click confirm, mark empty, and
+  reopen; a filterable Gallery; Patterns & Species charts by hour and day; and
+  Dataset & Model tools with CSV/JSON export and classifier settings.
 - **Zero-flash microSD RTSP.** A `hardware_test.conf` file on the camera's
   microSD card can start the stock RTSP server without flashing.
-- **Home Assistant MQTT discovery.** Optional discovery entities for motion,
-  battery, charging, solar, dormancy, SD card, and snapshots.
+- **Home Assistant integration.** A HACS-ready custom integration in
+  `custom_components/roost/` (camera, sensors, binary sensors, switches,
+  selects, and buttons) backed by the `/api/ha/*` REST API, optional
+  webhooks for bird visits, motion, and low battery, enhanced MQTT discovery,
+  and MQTT command topics. See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md).
 - **Revocable sharing links.** Viewer and operator links can be created and
   revoked. Only a hash of each share token is stored.
 
@@ -112,6 +121,20 @@ Roost does not need that bridge.
 | GET | `/api/birds/species` | Observed species and correction suggestions |
 | POST | `/api/birds/identify` | Identify an uploaded image without storing a visit |
 | GET | `/api/birds/classifier` | Active classifier backend |
+| GET | `/api/birds/review` | Review queue of visits awaiting confirmation |
+| POST | `/api/birds/review/<id>/confirm`, `/empty`, `/reopen` | Confirm a species, mark empty, or send back to review |
+| GET | `/api/birds/gallery` | Filterable visit gallery (species, status, date range, media) |
+| GET | `/api/birds/patterns` | Hourly and daily species patterns and trends |
+| GET | `/api/birds/dataset` | Dataset statistics |
+| GET | `/api/birds/dataset/export` | Download the labeled dataset as CSV or JSON |
+| GET / PUT | `/api/birds/model` | Read or update classifier backend and model settings |
+| GET | `/api/ha/state` | Consolidated Home Assistant coordinator payload |
+| GET / PUT | `/api/ha/config` | Home Assistant integration settings (secrets masked) |
+| POST | `/api/ha/command` | Switches, selects, and buttons (stored as desired settings) |
+| POST | `/api/ha/test-webhook` | Send a test event to the configured webhook |
+| GET | `/api/ha/discovery` | Enhanced MQTT discovery payloads |
+| GET | `/snapshot/latest.jpg` | Latest snapshot (alias used by the HA camera entity) |
+| GET | `/api/version` | Server version |
 | GET / POST | `/api/shares` | List or create viewer/operator share links |
 | POST | `/api/shares/<id>/revoke` | Revoke a share link |
 | POST | `/api/discovery` | Republish Home Assistant MQTT discovery |

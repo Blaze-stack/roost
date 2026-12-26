@@ -138,8 +138,10 @@ class BirdLogTests(unittest.TestCase):
         status, html = call(self.base + "/")
         self.assertEqual(status, 200)
         text = html.decode()
-        self.assertIn("Bird Visits", text)
-        self.assertIn("Camera Controls", text)
+        self.assertIn("Roost", text)
+        self.assertIn('id="side-tabs"', text)
+        self.assertIn('id="bottomnav"', text)
+        self.assertIn("/static/app.js", text)
         db = Path(self.tmp.name) / "roost.sqlite3"
         self.assertTrue(db.is_file())
 

@@ -31,6 +31,8 @@ from native_features import FEATURE_CATALOG, default_settings, merge_settings
 from db import VisitDB
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
+from birds_api import BirdsRouter, required_role as birds_required_role, send_response as send_birds_response
+from ha_api import SERVER_VERSION, HomeAssistantBridge
 
 DEFAULTS = {
     "http_host": "0.0.0.0",
@@ -275,7 +277,10 @@ class State:
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
         self.db = VisitDB(self.data / "roost.sqlite3", str(cfg.get("timezone") or "UTC"))
         self.birds = BirdIdentifier(cfg)
+        self.birds_api = BirdsRouter(self.db, self.birds, cfg, data_dir=self.data)
+        self.ha = HomeAssistantBridge(self, self.db, cfg, self.data)
         self.shadow = None
+        self.ha_commands = None
         self.hls_proc = None
         self.settings_path = self.data / "settings.json"
         self.shares_path = self.data / "shares.json"
@@ -403,6 +408,7 @@ class State:
                 self.status["motion"] = False
             snapshot = dict(self.status)
         self.publish_state()
+        self.ha_notify("event", event)
         return snapshot
 
 
@@ -450,7 +456,7 @@ class State:
         if image is None:
             image = self._frame_from_clip(visit.get("clip_path"))
         result = self.birds.identify(image)
-        return self.db.set_identification(
+        updated = self.db.set_identification(
             visit_id,
             species=result.get("species"),
             confidence=result.get("confidence"),
@@ -458,6 +464,11 @@ class State:
             status=result.get("status") or "pending",
             backend=result.get("backend") or "pending",
         )
+        if updated and updated.get("species"):
+            self.ha_notify("visit", updated)
+        else:
+            self.ha_notify("state")
+        return updated
 
     def queue_classify(self, visit_id: int) -> None:
         threading.Thread(target=self.classify_visit, args=(visit_id,), daemon=True).start()
@@ -495,7 +506,38 @@ class State:
         if classify and visit and (visit.get("snapshot_path") or visit.get("clip_path")) and not visit.get("verified"):
             if created or snap_rel or clip_rel:
                 self.queue_classify(visit["id"])
+        if created and visit:
+            self.ha_notify("visit", visit)
         return visit
+
+    def ha_notify(self, kind: str, payload: dict | None = None) -> None:
+        """Tell the Home Assistant bridge about a change, off the request thread.
+
+        kind is "event" (camera event), "visit" (bird visit logged/identified/
+        confirmed) or "state" (settings/status changed). Failures are swallowed
+        so disabled webhooks or MQTT never affect camera uploads.
+        """
+        ha = getattr(self, "ha", None)
+        if ha is None:
+            return
+
+        def run() -> None:
+            try:
+                if kind == "event" and payload is not None:
+                    ha.notify_event(payload)
+                elif kind == "visit" and payload is not None:
+                    ha.notify_visit(payload)
+                ha.publish_mqtt_state()
+            except Exception:
+                pass
+
+        threading.Thread(target=run, daemon=True, name="roost-ha-notify").start()
+
+    def start_ha_commands(self) -> None:
+        if not self.mqtt.enabled:
+            return
+        self.ha_commands = HaCommandListener(self)
+        self.ha_commands.start()
 
     def start_shadow(self) -> None:
         if not self.cfg.get("shadow_mqtt_enabled"):
@@ -561,6 +603,7 @@ class State:
             self.save_settings()
             saved = json.loads(json.dumps(self.settings))
         self.publish_settings()
+        self.ha_notify("state")
         return saved
 
     def publish_settings(self) -> None:
@@ -759,6 +802,98 @@ def _split_mqtt(buf: bytes):
     return buf[:end], buf[end:]
 
 
+class HaCommandListener(threading.Thread):
+    """Subscribes to the Home Assistant bridge command topics and applies commands.
+
+    Listens on <prefix>/<camera>/command and <prefix>/<camera>/set/#.
+    It only changes Roost's stored desired settings, like the HTTP command API.
+    """
+
+    def __init__(self, state: "State"):
+        super().__init__(daemon=True, name="roost-ha-commands")
+        self.state = state
+        self.stop_flag = threading.Event()
+
+    def run(self) -> None:
+        while not self.stop_flag.is_set():
+            try:
+                self._session()
+            except Exception:
+                pass
+            self.stop_flag.wait(5)
+
+    def _session(self) -> None:
+        cfg = self.state.cfg
+        sock = socket.create_connection((cfg["mqtt_host"], int(cfg["mqtt_port"])), timeout=10)
+        try:
+            sock.settimeout(30)
+            flags = 0x02
+            payload = mqtt_str("roost-ha-commands")
+            user = cfg.get("mqtt_user") or ""
+            password = cfg.get("mqtt_password") or ""
+            if user:
+                flags |= 0x80
+                payload += mqtt_str(user)
+            if password:
+                flags |= 0x40
+                payload += mqtt_str(password)
+            body = mqtt_str("MQTT") + bytes([4, flags]) + struct.pack("!H", 60) + payload
+            sock.sendall(bytes([0x10]) + mqtt_remaining_length(len(body)) + body)
+            ack = sock.recv(4)
+            if len(ack) < 4 or ack[0] != 0x20 or ack[3] != 0:
+                raise RuntimeError("HA command MQTT CONNACK failed")
+            topics = self.state.ha.command_topics()
+            sub_body = struct.pack("!H", 1) + b"".join(mqtt_str(t) + bytes([0]) for t in topics)
+            sock.sendall(bytes([0x82]) + mqtt_remaining_length(len(sub_body)) + sub_body)
+            buf = b""
+            while not self.stop_flag.is_set():
+                try:
+                    chunk = sock.recv(65536)
+                except socket.timeout:
+                    sock.sendall(bytes([0xC0, 0x00]))
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    packet, buf = _split_mqtt(buf)
+                    if packet is None:
+                        break
+                    if packet[0] >> 4 == 3:
+                        self._on_publish(packet)
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _on_publish(self, packet: bytes) -> None:
+        qos = (packet[0] >> 1) & 0x03
+        idx = 1
+        multiplier = 1
+        length = 0
+        while True:
+            byte = packet[idx]
+            idx += 1
+            length += (byte & 127) * multiplier
+            if not (byte & 128):
+                break
+            multiplier *= 128
+        body = packet[idx:idx + length]
+        tlen = struct.unpack("!H", body[:2])[0]
+        topic = body[2:2 + tlen].decode("utf-8", "replace")
+        pos = 2 + tlen
+        if qos:
+            pos += 2
+        payload = body[pos:]
+        try:
+            result = self.state.ha.handle_mqtt_command(topic, payload)
+        except Exception:
+            result = None
+        if result is not None:
+            self.state.ha_notify("state")
+
+
 STATE: State | None = None
 
 
@@ -829,9 +964,68 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": "device token required"})
         return False
 
+    def _route_modules(self, method: str) -> bool:
+        """Dispatch /api/birds/* to BirdsRouter and /api/ha/* + /snapshot/latest.jpg to HomeAssistantBridge."""
+        assert STATE is not None
+        path = urlparse(self.path).path
+        if path == "/api/birds" or path.startswith("/api/birds/"):
+            if self._require(birds_required_role(method, path)) is None:
+                return True
+            body = b""
+            if method in ("POST", "PUT", "PATCH"):
+                try:
+                    body = self._read_body()
+                except ValueError as exc:
+                    self._json(413, {"error": str(exc)})
+                    return True
+            resp = STATE.birds_api.handle(method, path, urlparse(self.path).query, body,
+                                          self.headers.get("Content-Type") or "")
+            send_birds_response(self, resp)
+            if method in ("POST", "PUT", "PATCH") and 200 <= resp[0] < 300 and path != "/api/birds/identify":
+                visit = None
+                try:
+                    data = json.loads(resp[2].decode("utf-8"))
+                    visit = data.get("visit") if isinstance(data, dict) else None
+                except Exception:
+                    visit = None
+                if isinstance(visit, dict) and (visit.get("verified") or "/confirm" in path):
+                    STATE.ha_notify("visit", visit)
+                else:
+                    STATE.ha_notify("state")
+            return True
+        norm = path.rstrip("/") if len(path) > 1 else path
+        if norm.startswith("/api/ha") or norm == "/snapshot/latest.jpg":
+            if self._require("viewer" if method in ("GET", "HEAD") else "operator") is None:
+                return True
+            body = b""
+            if method in ("POST", "PUT", "PATCH"):
+                try:
+                    body = self._read_body()
+                except ValueError as exc:
+                    self._json(413, {"error": str(exc)})
+                    return True
+            code, ctype, payload = STATE.ha.handle(method, path, body, self.headers)
+            self._send(code, payload, ctype)
+            if method in ("POST", "PUT", "PATCH") and code < 400 and norm == "/api/ha/command":
+                STATE.ha_notify("state")
+            return True
+        return False
+
+    def do_HEAD(self):
+        if self._route_modules("HEAD"):
+            return
+        self.do_GET()
+
     def do_GET(self):
         assert STATE is not None
         path = urlparse(self.path).path
+        if self._route_modules("GET"):
+            return
+        if path == "/api/version":
+            if self._require("viewer") is None:
+                return
+            self._json(200, {"name": "Roost", "version": SERVER_VERSION})
+            return
         if path == "/healthz":
             self._json(200, {"ok": True, "name": "Roost"})
             return
@@ -1059,11 +1253,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_PUT(self):
+        if self._route_modules("PUT"):
+            return
         self.do_POST()
 
     def do_PATCH(self):
         assert STATE is not None
         path = urlparse(self.path).path
+        if self._route_modules("PATCH"):
+            return
         try:
             body = self._read_body()
         except ValueError as exc:
@@ -1109,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         assert STATE is not None
         path = urlparse(self.path).path
+        if self._route_modules("POST"):
+            return
         try:
             body = self._read_body()
         except ValueError as exc:
@@ -1322,8 +1522,13 @@ def make_server(cfg: dict) -> tuple[ThreadingHTTPServer, State]:
     global STATE
     STATE = State(cfg)
     STATE.publish_discovery()
+    try:
+        STATE.ha.publish_discovery()
+    except Exception:
+        pass
     STATE.start_hls()
     STATE.start_shadow()
+    STATE.start_ha_commands()
     httpd = ThreadingHTTPServer((cfg["http_host"], int(cfg["http_port"])), Handler)
     return httpd, STATE
 

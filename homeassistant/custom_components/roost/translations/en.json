@@ -1,0 +1,135 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Roost",
+        "description": "Enter the URL of your Roost server. If Roost requires an admin token, enter it as the bearer token.",
+        "data": {
+          "url": "Roost URL",
+          "token": "Bearer token (optional)",
+          "scan_interval": "Poll interval (seconds)",
+          "verify_ssl": "Verify SSL certificate"
+        },
+        "data_description": {
+          "url": "For example http://192.168.1.100:8787"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Roost",
+        "description": "Roost rejected the saved token. Enter a valid bearer token.",
+        "data": {
+          "token": "Bearer token"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to Roost at that URL.",
+      "invalid_auth": "Roost rejected the bearer token.",
+      "invalid_url": "Enter a valid http:// or https:// URL.",
+      "unknown": "Unexpected error."
+    },
+    "abort": {
+      "already_configured": "This Roost server is already configured.",
+      "reauth_successful": "Re-authentication was successful."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Roost options",
+        "data": {
+          "scan_interval": "Poll interval (seconds)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery_level": {
+        "name": "Battery"
+      },
+      "solar_voltage": {
+        "name": "Solar voltage"
+      },
+      "wifi_rssi": {
+        "name": "Wi-Fi signal"
+      },
+      "sd_free": {
+        "name": "SD free"
+      },
+      "sd_used": {
+        "name": "SD used"
+      },
+      "today_bird_visits": {
+        "name": "Today's bird visits"
+      },
+      "today_species_count": {
+        "name": "Bird species today"
+      },
+      "last_bird_species": {
+        "name": "Last bird species"
+      },
+      "pending_reviews": {
+        "name": "Pending bird reviews"
+      },
+      "last_seen": {
+        "name": "Last seen"
+      }
+    },
+    "binary_sensor": {
+      "online": {
+        "name": "Camera online"
+      },
+      "charging": {
+        "name": "Charging"
+      },
+      "solar": {
+        "name": "Solar active"
+      },
+      "dormancy": {
+        "name": "Sleep / dormancy active"
+      },
+      "motion": {
+        "name": "Motion"
+      }
+    },
+    "switch": {
+      "sleep_schedule": {
+        "name": "Night sleep schedule"
+      },
+      "charge_auto_power_on": {
+        "name": "Auto power-on at full charge"
+      },
+      "white_light": {
+        "name": "White light"
+      },
+      "magic_pix": {
+        "name": "MagicPix color night vision"
+      }
+    },
+    "select": {
+      "pir_sensitivity": {
+        "name": "PIR sensitivity"
+      }
+    },
+    "button": {
+      "audible_alarm": {
+        "name": "Audible alarm"
+      },
+      "stop_alarm": {
+        "name": "Stop audible alarm"
+      },
+      "record_snapshot": {
+        "name": "Record snapshot"
+      },
+      "publish_discovery": {
+        "name": "Publish MQTT discovery"
+      }
+    },
+    "camera": {
+      "snapshot": {
+        "name": "Camera"
+      }
+    }
+  }
+}
