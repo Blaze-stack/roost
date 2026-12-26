@@ -1662,14 +1662,15 @@
     const visits = asArray(visitsR.data, ["visits"]);
     const snaps = S.library.snaps = visits.filter((v) => v.snapshot_url);
     const partial = visits.length === LIBRARY_VISITS;
-    const sd = sdNumbers();
+    const disk = clipsR.data.storage || {};
+    const media = (disk.snapshots || 0) + (disk.clips || 0);
+    const diskPct = disk.total ? Math.round((1 - disk.free / disk.total) * 100) : null;
     const sdMode = setting("sd", "sdCardVideoMode", null);
-    const usedPct = sd.used != null && sd.total ? Math.min(100, Math.round((sd.used / sd.total) * 100)) : null;
     view.innerHTML =
       '<div class="two-col"><div class="card pad"><div class="card-title"><h3>SD Card Video</h3><span class="pill accent">' + esc(sdMode === "eventual" ? "Event" : sdMode ? titleCase(sdMode) : "—") + "</span></div>" +
         '<p class="muted small">The camera records motion events to its microSD card. Direct SD playback needs the local camera control channel; clips uploaded to Roost appear in the timeline below.</p></div>' +
-        '<div class="card pad"><div class="card-title"><h3>Local Storage</h3><span class="muted small">' + (sd.used != null && sd.total != null ? sd.used.toFixed(1) + "GB/" + sd.total.toFixed(1) + "GB" : "—") + "</span></div>" +
-        '<div class="storage-bar"><i style="width:' + (usedPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " stored on Roost</p></div></div>" +
+        '<div class="card pad"><div class="card-title"><h3>Local Storage</h3><span class="muted small">' + (disk.free != null ? bytes(disk.free) + " free" : "—") + "</span></div>" +
+        '<div class="storage-bar' + (diskPct >= 90 ? " full" : "") + '" title="' + (diskPct != null ? "Server disk " + diskPct + "% full" : "") + '"><i style="width:' + (diskPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " using " + bytes(media) + "</p>" + (diskPct >= 90 ? '<p class="small disk-low">The server disk is ' + diskPct + "% full. Roost never deletes media by itself, so free some space soon.</p>" : "") + "</div></div>" +
       '<div class="filterbar section-gap"><div class="seg" id="lib-type"></div>' +
         '<span class="grow"></span><button class="btn sm" id="clip-pick" type="button">' + icon("upload") + 'Upload clip (test)</button><input type="file" id="clip-upload" accept="video/mp4,video/*" hidden></div>' +
       '<div class="timeline" id="lib-list"></div><div class="more-row" id="lib-more"></div>';

@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import struct
 import subprocess
@@ -846,6 +847,16 @@ class State:
             {"file": name, "bytes": st.st_size, "mtime": int(st.st_mtime), "url": f"/clips/{name}"}
             for name, st in files
         ]
+
+    def storage(self) -> dict:
+        """Bytes held by snapshots and clips, and the room left on the disk they share."""
+        used = {f: sum(st.st_size for _, st in _scan_files(self.data / f)) for f in ("snapshots", "clips")}
+        try:
+            disk = shutil.disk_usage(self.data)
+            total, free = disk.total, disk.free
+        except OSError:
+            total = free = None
+        return {**used, "total": total, "free": free}
 
     def auth_enabled(self) -> bool:
         return bool(self.cfg.get("admin_token"))
@@ -1750,7 +1761,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clips":
             if self._require("viewer") is None:
                 return
-            self._json(200, {"clips": STATE.list_clips()})
+            self._json(200, {"clips": STATE.list_clips(), "storage": STATE.storage()})
             return
         if path.startswith("/clips/"):
             if self._require("viewer") is None:

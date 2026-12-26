@@ -149,6 +149,12 @@ class AuthOffTests(ServerCase):
             self.assertEqual(call(self.base + "/api/shares", "POST", {"name": "x"}, headers)[0], 200)
             self.assertEqual(call(self.base + "/api/event", "POST", {"event": "status"}, headers)[0], 200)
 
+    def test_clips_report_storage(self):
+        (Path(self.tmp.name) / "snapshots" / "a.jpg").write_bytes(b"x" * 50)
+        storage = json.loads(self.get("/api/clips")[1])["storage"]
+        self.assertEqual((storage["clips"], storage["snapshots"]), (len(self.media), 50))
+        self.assertGreater(storage["total"], storage["free"])
+
     def test_public_base_url_allows_a_proxy_without_a_token(self):
         self.state.cfg["public_base_url"] = "https://roost.example"
         self.assertEqual(call(self.base + "/api/shares", "POST", {"name": "x"}, {"Origin": "https://roost.example"})[0], 200)
