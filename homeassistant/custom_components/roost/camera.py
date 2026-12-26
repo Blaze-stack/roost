@@ -27,10 +27,6 @@ class RoostCamera(RoostEntity, Camera):
         RoostEntity.__init__(self, coordinator, "camera")
         Camera.__init__(self)
 
-    @property
-    def is_on(self) -> bool:
-        return bool(self.camera.get("online", True))
-
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         preferred = self.camera.get("snapshot_url")
         if preferred and not str(preferred).startswith("/"):

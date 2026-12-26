@@ -84,6 +84,20 @@ SUGGESTED_SPECIES = [
 ]
 
 
+def _strict_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off", ""):
+            return False
+    raise ValueError("verified must be a boolean")
+
+
 def _dedupe(items: list[str]) -> list[str]:
     seen = set()
     out = []
@@ -249,7 +263,18 @@ class VisitDB:
         return self.get(visit_id)
 
     def update_visit(self, visit_id: int, patch: dict) -> dict | None:
-        current = self.get(visit_id)
+        # Read and write under one lock so a concurrent identification cannot be
+        # overwritten by a stale copy (e.g. a notes-only edit).
+        with self.lock:
+            result = self._update_visit_locked(visit_id, patch)
+        if result and result.get("species") and not result.get("empty"):
+            self.remember_species(result["species"])
+        return result
+
+    def _update_visit_locked(self, visit_id: int, patch: dict) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
+        current = self._row(row)
         if current is None:
             return None
         species = current.get("species")
@@ -280,18 +305,24 @@ class VisitDB:
             empty = False
             if status == "empty":
                 status = "pending"
+        if "species" in patch and species and empty and "empty" not in patch:
+            # Naming a species on an empty visit means it was not empty after all.
+            empty = False
+            if status == "empty":
+                status = "pending"
         if "verified" in patch:
-            verified = bool(patch.get("verified"))
+            verified = _strict_bool(patch.get("verified"))
         if "species" in patch and species and not empty:
-            verified = True if "verified" not in patch else bool(patch.get("verified"))
-            status = "verified" if verified else "identified"
+            verified = True if "verified" not in patch else _strict_bool(patch.get("verified"))
             confidence = 1.0 if verified and "confidence" not in patch else confidence
-        if verified and not empty and status != "empty":
-            status = "verified"
         if empty:
             status = "empty"
+        elif verified:
+            status = "verified"
+        elif "verified" in patch or status in ("verified", "empty"):
+            status = "identified" if species else "pending"
 
-        with self.lock, self._connect() as conn:
+        with self._connect() as conn:
             conn.execute(
                 """UPDATE visits
                    SET species = ?, confidence = ?, detections = ?, verified = ?, empty = ?,
@@ -309,9 +340,9 @@ class VisitDB:
                     int(visit_id),
                 ),
             )
-        if species and not empty:
-            self.remember_species(species)
-        return self.get(visit_id)
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
+        return self._row(row)
 
     def remember_species(self, name: str) -> None:
         name = (name or "").strip()
@@ -382,7 +413,7 @@ class VisitDB:
         with self.lock, self._connect() as conn:
             total = conn.execute("SELECT COUNT(*) AS n FROM visits").fetchone()["n"]
             pending = conn.execute(
-                "SELECT COUNT(*) AS n FROM visits WHERE status = 'pending' AND empty = 0"
+                "SELECT COUNT(*) AS n FROM visits WHERE verified = 0 AND empty = 0"
             ).fetchone()["n"]
             today_visits = conn.execute(
                 "SELECT COUNT(*) AS n FROM visits WHERE ts >= ?", (today,)

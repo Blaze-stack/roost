@@ -246,6 +246,18 @@ DISCOVERY_ENTITIES = [
 ]
 
 
+def _alert_category(kind: str) -> str | None:
+    """Map an event kind to the notification preference that controls it."""
+    k = str(kind or "").lower()
+    if k in ("pir", "motion", "pir_wake", "motion_detected"):
+        return "motion"
+    if "bird" in k or "visit" in k:
+        return "birds"
+    if "batt" in k and "low" in k:
+        return "battery"
+    return None
+
+
 class State:
     def __init__(self, cfg: dict):
         self.cfg = cfg
@@ -288,9 +300,21 @@ class State:
         if self.settings_path.is_file():
             try:
                 saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
-                self.settings = merge_settings(self.settings, saved)
-            except Exception:
-                pass
+            except (ValueError, UnicodeDecodeError):
+                saved = None
+                self._quarantine_settings()
+            except OSError as exc:
+                saved = None
+                print(f"roost: could not read settings.json: {exc}", flush=True)
+            if isinstance(saved, dict):
+                # Load group by group so one bad or unknown key cannot discard everything.
+                for group, values in saved.items():
+                    try:
+                        self.settings = merge_settings(self.settings, {group: values})
+                    except Exception as exc:
+                        print(f"roost: ignoring invalid saved setting group {group!r}: {exc}", flush=True)
+            elif saved is not None:
+                self._quarantine_settings()
         self.shares = []
         if self.shares_path.is_file():
             try:
@@ -358,15 +382,46 @@ class State:
                 continue
             self.mqtt.publish(f"{base}/{key}", str(val), retain=True)
 
+    def _low_battery_transition(self, battery, kind: str) -> dict | None:
+        """Caller holds self.lock. Emit one low_battery alert per downward crossing."""
+        if kind == "low_battery":
+            return None
+        try:
+            level = float(battery)
+        except (TypeError, ValueError):
+            return None
+        threshold = 20
+        ha = getattr(self, "ha", None)
+        if ha is not None:
+            try:
+                raw = ha.ha_config().get("low_battery_threshold")
+                threshold = 20 if raw in (None, "") else int(raw)
+            except Exception:
+                threshold = 20
+        if level > threshold:
+            self._low_battery_alerted = False
+            return None
+        if getattr(self, "_low_battery_alerted", False):
+            return None
+        self._low_battery_alerted = True
+        alert = {"event": "low_battery", "battery": battery, "threshold": threshold,
+                 "received": int(time.time()), "alert": "battery"}
+        self.events.append(alert)
+        self.events = self.events[-200:]
+        return alert
+
     def record_event(self, event: dict) -> dict:
         event = dict(event)
         event.setdefault("received", int(time.time()))
         kind = str(event.get("event") or event.get("type") or "status")
+        event["alert"] = _alert_category(kind)
+        low_battery_event = None
         with self.lock:
             self.events.append(event)
             self.events = self.events[-200:]
-            self.status["last_event"] = kind
-            self.status["updated"] = event["received"]
+            if kind != "bird_visit":
+                self.status["last_event"] = kind
+                self.status["updated"] = event["received"]
             if kind in ("pir", "motion", "pir_wake"):
                 self.status["motion"] = True
                 self.status["wakeup"] = event.get("wakeup") or kind
@@ -374,12 +429,15 @@ class State:
                 self.status["wakeup"] = event["wakeup"]
             if "battery" in event:
                 self.status["battery"] = event["battery"]
+                low_battery_event = self._low_battery_transition(event["battery"], kind)
             if "charging" in event:
                 self.status["charging"] = event["charging"]
             if "isCharging" in event:
                 self.status["charging"] = event["isCharging"]
             if "batteryLevel" in event:
                 self.status["battery"] = event["batteryLevel"]
+                if "battery" not in event:
+                    low_battery_event = self._low_battery_transition(event["batteryLevel"], kind)
             for src, dst in (
                 ("chargingMode", "charging_mode"),
                 ("charging_mode", "charging_mode"),
@@ -508,6 +566,8 @@ class State:
                 self.queue_classify(visit["id"])
         if created and visit:
             self.ha_notify("visit", visit)
+            self.record_event({"event": "bird_visit", "visit_id": visit.get("id"),
+                               "species": visit.get("species"), "source": source})
         return visit
 
     def ha_notify(self, kind: str, payload: dict | None = None) -> None:
@@ -536,8 +596,45 @@ class State:
     def start_ha_commands(self) -> None:
         if not self.mqtt.enabled:
             return
+        if self.ha_commands is not None and self.ha_commands.is_alive():
+            return
         self.ha_commands = HaCommandListener(self)
         self.ha_commands.start()
+
+    def apply_ha_mqtt_config(self) -> None:
+        """Use MQTT settings explicitly saved from the web UI for publishing and commands."""
+        saved = self.ha.ha_config()
+        explicit = set(self.ha.explicit_config_keys())
+        mqtt_keys = {"mqtt_host", "mqtt_port", "mqtt_user", "mqtt_password"}
+        if not (explicit & mqtt_keys):
+            return
+        with self.mqtt.lock:
+            if "mqtt_host" in explicit:
+                self.cfg["mqtt_host"] = str(saved.get("mqtt_host") or "")
+            if "mqtt_port" in explicit:
+                try:
+                    self.cfg["mqtt_port"] = int(saved.get("mqtt_port") or 1883)
+                except (TypeError, ValueError):
+                    self.cfg["mqtt_port"] = 1883
+            if "mqtt_user" in explicit:
+                self.cfg["mqtt_user"] = str(saved.get("mqtt_user") or "")
+            if "mqtt_password" in explicit:
+                self.cfg["mqtt_password"] = str(saved.get("mqtt_password") or "")
+            sock, self.mqtt.sock = self.mqtt.sock, None
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        listener = self.ha_commands
+        if listener is not None:
+            listener.reconnect()
+        if self.mqtt.enabled:
+            self.start_ha_commands()
+            try:
+                self.ha.publish_discovery()
+            except Exception:
+                pass
 
     def start_shadow(self) -> None:
         if not self.cfg.get("shadow_mqtt_enabled"):
@@ -566,7 +663,7 @@ class State:
         event.setdefault("event", "shadow")
         self.record_event(event)
         kind = str(event.get("event") or event.get("type") or "shadow")
-        if kind in ("pir", "motion", "pir_wake", "bird", "visit", "shadow", "snapshot"):
+        if kind in ("pir", "motion", "pir_wake", "bird", "visit", "snapshot"):
             return self.note_visit(source="shadow", camera=str(event.get("camera") or self.cfg.get("camera_name")))
         return None
 
@@ -591,14 +688,45 @@ class State:
         self.hls_proc = subprocess.Popen(cmd)
 
 
+    def _quarantine_settings(self) -> None:
+        try:
+            bad = self.settings_path.with_name("settings.json.bad")
+            self.settings_path.replace(bad)
+            print(f"roost: settings.json was unreadable; moved to {bad.name}", flush=True)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _atomic_write(path: Path, text: str) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
     def save_settings(self) -> None:
-        self.settings_path.write_text(json.dumps(self.settings, indent=2), encoding="utf-8")
+        self._atomic_write(self.settings_path, json.dumps(self.settings, indent=2))
 
     def save_shares(self) -> None:
-        self.shares_path.write_text(json.dumps(self.shares, indent=2), encoding="utf-8")
+        self._atomic_write(self.shares_path, json.dumps(self.shares, indent=2))
 
     def update_settings(self, update: dict) -> dict:
+        if not isinstance(update, dict):
+            raise ValueError("settings must be an object")
+        update = json.loads(json.dumps(update))
         with self.lock:
+            notes = update.get("notifications")
+            if isinstance(notes, dict):
+                only_if_unset = notes.pop("onlyIfUnset", False)
+                if not isinstance(only_if_unset, bool):
+                    raise ValueError("notifications.onlyIfUnset must be a boolean")
+                if "updatedAt" in notes:
+                    raise ValueError("notifications.updatedAt is managed by the server")
+                current = self.settings.get("notifications") or {}
+                if only_if_unset is True and current.get("updatedAt") is not None:
+                    # A one-time migration from another browser must not overwrite a saved choice.
+                    update.pop("notifications")
+                    notes = None
+                if notes is not None:
+                    notes["updatedAt"] = int(time.time())
             self.settings = merge_settings(self.settings, update)
             self.save_settings()
             saved = json.loads(json.dumps(self.settings))
@@ -651,7 +779,7 @@ class State:
         if not token:
             return None
         admin = str(self.cfg.get("admin_token") or "")
-        if admin and hmac.compare_digest(token, admin):
+        if admin and _digest_eq(token, admin):
             return "admin"
         digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
         now = int(time.time())
@@ -813,18 +941,34 @@ class HaCommandListener(threading.Thread):
         super().__init__(daemon=True, name="roost-ha-commands")
         self.state = state
         self.stop_flag = threading.Event()
+        self.sock = None
+
+    def reconnect(self) -> None:
+        """Drop the current broker connection so the loop reconnects with the latest config."""
+        sock = self.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     def run(self) -> None:
         while not self.stop_flag.is_set():
-            try:
-                self._session()
-            except Exception:
-                pass
+            if self.state.cfg.get("mqtt_host"):
+                try:
+                    self._session()
+                except Exception:
+                    pass
             self.stop_flag.wait(5)
 
     def _session(self) -> None:
         cfg = self.state.cfg
         sock = socket.create_connection((cfg["mqtt_host"], int(cfg["mqtt_port"])), timeout=10)
+        self.sock = sock
         try:
             sock.settimeout(30)
             flags = 0x02
@@ -862,6 +1006,7 @@ class HaCommandListener(threading.Thread):
                     if packet[0] >> 4 == 3:
                         self._on_publish(packet)
         finally:
+            self.sock = None
             try:
                 sock.close()
             except Exception:
@@ -897,6 +1042,10 @@ class HaCommandListener(threading.Thread):
 STATE: State | None = None
 
 
+def _digest_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "Roost/1.0"
 
@@ -907,7 +1056,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -956,10 +1104,11 @@ class Handler(BaseHTTPRequestHandler):
         expected = str(STATE.cfg.get("device_token") or "")
         if not expected:
             return True
-        token = self._token() or self.headers.get("X-Device-Token") or ""
-        if token and hmac.compare_digest(token, expected):
-            return True
-        if STATE.role_for_token(token) == "admin":
+        candidates = [self._token() or "", self.headers.get("X-Device-Token") or ""]
+        for token in candidates:
+            if token and _digest_eq(token, expected):
+                return True
+        if STATE.auth_enabled() and any(STATE.role_for_token(t) == "admin" for t in candidates if t):
             return True
         self._json(401, {"error": "device token required"})
         return False
@@ -995,7 +1144,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         norm = path.rstrip("/") if len(path) > 1 else path
         if norm.startswith("/api/ha") or norm == "/snapshot/latest.jpg":
-            if self._require("viewer" if method in ("GET", "HEAD") else "operator") is None:
+            if method in ("GET", "HEAD"):
+                needed = "viewer"
+            elif norm in ("/api/ha/config", "/api/ha/test-webhook"):
+                needed = "admin"  # webhook/MQTT targets and secrets
+            else:
+                needed = "operator"
+            if self._require(needed) is None:
                 return True
             body = b""
             if method in ("POST", "PUT", "PATCH"):
@@ -1063,21 +1218,33 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path in ("/", "/dashboard"):
-            if self._require("viewer") is None:
-                return
             index = Path(__file__).resolve().parent / "static" / "index.html"
             if index.is_file():
+                # The app shell holds no data; every API call it makes is still authorized.
                 self._send(200, index.read_bytes(), "text/html; charset=utf-8")
-            else:
-                self._send(200, dashboard_html(STATE).encode("utf-8"), "text/html; charset=utf-8")
+                return
+            # The fallback dashboard shows camera status and events, so it needs auth.
+            if self._require("viewer") is None:
+                return
+            self._send(200, dashboard_html(STATE).encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/status":
             if self._require("viewer") is None:
                 return
             with STATE.lock:
+                status = dict(STATE.status)
+                updated = status.get("updated")
+                online = False
+                if updated not in (None, ""):
+                    try:
+                        online = (time.time() - float(updated)) <= 15 * 60
+                    except (TypeError, ValueError):
+                        online = False
+                status["online"] = online
+                status["last_seen"] = updated
                 payload = {
                     "camera": STATE.cfg["camera_name"],
-                    "status": dict(STATE.status),
+                    "status": status,
                     "events": list(STATE.events[-20:]),
                     "rtsp": {
                         "source": STATE.cfg.get("camera_rtsp_url") or None,
@@ -1172,8 +1339,15 @@ class Handler(BaseHTTPRequestHandler):
             if ".." in rel or rel.startswith("/") or not rel:
                 self._json(400, {"error": "bad path"})
                 return
-            target = (STATE.data / rel).resolve()
-            if not str(target).startswith(str(STATE.data.resolve())) or not target.is_file():
+            parts = rel.split("/")
+            # Only camera media is public through /media. Never expose the database,
+            # settings, shares, or Home Assistant config (which holds secrets).
+            if len(parts) != 2 or parts[0] not in ("snapshots", "clips") or not parts[1]:
+                self._json(404, {"error": "not found"})
+                return
+            root = (STATE.data / parts[0]).resolve()
+            target = (root / parts[1]).resolve()
+            if not target.is_relative_to(root) or not target.is_file():
                 self._json(404, {"error": "not found"})
                 return
             suffix = target.suffix.lower()
@@ -1478,13 +1652,13 @@ def dashboard_html(state: State) -> str:
     counts = ", ".join(f"{html.escape(str(k))}: {html.escape(str(v))}" for k, v in (bird.get("counts") or {}).items()) or "none"
     cfg_bird = bird.get("config") or {}
     unsub_html = (
-        f"<p>Reachable: {bird.get('reachable')} | Forwarding: {cfg_bird.get('forward')} | "
+        f"<p>Reachable: {html.escape(str(bird.get('reachable')))} | Forwarding: {html.escape(str(cfg_bird.get('forward')))} | "
         f"<a href=\"{html.escape(str(bird.get('link') or '#'))}\">{html.escape(str(bird.get('link') or 'un-subscribird'))}</a></p>"
         f"<p>Today: {html.escape(counts)}</p>"
         f"<table><tr><th>Species</th><th>Visit</th></tr>{visit_rows}</table>"
     )
     rows = "".join(
-        f"<tr><td>{e.get('received','')}</td><td>{e.get('event', e.get('type',''))}</td><td><code>{json.dumps(e)}</code></td></tr>"
+        f"<tr><td>{html.escape(str(e.get('received', '')))}</td><td>{html.escape(str(e.get('event', e.get('type', ''))))}</td><td><code>{html.escape(json.dumps(e))}</code></td></tr>"
         for e in reversed(events)
     )
     return f"""<!doctype html>
@@ -1499,11 +1673,11 @@ td, th {{ border-bottom: 1px solid #333; padding: 0.4rem; text-align: left; vert
 <body>
 <h1>VicoHome local server</h1>
 <div class="card">
-<p>Camera: {state.cfg['camera_name']}</p>
-<p>Motion: {st.get('motion')} | Battery: {st.get('battery')} | Charging: {st.get('charging')} | RSSI: {st.get('rssi')} | Wake: {st.get('wakeup')}</p>
-<p>Dormancy: {st.get('dormancy')} | Charging mode: {st.get('charging_mode')} | Solar: {st.get('solar')} | Solar state: {st.get('solar_state')} | SD free: {st.get('sd_free')}</p>
+<p>Camera: {html.escape(str(state.cfg['camera_name']))}</p>
+<p>Motion: {html.escape(str(st.get('motion')))} | Battery: {html.escape(str(st.get('battery')))} | Charging: {html.escape(str(st.get('charging')))} | RSSI: {html.escape(str(st.get('rssi')))} | Wake: {html.escape(str(st.get('wakeup')))}</p>
+<p>Dormancy: {html.escape(str(st.get('dormancy')))} | Charging mode: {html.escape(str(st.get('charging_mode')))} | Solar: {html.escape(str(st.get('solar')))} | Solar state: {html.escape(str(st.get('solar_state')))} | SD free: {html.escape(str(st.get('sd_free')))}</p>
 <p><a href="/api/features">/api/features</a> · <a href="/api/settings">/api/settings</a> · <a href="/api/clips">/api/clips</a> · <a href="/api/shares">/api/shares</a> · <a href="/api/unsubscribird/status">/api/unsubscribird/status</a> · <a href="{html.escape(str((bird.get('config') or {}).get('public_url') or '/api/unsubscribird/status'))}">un-subscribird</a></p>
-<p>Last event: {st.get('last_event')}</p>
+<p>Last event: {html.escape(str(st.get('last_event')))}</p>
 <p><a href="/api/status">/api/status</a> · <a href="/snapshot.jpg">/snapshot.jpg</a> · <a href="/hls/index.m3u8">/hls/index.m3u8</a></p>
 <p><img src="/snapshot.jpg" alt="latest snapshot" style="max-width: 640px;"></p>
 </div>
@@ -1521,6 +1695,7 @@ td, th {{ border-bottom: 1px solid #333; padding: 0.4rem; text-align: left; vert
 def make_server(cfg: dict) -> tuple[ThreadingHTTPServer, State]:
     global STATE
     STATE = State(cfg)
+    STATE.apply_ha_mqtt_config()
     STATE.publish_discovery()
     try:
         STATE.ha.publish_discovery()

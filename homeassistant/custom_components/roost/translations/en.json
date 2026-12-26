@@ -119,6 +119,9 @@
       "stop_alarm": {
         "name": "Stop audible alarm"
       },
+      "sleep_now": {
+        "name": "Sleep now"
+      },
       "record_snapshot": {
         "name": "Record snapshot"
       },

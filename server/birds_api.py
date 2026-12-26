@@ -98,7 +98,6 @@ def send_response(handler, resp) -> None:
     handler.send_response(status)
     handler.send_header("Content-Type", content_type)
     handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Access-Control-Allow-Origin", "*")
     for key, value in (getattr(resp, "headers", None) or {}).items():
         handler.send_header(key, value)
     handler.end_headers()

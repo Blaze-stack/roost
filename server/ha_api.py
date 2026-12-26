@@ -55,6 +55,7 @@ HA_CONFIG_DEFAULTS = {
     "mqtt_password": "",
     "mqtt_prefix": "roost",
     "discovery_prefix": "homeassistant",
+    "public_base_url": "",
 }
 
 SECRET_KEYS = {"mqtt_password": "has_mqtt_password", "webhook_token": "has_webhook_token"}
@@ -68,7 +69,20 @@ COMMANDS = (
     "charge_auto_power_on",
     "record_snapshot",
     "publish_discovery",
+    "sleep_now",
+    "two_way_audio",
 )
+
+# Aliases accepted from the web UI, MQTT, and Home Assistant.
+COMMAND_ALIASES = {
+    "sleep": "sleep_now",
+    "talk_start": "two_way_audio",
+    "talk_stop": "two_way_audio",
+    "talk": "two_way_audio",
+}
+
+CONTROL_LINK_MESSAGE = "Recorded by Roost. The camera's local control link is not connected yet."
+TALK_REQUEST_TTL_SECONDS = 30
 
 PIR_OPTIONS = ("low", "medium", "high")
 # Native VicoHome firmware names the middle level "mid".
@@ -295,6 +309,24 @@ class HomeAssistantBridge:
                 pass
         return cfg
 
+    def explicit_config_keys(self) -> list[str]:
+        """Keys that were saved through the API (not inherited from server config)."""
+        if not self.config_path.is_file():
+            return []
+        try:
+            saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(saved, dict):
+            return []
+        keys = saved.get("_explicit_keys")
+        if isinstance(keys, list):
+            return [str(k) for k in keys]
+        # Files saved before explicit tracking: honor a saved MQTT host.
+        if saved.get("mqtt_host"):
+            return [k for k in ("mqtt_host", "mqtt_port", "mqtt_user", "mqtt_password") if k in saved]
+        return []
+
     def ha_config(self) -> dict:
         with self.lock:
             return copy.deepcopy(self._ha_config)
@@ -348,6 +380,13 @@ class HomeAssistantBridge:
                 if not 1 <= num <= 65535:
                     raise HAError("mqtt_port must be 1-65535")
                 clean[key] = num
+            elif key == "public_base_url":
+                value = "" if value is None else str(value).strip().rstrip("/")
+                if value:
+                    parsed = urlparse(value)
+                    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                        raise HAError("public_base_url must be an http(s) URL")
+                clean[key] = value
             elif key == "webhook_url":
                 value = "" if value is None else str(value).strip()
                 if value:
@@ -375,7 +414,17 @@ class HomeAssistantBridge:
                 clean[key] = value
         with self.lock:
             self._ha_config.update(clean)
-            _atomic_write_json(self.config_path, self._ha_config)
+            explicit = set(self.explicit_config_keys()) | set(clean)
+            stored = dict(self._ha_config)
+            stored["_explicit_keys"] = sorted(explicit)
+            _atomic_write_json(self.config_path, stored)
+        if any(k.startswith("mqtt_") for k in clean):
+            apply = getattr(self.state, "apply_ha_mqtt_config", None)
+            if callable(apply):
+                try:
+                    apply()
+                except Exception:
+                    pass
         return self.public_config()
 
     # ----------------------------------------------------------------- controls
@@ -385,6 +434,10 @@ class HomeAssistantBridge:
             "audible_alarm": False,
             "audible_alarm_updated": None,
             "snapshot_requested": None,
+            "sleep_requested_at": None,
+            "talk_requested": False,
+            "talk_requested_at": None,
+            "talk_stopped_at": None,
         }
         if self.controls_path.is_file():
             try:
@@ -419,7 +472,13 @@ class HomeAssistantBridge:
         return str(self.config.get("camera_name") or "birdfeeder")
 
     def _base_url(self) -> str:
-        return str(self.config.get("public_base_url") or "").rstrip("/")
+        saved = ""
+        try:
+            with self.lock:
+                saved = str(self._ha_config.get("public_base_url") or "")
+        except Exception:
+            saved = ""
+        return (saved or str(self.config.get("public_base_url") or "")).rstrip("/")
 
     def _url(self, path: str) -> str:
         return self._base_url() + path
@@ -484,10 +543,35 @@ class HomeAssistantBridge:
             "charge_auto_power_on_capacity": power.get("chargeAutoPowerOnCapacity"),
             "pir_sensitivity": _PIR_FROM_NATIVE.get(str(pir.get("pirSensitivity", "mid")), "medium"),
             "white_light": bool(_number(image.get("whiteLight")) or 0),
-            "magic_pix": bool(controls.get("magic_pix")),
+            "magic_pix": str(image.get("nightVisionMode", 0)) == "1",
             "audible_alarm": bool(controls.get("audible_alarm")),
             "snapshot_requested": controls.get("snapshot_requested"),
             "applied_to_camera": False,
+            "notifications": settings.get("notifications", {"motion": True, "birds": True, "battery": True, "updatedAt": None}),
+        }
+
+        now = time.time()
+        talk_at = controls.get("talk_requested_at")
+        talk_requested = bool(controls.get("talk_requested"))
+        if talk_requested:
+            try:
+                talk_requested = (now - float(talk_at)) <= TALK_REQUEST_TTL_SECONDS
+            except (TypeError, ValueError):
+                talk_requested = False
+        controls_out = {
+            "control_link": "not_connected",
+            "sleep": {
+                "last_requested_at": _iso(controls.get("sleep_requested_at")),
+                "applied_to_camera": False,
+            },
+            "talk": {
+                "requested": talk_requested,
+                "active": False,
+                "last_requested_at": _iso(talk_at),
+                "last_stopped_at": _iso(controls.get("talk_stopped_at")),
+                "applied_to_camera": False,
+            },
+            "audible_alarm": {"requested": bool(controls.get("audible_alarm")), "applied_to_camera": False},
         }
 
         mqtt = getattr(self.state, "mqtt", None)
@@ -495,6 +579,7 @@ class HomeAssistantBridge:
         return {
             "camera": camera,
             "settings": settings_out,
+            "controls": controls_out,
             "birds": self._birds(),
             "integrations": {
                 "mqtt_configured": mqtt_configured,
@@ -566,7 +651,12 @@ class HomeAssistantBridge:
     def execute_command(self, command, value=None) -> dict:
         if not isinstance(command, str) or not command.strip():
             raise HAError("command is required")
-        command = command.strip().lower()
+        requested_command = command.strip().lower()
+        command = COMMAND_ALIASES.get(requested_command, requested_command)
+        if requested_command == "talk_start":
+            value = "start"
+        elif requested_command == "talk_stop":
+            value = "stop"
         if command not in COMMANDS:
             raise HAError(f"unknown command: {command}; expected one of {list(COMMANDS)}")
 
@@ -589,9 +679,8 @@ class HomeAssistantBridge:
             detail = {"action": action}
         elif command == "magic_pix":
             flag = True if value is None else _as_bool(value)
-            with self.lock:
-                self._controls["magic_pix"] = flag
-                self._save_controls()
+            # Keep one source of truth with the web UI, which toggles nightVisionMode.
+            self._apply_settings({"image": {"nightVisionMode": 1 if flag else 0}})
             detail = {"value": flag}
         elif command == "white_light":
             flag = True if value is None else _as_bool(value)
@@ -619,14 +708,48 @@ class HomeAssistantBridge:
             detail = {"snapshot_url": self._url("/snapshot/latest.jpg"), "requested": True}
         elif command == "publish_discovery":
             detail = self.publish_discovery()
+        elif command == "sleep_now":
+            if value is not None and not (isinstance(value, str) and value.strip().upper() in ("PRESS", "ON", "TRUE", "1", "")) and value is not True:
+                raise HAError("sleep_now does not take a value")
+            with self.lock:
+                self._controls["sleep_requested_at"] = int(time.time())
+                self._save_controls()
+            # Requesting sleep never changes dormancy_active; only camera telemetry does.
+            detail = {"requested_at": _iso(self._controls.get("sleep_requested_at"))}
+        elif command == "two_way_audio":
+            if value is None:
+                action = "start"
+            elif isinstance(value, bool):
+                action = "start" if value else "stop"
+            elif isinstance(value, str) and value.strip().lower() in ("start", "on", "true", "1", "press"):
+                action = "start"
+            elif isinstance(value, str) and value.strip().lower() in ("stop", "off", "false", "0", "release"):
+                action = "stop"
+            else:
+                raise HAError("two_way_audio value must be start or stop")
+            with self.lock:
+                if action == "start":
+                    self._controls["talk_requested"] = True
+                    self._controls["talk_requested_at"] = int(time.time())
+                else:
+                    self._controls["talk_requested"] = False
+                    self._controls["talk_stopped_at"] = int(time.time())
+                self._save_controls()
+            detail = {"action": action, "active": False}
 
-        return {
+        result = {
             "ok": True,
             "command": command,
             "applied_to_camera": False,
             "detail": detail,
             "state": self.build_state(),
         }
+        if command in ("sleep_now", "two_way_audio", "audible_alarm"):
+            result["delivery"] = "recorded_only"
+            result["message"] = CONTROL_LINK_MESSAGE
+        if requested_command != command:
+            result["requested_command"] = requested_command
+        return result
 
     # ------------------------------------------------------------------ webhook
     def emit_webhook(self, event_type: str, payload: dict | None = None, *, force: bool = False) -> dict:
@@ -904,6 +1027,8 @@ def build_ha_discovery_payloads(
                                       "command_topic": f"{base}/set/pir_sensitivity", "options": list(PIR_OPTIONS)}),
         ("button", "audible_alarm", {"name": "Audible alarm", "icon": "mdi:alarm-bell",
                                     "command_topic": f"{base}/set/audible_alarm", "payload_press": "trigger"}),
+        ("button", "sleep_now", {"name": "Sleep now", "icon": "mdi:sleep",
+                                 "command_topic": f"{base}/set/sleep_now", "payload_press": "PRESS"}),
         ("button", "record_snapshot", {"name": "Record snapshot", "icon": "mdi:camera",
                                       "command_topic": f"{base}/set/record_snapshot", "payload_press": "PRESS"}),
         ("button", "publish_discovery", {"name": "Publish MQTT discovery", "icon": "mdi:broadcast",

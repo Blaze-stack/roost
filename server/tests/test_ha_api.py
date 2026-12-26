@@ -113,7 +113,8 @@ class HAApiTest(unittest.TestCase):
         birds = data["birds"]
         self.assertEqual(birds["today_visits"], 2)
         self.assertEqual(birds["today_species_count"], 2)
-        self.assertEqual(birds["pending_review_count"], 1)
+        # Pending review = unverified and not empty, including identified-but-unconfirmed visits.
+        self.assertEqual(birds["pending_review_count"], 2)
         self.assertEqual(birds["last_visit"]["species"], "Blue Jay")
         for key in ("id", "timestamp", "species", "confidence", "verified", "snapshot_url"):
             self.assertIn(key, birds["last_visit"])

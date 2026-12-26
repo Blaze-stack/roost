@@ -36,6 +36,12 @@ BUTTONS: tuple[RoostButtonDescription, ...] = (
         value="stop",
     ),
     RoostButtonDescription(
+        key="sleep_now",
+        translation_key="sleep_now",
+        icon="mdi:sleep",
+        command="sleep_now",
+    ),
+    RoostButtonDescription(
         key="record_snapshot",
         translation_key="record_snapshot",
         icon="mdi:camera",

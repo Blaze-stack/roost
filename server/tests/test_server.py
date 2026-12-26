@@ -140,7 +140,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(body["status"]["rssi"], -61)
         status, body = http_json(self.base + "/api/status")
         self.assertEqual(body["status"]["charging"], True)
-        self.assertEqual(body["events"][-1]["event"], "pir")
+        kinds = [e["event"] for e in body["events"]]
+        self.assertIn("pir", kinds)
+        # A new visit also logs a bird_visit alert for the notifications drawer.
+        self.assertEqual(kinds[-1], "bird_visit")
+        self.assertEqual(body["events"][-1]["alert"], "birds")
 
     def test_snapshot_upload_and_fetch(self):
         jpeg = b"\xff\xd8\xff\xd9"

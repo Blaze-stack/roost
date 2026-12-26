@@ -212,7 +212,7 @@
   async function apiBlob(path) {
     try {
       const res = await fetch(path, { headers: authHeaders(), credentials: "same-origin" });
-      if (!res.ok) return { ok: false, status: res.status };
+      if (!res.ok) return { ok: false, status: res.status, missing: res.status === 404 || res.status === 405 || res.status === 501 };
       return { ok: true, status: res.status, blob: await res.blob() };
     } catch (e) { return { ok: false, status: 0 }; }
   }
@@ -309,8 +309,46 @@
     if (r.ok && r.data && typeof r.data === "object") {
       S.settings = r.data.settings || r.data;
       S.applied = r.data.applied_to_camera;
+      await migrateNotifyPrefs();
     }
     return r;
+  }
+
+  /* Notification preferences used to live only in this browser (roost.notify).
+     Move them to the server once so phone and desktop share the same choices. */
+  let notifyMigrated = false;
+  async function migrateNotifyPrefs() {
+    if (notifyMigrated) return;
+    let local = null;
+    try { const raw = localStorage.getItem("roost.notify"); local = raw == null ? null : JSON.parse(raw); } catch (e) { local = null; }
+    if (!local || typeof local !== "object") { notifyMigrated = true; return; }
+    const server = S.settings && S.settings.notifications;
+    if (server && server.updatedAt != null) { store.del("notify"); notifyMigrated = true; return; }
+    const r = await api("/api/settings", { method: "POST", json: { notifications: {
+      motion: local.motion !== false, birds: local.birds !== false, battery: local.battery !== false, onlyIfUnset: true } } });
+    if (r.ok && r.data && r.data.settings) { S.settings = r.data.settings; store.del("notify"); notifyMigrated = true; }
+    // On 401/403/network failure keep the local copy and retry on a later load.
+  }
+
+  function notifyPrefs() {
+    const n = S.settings && S.settings.notifications;
+    if (n && typeof n === "object") return { motion: n.motion !== false, birds: n.birds !== false, battery: n.battery !== false };
+    const l = store.get("notify", null);
+    if (l && typeof l === "object") return { motion: l.motion !== false, birds: l.birds !== false, battery: l.battery !== false };
+    return { motion: true, birds: true, battery: true };
+  }
+  function alertCategory(e) {
+    if (e && e.alert) return e.alert;
+    const k = String((e && (e.event || e.type || e.kind)) || "").toLowerCase();
+    if (/^(pir|motion|pir_wake|motion_detected)$/.test(k)) return "motion";
+    if (/bird|visit/.test(k)) return "birds";
+    if (/low.*batt|batt.*low/.test(k)) return "battery";
+    return null;
+  }
+  function alertEnabled(e) {
+    // Only categorized alerts (motion, bird visits, low battery) appear in the drawer.
+    const c = alertCategory(e);
+    return !!c && notifyPrefs()[c] !== false;
   }
   async function loadSpecies() {
     const r = await api("/api/birds/species");
@@ -379,7 +417,7 @@
     const st = cam();
     let total = num(st.sd_total), used = num(st.sd_used), free = num(st.sd_free);
     // Values are reported in MB on this camera family.
-    const toGb = (v) => (v == null ? null : v > 1000 ? v / 1024 : v);
+    const toGb = (v) => (v == null ? null : v / 1024);
     if (total == null && used != null && free != null) total = used + free;
     if (used == null && total != null && free != null) used = total - free;
     return { total: toGb(total), used: toGb(used), free: toGb(free) };
@@ -431,7 +469,7 @@
 
   function unreadAlerts() {
     const seen = store.get("alertsSeen", 0);
-    return (S.events || []).filter((e) => { const t = toMs(e.ts || e.time || e.timestamp); return t && t > seen; }).length;
+    return (S.events || []).filter((e) => { const t = toMs(e.ts || e.time || e.timestamp || e.received); return t && t > seen && alertEnabled(e); }).length;
   }
 
   /* ------------------------------------------------------------------ */
@@ -484,10 +522,10 @@
   /* Header actions                                                      */
   /* ------------------------------------------------------------------ */
   async function openAlerts() {
-    const r = await api("/api/events");
+    const [r] = await Promise.all([api("/api/events"), loadSettings()]);
     let events = S.events;
     if (r.ok && r.data) events = asArray(r.data, ["events"]);
-    events = events.slice().reverse();
+    events = events.filter(alertEnabled).slice().reverse();
     const body = events.length ? events.map((e) => {
       const kind = e.event || e.type || e.kind || "event";
       const t = e.ts || e.time || e.timestamp || e.received;
@@ -801,6 +839,13 @@
     else { const v = $("#stage-video"); if (v && v.webkitEnterFullscreen) v.webkitEnterFullscreen(); else toast("Fullscreen unavailable", true); }
   }
 
+  function commandMessage(r, sent, notConnected) {
+    if (!r.ok) return [r.error || "Command failed", true];
+    const d = r.data && typeof r.data === "object" ? r.data : {};
+    if (d.applied_to_camera) return [sent, false];
+    return [notConnected || d.message || "Recorded by Roost; the camera's local control link isn't connected yet", false];
+  }
+
   async function sendCommand(command, extra) {
     const r = await api("/api/ha/command", { method: "POST", json: Object.assign({ command }, extra || {}) });
     return r;
@@ -810,9 +855,8 @@
     const ok = await confirmDialog({ title: "Sound the audible alarm?", message: "This asks the camera to play its alarm sound through the speaker.", confirm: "Sound alarm", danger: true });
     if (!ok) return;
     const r = await sendCommand("audible_alarm");
-    if (r.ok) toast("Alarm command sent");
-    else if (r.missing) toast("Alarm needs the local camera control channel, which isn't connected yet");
-    else toast(r.error || "Alarm command failed", true);
+    const m = commandMessage(r, "Alarm command sent", "Alarm request recorded by Roost, but the camera's local control link isn't connected yet");
+    toast(m[0], m[1]);
   }
 
   async function magicPix() {
@@ -839,10 +883,9 @@
             const ok = await saveSettings({ image: { whiteLight: white ? 0 : 1 } }, true);
             if (ok) toast("White light " + (white ? "off" : "on") + (S.applied === false ? " — saved on Roost server" : ""));
           } else if (a === "sleep") {
-            const r = await sendCommand("sleep");
-            if (r.ok) toast("Sleep command sent");
-            else if (r.missing) toast("Sleep Now needs the local camera control channel, which isn't connected yet");
-            else toast(r.error || "Sleep command failed", true);
+            const r = await sendCommand("sleep_now");
+            const m = commandMessage(r, "Sleep command sent", "Sleep request recorded by Roost, but the camera's local control link isn't connected yet");
+            toast(m[0], m[1]);
           } else if (a === "refresh") {
             await Promise.all([loadStatus(), loadSummary()]);
             render(); toast("Refreshed");
@@ -863,17 +906,17 @@
       active = true;
       btn.classList.add("active"); label.textContent = "Release to stop"; status.textContent = "Connecting talk channel…";
       const r = await sendCommand("talk_start");
-      if (!active) return;
-      if (r.ok) status.textContent = "Talking";
-      else if (r.missing) status.textContent = "Two-way talk needs the local camera control channel (not connected yet)";
+      if (!active) { sendCommand("talk_stop"); status.textContent = ""; return; }
+      const talk = r.data && r.data.state && r.data.state.controls && r.data.state.controls.talk;
+      if (r.ok && talk && talk.active) status.textContent = "Talking";
+      else if (r.ok) status.textContent = "Talk requested, but two-way audio isn't connected to the camera yet";
       else status.textContent = r.error || "Talk unavailable";
     };
     const stop = async () => {
       if (!active) return;
       active = false;
       btn.classList.remove("active"); label.textContent = "Press to speak";
-      const r = await sendCommand("talk_stop");
-      if (r.ok) status.textContent = "";
+      await sendCommand("talk_stop");
     };
     btn.addEventListener("pointerdown", start);
     btn.addEventListener("pointerup", stop);
@@ -1156,7 +1199,7 @@
         res = await api("/api/birds/review/" + v.id + "/empty", { method: "POST", json: {} });
         if (!res.ok && res.missing) res = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: { empty: true, notes } });
       } else if (a === "verify") {
-        res = await api("/api/birds/review/" + v.id + "/confirm", { method: "POST", json: { notes } });
+        res = await api("/api/birds/review/" + v.id + "/confirm", { method: "POST", json: Object.assign({ notes }, species && species !== (v.species || "") ? { species } : {}) });
         if (!res.ok && res.missing) res = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: Object.assign({ verified: true, notes }, species ? { species } : {}) });
       } else {
         res = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: Object.assign({ notes }, species ? { species, verified: true } : {}) });
@@ -1230,7 +1273,8 @@
       const sp = asArray(d.species_stats || d.species || d, ["species_stats", "species", "species_table"]);
       if (sp.length) species = sp.map((x) => typeof x === "string" ? { species: x } : x);
     }
-    if (S.trendDays === 7 && trend.length > 7 && !(r.ok && r.data && (r.data.trend || r.data.daily))) trend = trend.slice(-7).map((t) => Object.assign({}, t, { label: shortDate(t.date, 7) }));
+    if (trend.length > S.trendDays) trend = trend.slice(-S.trendDays);
+    trend = trend.map((t) => Object.assign({}, t, { label: shortDate(t.date, S.trendDays) }));
     const maxH = Math.max.apply(null, hours.map((h) => h.count).concat([1]));
     const maxT = Math.max.apply(null, trend.map((h) => h.count).concat([1]));
     const peak = hours.reduce((a, b) => (b.count > a.count ? b : a), hours[0]);
@@ -1249,7 +1293,7 @@
       "</div>";
     $$("[data-trend]", body).forEach((b) => b.addEventListener("click", () => { S.trendDays = Number(b.dataset.trend); S.patternDays = Math.max(S.patternDays, S.trendDays); renderPatterns(); }));
   }
-  function shortDate(d, days) { const t = new Date(d); if (isNaN(t.getTime())) return String(d || ""); return t.toLocaleDateString(undefined, days > 7 ? { month: "numeric", day: "numeric" } : { weekday: "short" }); }
+  function shortDate(d, days) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || "")); const t = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(d); if (isNaN(t.getTime())) return String(d || ""); return t.toLocaleDateString(undefined, days > 7 ? { month: "numeric", day: "numeric" } : { weekday: "short" }); }
   function hourLabel(h) { h = Number(h); const ap = h >= 12 ? "PM" : "AM"; const hh = h % 12 === 0 ? 12 : h % 12; return hh + " " + ap; }
 
   /* Dataset & model */
@@ -1335,7 +1379,10 @@
     if (r.ok && r.blob && r.blob.size && !(r.blob.type || "").includes("json") || (r.ok && format === "json" && r.blob && r.blob.size)) {
       downloadBlob(r.blob, "roost-bird-dataset." + format); toast("Export downloaded"); return;
     }
-    const visits = await fetchVisits({ limit: "500" });
+    if (r.status !== 404) { toast("Export failed: " + (r.error || (r.status ? "HTTP " + r.status : "server unreachable")), true); return; }
+    const vr = await api("/api/birds/visits?limit=500");
+    if (!vr.ok) { toast("Export failed: " + (vr.error || "could not load visits"), true); return; }
+    const visits = asArray(vr.data, ["visits", "items", "results"]);
     if (format === "json") downloadBlob(new Blob([JSON.stringify({ visits }, null, 2)], { type: "application/json" }), "roost-bird-dataset.json");
     else {
       const cols = ["id", "time", "camera", "species", "confidence", "status", "verified", "empty", "notes", "snapshot_url", "clip_url"];
@@ -1793,9 +1840,9 @@
         "save-motion");
     }
     if (panel === "notifications") {
-      const n = store.get("notify", { motion: true, birds: true, battery: true });
+      const n = notifyPrefs();
       return panelShell("Notification Settings",
-        '<p class="muted small">Choose which alerts appear in the Roost notifications drawer on this browser.</p>' +
+        '<p class="muted small">Choose which alerts appear in the Roost notifications drawer. Saved on the Roost server for all your devices.</p>' +
         line("Motion alerts", switchHtml("n-motion", n.motion !== false)) +
         line("Bird visit alerts", switchHtml("n-birds", n.birds !== false)) +
         line("Low battery alerts", switchHtml("n-battery", n.battery !== false)),
@@ -1880,7 +1927,11 @@
     save.addEventListener("click", async () => {
       let patch = null;
       if (panel === "motion") patch = { pir: { pirSensor: chk("p-pirSensor"), pirSensitivity: val("p-pirSensitivity"), pirRecordTime: val("p-pirRecordTime"), sdCardPirRecordTime: val("p-sdCardPirRecordTime"), pirCooldown: val("p-pirCooldown"), pirRecordingImageQuality: val("p-pirRecordingImageQuality"), sdCardCooldownSwitch: chk("p-sdCardCooldownSwitch"), sdCardCooldownSeconds: val("p-sdCardCooldownSeconds") } };
-      if (panel === "notifications") { store.set("notify", { motion: chk("n-motion"), birds: chk("n-birds"), battery: chk("n-battery") }); toast("Notification preferences saved"); return; }
+      if (panel === "notifications") {
+        const ok = await saveSettings({ notifications: { motion: chk("n-motion"), birds: chk("n-birds"), battery: chk("n-battery") } }, true);
+        if (ok) { store.del("notify"); notifyMigrated = true; toast("Notification preferences saved for all devices"); renderTopbar(); }
+        return;
+      }
       if (panel === "alarm") patch = { audio: { alarmVolume: Number(val("p-alarmVolume")) } };
       if (panel === "video") patch = { image: { recResolution: val("p-recResolution"), videoResolution: val("p-videoResolution"), imageQuality: val("p-imageQuality"), mirrorFlip: chk("p-mirrorFlip") ? 1 : 0 } };
       if (panel === "lights") patch = { image: { whiteLight: chk("p-whiteLight") ? 1 : 0, nightVisionMode: Number(val("p-nightVisionMode")), nightVisionSensitivity: val("p-nightVisionSensitivity") } };
@@ -1950,7 +2001,7 @@
     if (t.dataset.go != null) { go(t.dataset.go); return; }
     if (t.dataset.visit != null) { openVisit(t.dataset.visit); return; }
     if (t.dataset.user != null) { userAction(t.dataset.user); return; }
-    if (t.dataset.panel != null) { go("settings" + (t.dataset.panel ? "/" + t.dataset.panel : "")); return; }
+    if (t.dataset.panel != null) { if (t.dataset.panel === "share") { openShare(); return; } go("settings" + (t.dataset.panel ? "/" + t.dataset.panel : "")); return; }
     if (t.dataset.rvJump != null) { S.review.index = Number(t.dataset.rvJump); drawReview(); return; }
     if (t.dataset.rv != null) {
       const a = t.dataset.rv;

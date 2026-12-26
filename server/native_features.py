@@ -205,6 +205,12 @@ DEFAULT_SETTINGS = {
         "voiceVolume": 100,
         "alarmVolume": 50,
     },
+    "notifications": {
+        "motion": True,
+        "birds": True,
+        "battery": True,
+        "updatedAt": None,
+    },
     "image": {
         "whiteLight": 0,
         "nightVisionMode": 0,
@@ -240,6 +246,9 @@ BOOL_KEYS = {
     ("audio", "liveAudioToggleOn"),
     ("audio", "recordingAudioToggleOn"),
     ("audio", "voiceVolumeSwitch"),
+    ("notifications", "motion"),
+    ("notifications", "birds"),
+    ("notifications", "battery"),
 }
 
 INT_RANGES = {
@@ -322,6 +331,10 @@ def merge_settings(current: dict, update: dict) -> dict:
                 if not isinstance(value, list):
                     raise ValueError("plans must be a list")
                 merged[group][key] = [_validate_plan(p) for p in value]
+                continue
+            if group == "notifications" and key == "updatedAt":
+                # Server-managed timestamp; only meaningful when loading settings.json.
+                merged[group][key] = None if value in (None, "") else int(value)
                 continue
             if group == "sleep" and key == "deviceDormancyWakeTime":
                 merged[group][key] = None if value in (None, "") else int(value)
