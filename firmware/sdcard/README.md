@@ -5,7 +5,7 @@ Copy hardware_test.conf to the root of a FAT32 SD card and insert it while the c
 Keys present in dev_app:
   [hardware_test]
   longlive=1   keep the SoC awake so RTSP can be reached
-  telnet=1     start busybox telnetd
+  telnet=0     1 starts busybox telnetd: a root shell with no password, so only for inspecting
   rtsp=1       start the built-in RTSP server
 
 Expected RTSP paths from dev_app SDP:

@@ -13,7 +13,7 @@ An example file is included at [`firmware/sdcard/hardware_test.conf`](../firmwar
 ```ini
 [hardware_test]
 longlive=1
-telnet=1
+telnet=0
 rtsp=1
 ```
 
@@ -28,7 +28,7 @@ along with the log line `sdcard mounted hardware test cfg exist!`.
 
 ## Steps
 
-1. Format a microSD card as FAT32.
+1. Format a spare microSD card as FAT32. This erases it, including any recordings.
 2. Copy `hardware_test.conf` to the **root** of the card.
 3. Insert the card while the camera is running stock firmware (tested layout: 1.19.900).
 4. Find the camera's IP address in your router or DHCP leases.
@@ -46,9 +46,11 @@ does not install firmware and does not start an OTA update.
 
 ## Security notes
 
-- `telnet=1` opens an unauthenticated root shell on your LAN. Only use it on a
-  trusted network, and set `telnet=0` (or remove the line) once you are done inspecting.
-- Keep the camera blocked from the internet at your router if you want it fully local.
+- `telnet=1` opens an unauthenticated root shell on your LAN. The example leaves it
+  off. Turn it on only on a trusted network while you are inspecting the camera.
+- Never copy a `.fw` file or `UPDATE.zip` to the card. The stock updater can flash those.
+- Blocking the camera from the internet at your router makes it fully local, but it
+  also stops the VicoHome app and anything that relies on the VicoHome cloud.
 - `longlive=1` disables the normal battery-saving sleep cycle while the card is inserted.
 
 ## Why this matters for the custom firmware

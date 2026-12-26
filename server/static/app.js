@@ -685,18 +685,19 @@
     });
   }
 
-  const SD_CONF = "[hardware_test]\nlonglive=1\ntelnet=1\nrtsp=1";
+  const SD_CONF = "[hardware_test]\nlonglive=1\ntelnet=0\nrtsp=1";
 
   function sdGuideHtml(ipValue) {
     const ip = ipValue || "<camera-ip>";
     return '<div class="banner info">' + icon("shield") + "<div><strong>Zero-flash setup.</strong> A small text file on the microSD card turns on the stock RTSP server. Nothing is flashed.</div></div>" +
-      '<ol class="steps"><li>Format a microSD card as FAT32.</li><li>Copy <code>hardware_test.conf</code> to the root of the card.</li><li>Insert the card while the camera runs stock firmware.</li><li>Find the camera IP in your router or DHCP leases.</li><li>Remove the card (or delete the file) to return to normal behavior.</li></ol>' +
+      '<ol class="steps"><li>Format a spare microSD card as FAT32. This erases it, including any recordings.</li><li>Copy <code>hardware_test.conf</code> to the root of the card.</li><li>Insert the card while the camera runs stock firmware.</li><li>Find the camera IP in your router or DHCP leases.</li><li>Remove the card (or delete the file) to return to normal behavior.</li></ol>' +
       '<div class="code" id="sd-conf">' + esc(SD_CONF) + "</div>" +
       '<div class="row"><button class="btn sm" data-dl-conf type="button">' + icon("download") + 'Download hardware_test.conf</button><button class="btn sm" data-copy-conf type="button">' + icon("copy") + "Copy</button></div>" +
       '<label class="field">Camera IP address<input id="rtsp-ip" placeholder="192.168.1.50" value="' + esc(ipValue || "") + '" inputmode="decimal"></label>' +
       '<div class="code" id="rtsp-urls"></div>' +
       '<div class="row"><button class="btn sm" data-copy-rtsp type="button">' + icon("copy") + "Copy RTSP URLs</button></div>" +
-      '<p class="muted small">Set <code>telnet=0</code> after inspecting the camera: telnet opens an unauthenticated shell on your LAN. <code>longlive=1</code> keeps the camera awake, which uses more battery.</p>';
+      '<p class="muted small">This installs nothing, so the camera keeps its VicoHome firmware and account. <code>longlive=1</code> keeps it awake, which uses more battery. Leave <code>telnet=0</code> unless you need to inspect the camera: turning it on opens a shell with no password on your LAN.</p>' +
+      '<div class="banner">' + icon("info") + "<div>Never copy a <code>.fw</code> file or <code>UPDATE.zip</code> to this card. Those can replace the camera's firmware.</div></div>";
   }
 
   function bindSdGuide(el) {
