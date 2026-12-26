@@ -12,6 +12,15 @@ steps to reproduce. Do not include real credentials, tokens, or camera serials.
 - **Local server authentication is off by default.** With `admin_token` empty the
   server accepts requests from anyone who can reach it. Keep it on a trusted LAN,
   or set `admin_token` (or `VICO_ADMIN_TOKEN`) and use share links for other people.
+- With `admin_token` set, the web UI trades the token for a session cookie
+  (`HttpOnly`, `SameSite=Strict`, 30 days). Signing out ends that session on the
+  server, changing `admin_token` ends every admin session, and revoking a share link
+  ends the sessions made with it. `sessions.json` stores hashes, not usable cookies.
+- A cookie only authorizes writes that come from Roost's own address. Behind a
+  reverse proxy, forward the original `Host` header or set `public_base_url`. Forward
+  `X-Forwarded-Proto` too, so the cookie is marked `Secure` over HTTPS.
+- Browsers may keep images and clips they already loaded for up to 30 days, even
+  after signing out. Clear the browser's cache on shared computers.
 - Set `device_token` if you want camera uploads (events, snapshots, clips) to
   require a token.
 - Share links carry their token in the URL. Revoke links you no longer need with

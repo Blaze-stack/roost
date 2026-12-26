@@ -6,6 +6,7 @@ of any other bird-visit application.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 import threading
@@ -33,8 +34,20 @@ CREATE TABLE IF NOT EXISTS visits (
     created REAL NOT NULL,
     updated REAL NOT NULL
 );
+-- Index columns are ascending on purpose: lists are ordered "ts DESC, id DESC",
+-- which SQLite can serve by walking an index that ends in (ts, rowid) backwards.
 CREATE INDEX IF NOT EXISTS visits_ts ON visits(ts);
-CREATE INDEX IF NOT EXISTS visits_species ON visits(species);
+CREATE INDEX IF NOT EXISTS visits_camera_ts ON visits(camera, ts);
+CREATE INDEX IF NOT EXISTS visits_status_ts ON visits(status, ts);
+-- Covers the species filter, the leaderboards, and MAX(ts) per species.
+CREATE INDEX IF NOT EXISTS visits_species_ts ON visits(species, ts, empty);
+DROP INDEX IF EXISTS visits_species;
+-- Partial indexes for the review-state filters. A plain (empty, verified) index
+-- would tempt the planner into using it for "empty = 0", which matches nearly
+-- every row; partial indexes only apply to the exact filters below.
+CREATE INDEX IF NOT EXISTS visits_pending_ts ON visits(ts) WHERE verified = 0 AND empty = 0;
+CREATE INDEX IF NOT EXISTS visits_verified_ts ON visits(ts) WHERE verified = 1 AND empty = 0;
+CREATE INDEX IF NOT EXISTS visits_empty_ts ON visits(ts) WHERE empty = 1;
 
 CREATE TABLE IF NOT EXISTS species (
     name TEXT PRIMARY KEY,
@@ -117,18 +130,62 @@ class VisitDB:
         except Exception:
             self.tz = ZoneInfo("UTC")
         self.lock = threading.Lock()
-        with self._connect() as conn:
+        # One long-lived connection keeps the page cache warm and avoids the WAL
+        # checkpoint SQLite runs whenever the last connection closes. Windows
+        # cannot delete or replace an open file, so there we open per operation.
+        self._keep_open = os.name != "nt"
+        self._conn: sqlite3.Connection | None = None
+        with self.lock, self._connect() as conn:
             conn.executescript(SCHEMA)
+
+    def _open(self) -> sqlite3.Connection:
+        # Sharing across threads is safe because every caller holds self.lock.
+        conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        for pragma in (
+            "busy_timeout = 30000",
+            "journal_mode = WAL",
+            "synchronous = NORMAL",
+            "cache_size = -8192",  # KiB, so 8 MB
+            "temp_store = MEMORY",
+        ):
+            try:
+                conn.execute("PRAGMA " + pragma).fetchall()
+            except sqlite3.OperationalError:
+                pass  # e.g. a filesystem without WAL support; the default still works
+        return conn
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.path, timeout=30)
-        conn.row_factory = sqlite3.Row
+        """Yield a connection for one transaction. The caller must hold self.lock."""
+        conn = self._conn
+        if conn is None:
+            conn = self._open()
+            if self._keep_open:
+                self._conn = conn
         try:
             yield conn
             conn.commit()
+        except BaseException as exc:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            if conn is self._conn and isinstance(exc, sqlite3.DatabaseError):
+                # Start fresh next time rather than reuse a possibly broken handle.
+                self._conn = None
+                conn.close()
+            raise
         finally:
-            conn.close()
+            if not self._keep_open:
+                conn.close()
+
+    def close(self) -> None:
+        """Close the shared connection. It reopens on the next use."""
+        with self.lock:
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                conn.close()
 
     def _row(self, row: sqlite3.Row | None) -> dict | None:
         if row is None:
@@ -226,7 +283,8 @@ class VisitDB:
         values.append(int(visit_id))
         with self.lock, self._connect() as conn:
             conn.execute(f"UPDATE visits SET {', '.join(fields)} WHERE id = ?", values)
-        return self.get(visit_id)
+            row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
+        return self._row(row)
 
     def set_identification(
         self,
@@ -238,13 +296,8 @@ class VisitDB:
         status: str,
         backend: str,
     ) -> dict | None:
-        current = self.get(visit_id)
-        if current is None:
-            return None
-        if current.get("verified"):
-            return current
         with self.lock, self._connect() as conn:
-            conn.execute(
+            changed = conn.execute(
                 """UPDATE visits
                    SET species = ?, confidence = ?, detections = ?, status = ?, backend = ?, updated = ?
                    WHERE id = ? AND verified = 0""",
@@ -257,23 +310,23 @@ class VisitDB:
                     time.time(),
                     int(visit_id),
                 ),
-            )
-        if species:
-            self.remember_species(species)
-        return self.get(visit_id)
+            ).rowcount
+            if species and changed:
+                self._remember(conn, species)
+            row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
+        return self._row(row)
 
     def update_visit(self, visit_id: int, patch: dict) -> dict | None:
-        # Read and write under one lock so a concurrent identification cannot be
-        # overwritten by a stale copy (e.g. a notes-only edit).
-        with self.lock:
-            result = self._update_visit_locked(visit_id, patch)
-        if result and result.get("species") and not result.get("empty"):
-            self.remember_species(result["species"])
+        # Read and write in one locked transaction so a concurrent identification
+        # cannot be overwritten by a stale copy (e.g. a notes-only edit).
+        with self.lock, self._connect() as conn:
+            result = self._update_visit(conn, visit_id, patch)
+            if result and result.get("species") and not result.get("empty"):
+                self._remember(conn, result["species"])
         return result
 
-    def _update_visit_locked(self, visit_id: int, patch: dict) -> dict | None:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
+    def _update_visit(self, conn: sqlite3.Connection, visit_id: int, patch: dict) -> dict | None:
+        row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
         current = self._row(row)
         if current is None:
             return None
@@ -322,39 +375,41 @@ class VisitDB:
         elif "verified" in patch or status in ("verified", "empty"):
             status = "identified" if species else "pending"
 
-        with self._connect() as conn:
-            conn.execute(
-                """UPDATE visits
-                   SET species = ?, confidence = ?, detections = ?, verified = ?, empty = ?,
-                       status = ?, notes = ?, updated = ?
-                   WHERE id = ?""",
-                (
-                    species,
-                    confidence,
-                    json.dumps(detections or []),
-                    1 if verified else 0,
-                    1 if empty else 0,
-                    status,
-                    notes,
-                    time.time(),
-                    int(visit_id),
-                ),
-            )
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
+        conn.execute(
+            """UPDATE visits
+               SET species = ?, confidence = ?, detections = ?, verified = ?, empty = ?,
+                   status = ?, notes = ?, updated = ?
+               WHERE id = ?""",
+            (
+                species,
+                confidence,
+                json.dumps(detections or []),
+                1 if verified else 0,
+                1 if empty else 0,
+                status,
+                notes,
+                time.time(),
+                int(visit_id),
+            ),
+        )
+        row = conn.execute("SELECT * FROM visits WHERE id = ?", (int(visit_id),)).fetchone()
         return self._row(row)
 
     def remember_species(self, name: str) -> None:
+        with self.lock, self._connect() as conn:
+            self._remember(conn, name)
+
+    @staticmethod
+    def _remember(conn: sqlite3.Connection, name: str) -> None:
         name = (name or "").strip()
         if not name:
             return
         now = time.time()
-        with self.lock, self._connect() as conn:
-            conn.execute(
-                """INSERT INTO species (name, first_seen, last_seen) VALUES (?, ?, ?)
-                   ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen""",
-                (name, now, now),
-            )
+        conn.execute(
+            """INSERT INTO species (name, first_seen, last_seen) VALUES (?, ?, ?)
+               ON CONFLICT(name) DO UPDATE SET last_seen = excluded.last_seen""",
+            (name, now, now),
+        )
 
     def list_visits(
         self,
@@ -394,23 +449,19 @@ class VisitDB:
         start = (now - timedelta(days=days_ago)).replace(hour=0, minute=0, second=0, microsecond=0)
         return start.timestamp()
 
-    def _counts(self, since: float | None) -> list[dict]:
-        sql = """SELECT species, COUNT(*) AS count
-                 FROM visits
-                 WHERE empty = 0 AND species IS NOT NULL AND species != ''"""
-        values: list = []
-        if since is not None:
-            sql += " AND ts >= ?"
-            values.append(since)
-        sql += " GROUP BY species ORDER BY count DESC, species ASC"
-        with self.lock, self._connect() as conn:
-            rows = conn.execute(sql, values).fetchall()
-        return [{"species": r["species"], "count": r["count"]} for r in rows]
-
     def summary(self) -> dict:
         today = self._day_start(0)
         week = self._day_start(6)
         with self.lock, self._connect() as conn:
+            # One pass over the species index yields all three leaderboards.
+            rows = conn.execute(
+                """SELECT species, COUNT(*) AS all_time,
+                          SUM(ts >= ?) AS week, SUM(ts >= ?) AS today
+                   FROM visits
+                   WHERE empty = 0 AND species IS NOT NULL AND species != ''
+                   GROUP BY species""",
+                (week, today),
+            ).fetchall()
             total = conn.execute("SELECT COUNT(*) AS n FROM visits").fetchone()["n"]
             pending = conn.execute(
                 "SELECT COUNT(*) AS n FROM visits WHERE verified = 0 AND empty = 0"
@@ -418,13 +469,18 @@ class VisitDB:
             today_visits = conn.execute(
                 "SELECT COUNT(*) AS n FROM visits WHERE ts >= ?", (today,)
             ).fetchone()["n"]
+
+        def leaderboard(period: str) -> list[dict]:
+            counts = [{"species": r["species"], "count": r[period]} for r in rows if r[period]]
+            return sorted(counts, key=lambda c: (-c["count"], c["species"]))
+
         return {
             "today": {
                 "visits": today_visits,
-                "species": self._counts(today),
+                "species": leaderboard("today"),
             },
-            "week": {"species": self._counts(week)},
-            "all_time": {"visits": total, "species": self._counts(None)},
+            "week": {"species": leaderboard("week")},
+            "all_time": {"visits": total, "species": leaderboard("all_time")},
             "pending_review": pending,
             "timezone": str(self.tz),
         }

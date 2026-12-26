@@ -389,13 +389,7 @@ class BirdsRouter:
 
     def suggested_species(self, limit: int = 12) -> list[str]:
         """Most frequent species seen so far, topped up with common feeder visitors."""
-        rows = self._rows(
-            """SELECT species, COUNT(*) AS n FROM visits
-               WHERE empty = 0 AND species IS NOT NULL AND species != ''
-               GROUP BY species ORDER BY n DESC, species ASC"""
-        )
-        observed = [r["species"] for r in rows]
-        return _dedupe(observed + list(SUGGESTED_SPECIES))[:limit]
+        return _dedupe(self._species_names() + list(SUGGESTED_SPECIES))[:limit]
 
     def _species_names(self) -> list[str]:
         rows = self._rows(
@@ -438,9 +432,6 @@ class BirdsRouter:
 
     def confirm(self, visit_id: int, body) -> BirdsResponse:
         data = _parse_json_body(body)
-        current = self.db.get(visit_id)
-        if current is None:
-            return error_response(404, "visit not found")
         patch: dict = {"verified": True, "empty": False}
         species = data.get("species")
         if species is not None and str(species).strip():
@@ -450,28 +441,23 @@ class BirdsRouter:
         visit = self.db.update_visit(visit_id, patch)
         if visit is None:
             return error_response(404, "visit not found")
-        if visit.get("empty") or not visit.get("verified"):
-            # update_visit keeps an empty row empty unless told otherwise; force the confirmed state.
-            self._force(visit_id, verified=1, empty=0,
-                        status="verified" if visit.get("species") else "verified")
-            visit = self.db.get(visit_id)
         return json_response(200, {"ok": True, "visit": visit, "pending_count": self._pending_count()})
 
     def mark_empty(self, visit_id: int, body) -> BirdsResponse:
         data = _parse_json_body(body)
-        if self.db.get(visit_id) is None:
-            return error_response(404, "visit not found")
         patch: dict = {"empty": True}
         if "notes" in data:
             patch["notes"] = str(data.get("notes") or "")
-        self.db.update_visit(visit_id, patch)
+        if self.db.update_visit(visit_id, patch) is None:
+            return error_response(404, "visit not found")
         # Spec: species is the empty string (db.update_visit stores NULL).
         with self.db.lock, self.db._connect() as conn:
             conn.execute(
                 "UPDATE visits SET species = '', verified = 1, empty = 1, status = 'empty', updated = ? WHERE id = ?",
                 (time.time(), visit_id),
             )
-        visit = self.db.get(visit_id)
+            row = conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone()
+        visit = self.db._row(row)
         return json_response(200, {"ok": True, "visit": visit, "pending_count": self._pending_count()})
 
     def reopen(self, visit_id: int, body) -> BirdsResponse:
@@ -488,13 +474,6 @@ class BirdsRouter:
                 (status, notes, time.time(), visit_id),
             )
         return json_response(200, {"ok": True, "visit": self.db.get(visit_id), "pending_count": self._pending_count()})
-
-    def _force(self, visit_id: int, *, verified: int, empty: int, status: str) -> None:
-        with self.db.lock, self.db._connect() as conn:
-            conn.execute(
-                "UPDATE visits SET verified = ?, empty = ?, status = ?, updated = ? WHERE id = ?",
-                (verified, empty, status, time.time(), visit_id),
-            )
 
     # ---- gallery -------------------------------------------------------------
 
@@ -666,11 +645,14 @@ class BirdsRouter:
     _LABELED = "(verified = 1 OR (species IS NOT NULL AND species != ''))"
 
     def dataset(self, q: dict | None = None) -> BirdsResponse:
-        total = int(self._one("SELECT COUNT(*) AS n FROM visits").get("n") or 0)
-        labeled = int(self._one("SELECT COUNT(*) AS n FROM visits WHERE " + self._LABELED).get("n") or 0)
-        verified = int(self._one("SELECT COUNT(*) AS n FROM visits WHERE verified = 1 AND empty = 0").get("n") or 0)
-        empty = int(self._one("SELECT COUNT(*) AS n FROM visits WHERE empty = 1").get("n") or 0)
-        pending = self._pending_count()
+        totals = self._one(
+            """SELECT COUNT(*) AS total,
+                      SUM(CASE WHEN """ + self._LABELED + """ THEN 1 ELSE 0 END) AS labeled,
+                      SUM(CASE WHEN verified = 1 AND empty = 0 THEN 1 ELSE 0 END) AS verified,
+                      SUM(CASE WHEN empty = 1 THEN 1 ELSE 0 END) AS empty_count,
+                      SUM(CASE WHEN verified = 0 AND empty = 0 THEN 1 ELSE 0 END) AS pending
+               FROM visits"""
+        )
         breakdown = self._rows(
             """SELECT species, COUNT(*) AS count,
                       SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END) AS verified_count
@@ -683,11 +665,12 @@ class BirdsRouter:
             for r in breakdown
         ]
         return json_response(200, {
-            "total_visits": total,
-            "labeled_count": labeled,
-            "verified_count": verified,
-            "empty_count": empty,
-            "pending_count": pending,
+            # SUM() is NULL on an empty table.
+            "total_visits": int(totals["total"] or 0),
+            "labeled_count": int(totals["labeled"] or 0),
+            "verified_count": int(totals["verified"] or 0),
+            "empty_count": int(totals["empty_count"] or 0),
+            "pending_count": int(totals["pending"] or 0),
             "species_breakdown": species_breakdown,
             "export": {
                 "json": "/api/birds/dataset/export?format=json",
@@ -898,8 +881,6 @@ class BirdsRouter:
 
     def visit_update(self, visit_id: int, body) -> BirdsResponse:
         patch = _parse_json_body(body)
-        if self.db.get(visit_id) is None:
-            return error_response(404, "visit not found")
         if patch.get("empty") in (True, 1, "1", "true", "yes"):
             return self.mark_empty(visit_id, patch)
         visit = self.db.update_visit(visit_id, patch)

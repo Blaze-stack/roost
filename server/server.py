@@ -12,11 +12,13 @@ Configuration: environment variables override config.yaml.
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import html
 import json
 import os
+import re
 import secrets
 import socket
 import struct
@@ -31,8 +33,31 @@ from native_features import FEATURE_CATALOG, default_settings, merge_settings
 from db import VisitDB
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
-from birds_api import BirdsRouter, required_role as birds_required_role, send_response as send_birds_response
+from birds_api import BirdsRouter, required_role as birds_required_role
 from ha_api import SERVER_VERSION, HomeAssistantBridge
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+CONTENT_TYPES = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
+    ".mp4": "video/mp4", ".webm": "video/webm",
+    ".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t",
+    ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8", ".svg": "image/svg+xml",
+}
+GZIP_TYPES = ("application/json", "application/javascript", "image/svg+xml")
+GZIP_MIN_BYTES = 1024
+
+# Uploaded media is written once under a unique name and never edited.
+CACHE_MEDIA = "private, max-age=2592000, immutable"
+CACHE_ASSET = "public, max-age=31536000, immutable"
+CACHE_REVALIDATE = "no-cache"
+CACHE_NEVER = "no-store"
+
+SESSION_COOKIE = "roost_session"
+SHARE_COOKIE = "vico_token"
+SESSION_SECONDS = 30 * 24 * 3600
+MAX_SESSIONS = 200
 
 DEFAULTS = {
     "http_host": "0.0.0.0",
@@ -169,10 +194,16 @@ def mqtt_str(s: str) -> bytes:
 
 
 class MqttPublisher:
+    RETRY_SECONDS = 15
+
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.lock = threading.Lock()
         self.sock = None
+        # After a failed connect, skip publishing until this time. Without it, every
+        # message of a state update waits for its own connect timeout, on the camera's
+        # upload request.
+        self.retry_at = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -193,7 +224,9 @@ class MqttPublisher:
         if password:
             flags |= 0x40
             payload += mqtt_str(password)
-        vh = mqtt_str("MQTT") + bytes([4, flags]) + struct.pack("!H", 30)
+        # Keepalive 0: this publisher never sends pings, so any other value lets the
+        # broker drop the connection while the camera is quiet.
+        vh = mqtt_str("MQTT") + bytes([4, flags]) + struct.pack("!H", 0)
         body = vh + payload
         packet = bytes([0x10]) + mqtt_remaining_length(len(body)) + body
         s.sendall(packet)
@@ -209,8 +242,15 @@ class MqttPublisher:
         if isinstance(payload, str):
             payload = payload.encode("utf-8")
         with self.lock:
+            if self.sock is None:
+                if time.monotonic() < self.retry_at:
+                    return False
+                try:
+                    self._connect()
+                except Exception:
+                    self.retry_at = time.monotonic() + self.RETRY_SECONDS
+                    return False
             try:
-                self._connect()
                 body = mqtt_str(topic) + payload
                 header = 0x30 | (0x01 if retain else 0x00)
                 packet = bytes([header]) + mqtt_remaining_length(len(body)) + body
@@ -323,6 +363,9 @@ class State:
                     self.shares = loaded
             except Exception:
                 pass
+        self.sessions_path = self.data / "sessions.json"
+        self.sessions: dict[str, dict] = self._load_sessions()
+        self._latest_snapshot: tuple[int, Path | None] | None = None
 
     def base_topic(self) -> str:
         return f"{self.cfg['mqtt_prefix']}/{self.cfg['camera_name']}"
@@ -621,6 +664,7 @@ class State:
             if "mqtt_password" in explicit:
                 self.cfg["mqtt_password"] = str(saved.get("mqtt_password") or "")
             sock, self.mqtt.sock = self.mqtt.sock, None
+            self.mqtt.retry_at = 0.0
         if sock is not None:
             try:
                 sock.close()
@@ -650,8 +694,7 @@ class State:
             return None
         if payload[:3] == b"\xff\xd8\xff" or payload[:8] == b"\x89PNG\r\n\x1a\n":
             suffix = ".jpg" if payload[:3] == b"\xff\xd8\xff" else ".png"
-            name = f"shadow_{int(time.time() * 1000)}{suffix}"
-            (self.data / "snapshots" / name).write_bytes(payload)
+            name = self.store_media("snapshots", payload, suffix, prefix="shadow_")
             self.record_event({"event": "shadow_snapshot", "file": name, "topic": topic})
             return self.note_visit(source="shadow", snapshot_name=name)
         try:
@@ -667,10 +710,50 @@ class State:
             return self.note_visit(source="shadow", camera=str(event.get("camera") or self.cfg.get("camera_name")))
         return None
 
+    def store_media(self, folder: str, body: bytes, suffix: str, prefix: str = "") -> str:
+        """Save an upload under a unique name and return that name.
+
+        The file appears in one step, so nothing can list, serve or cache a partial upload.
+        """
+        root = self.data / folder
+        stamp = int(time.time() * 1000)
+        while True:
+            name = f"{prefix}{stamp}{suffix}"
+            tmp = root / (name + PARTIAL_SUFFIX)
+            stamp += 1
+            try:
+                fh = tmp.open("xb")  # exclusive, so it also reserves the name
+            except FileExistsError:
+                continue
+            try:
+                with fh:
+                    taken = (root / name).exists()
+                    if not taken:
+                        fh.write(body)
+                if taken:
+                    tmp.unlink(missing_ok=True)
+                    continue
+                os.replace(tmp, root / name)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                raise
+            return name
+
     def latest_snapshot(self) -> Path | None:
-        snap_dir = self.data / "snapshots"
-        files = sorted(snap_dir.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True)
-        return files[0] if files else None
+        folder = self.data / "snapshots"
+        try:
+            stamp = folder.stat().st_mtime_ns
+        except OSError:
+            return None
+        cached = self._latest_snapshot
+        # Adding a file changes the directory mtime. Ignore the cache while that mtime
+        # is recent, because two quick uploads can share one timestamp tick.
+        if cached and cached[0] == stamp and time.time() - stamp / 1e9 > 2:
+            return cached[1]
+        newest = max(_scan_files(folder), key=lambda item: item[1].st_mtime_ns, default=None)
+        path = folder / newest[0] if newest else None
+        self._latest_snapshot = (stamp, path)
+        return path
 
     def start_hls(self) -> None:
         url = self.cfg.get("camera_rtsp_url") or ""
@@ -758,17 +841,11 @@ class State:
         )
 
     def list_clips(self) -> list[dict]:
-        folder = self.data / "clips"
-        items = []
-        for path in sorted(folder.glob("*"), key=lambda p: p.stat().st_mtime, reverse=True):
-            if path.is_file():
-                items.append({
-                    "file": path.name,
-                    "bytes": path.stat().st_size,
-                    "mtime": int(path.stat().st_mtime),
-                    "url": f"/clips/{path.name}",
-                })
-        return items
+        files = sorted(_scan_files(self.data / "clips"), key=lambda item: item[1].st_mtime_ns, reverse=True)
+        return [
+            {"file": name, "bytes": st.st_size, "mtime": int(st.st_mtime), "url": f"/clips/{name}"}
+            for name, st in files
+        ]
 
     def auth_enabled(self) -> bool:
         return bool(self.cfg.get("admin_token"))
@@ -781,17 +858,88 @@ class State:
         admin = str(self.cfg.get("admin_token") or "")
         if admin and _digest_eq(token, admin):
             return "admin"
-        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        now = int(time.time())
+        share = self.share_for_token(token)
+        return (share.get("role") or "viewer") if share else None
+
+    def share_for_token(self, token: str) -> dict | None:
+        """The active share link this token belongs to, whether or not auth is enabled."""
+        digest = _sha256(token)
         with self.lock:
             for share in self.shares:
-                if share.get("revoked"):
-                    continue
-                if share.get("expires") and int(share["expires"]) < now:
-                    continue
-                if hmac.compare_digest(str(share.get("token_hash", "")), digest):
-                    return share.get("role") or "viewer"
+                if _share_active(share) and hmac.compare_digest(str(share.get("token_hash", "")), digest):
+                    return dict(share)
         return None
+
+    # ---- browser sessions ----------------------------------------------------
+    # <img> and <video> cannot send an Authorization header, so the web UI trades its
+    # token for an HttpOnly cookie. sessions.json never holds a usable credential: it is
+    # keyed by a hash of the cookie, and admin sessions store an HMAC of the admin token
+    # keyed by the cookie, so changing the token signs every browser out.
+
+    def _load_sessions(self) -> dict[str, dict]:
+        try:
+            loaded = json.loads(self.sessions_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(loaded, dict):
+            return {}
+        return {k: v for k, v in loaded.items()
+                if isinstance(v, dict) and isinstance(v.get("expires"), (int, float))}
+
+    def _save_sessions(self) -> None:
+        """Caller holds self.lock."""
+        self._atomic_write(self.sessions_path, json.dumps(self.sessions, indent=2))
+
+    def create_session(self, token: str) -> str | None:
+        """Exchange a valid admin or share token for a new session id."""
+        if not token:
+            return None
+        sid = secrets.token_urlsafe(32)
+        now = int(time.time())
+        record: dict = {"created": now, "expires": now + SESSION_SECONDS}
+        admin = str(self.cfg.get("admin_token") or "")
+        if admin and _digest_eq(token, admin):
+            record["admin"] = _keyed_hash(sid, admin)
+        else:
+            share = self.share_for_token(token)
+            if share is None:
+                return None
+            record["share_id"] = share.get("id")
+        with self.lock:
+            live = sorted(
+                ((k, v) for k, v in self.sessions.items() if v["expires"] > now),
+                key=lambda item: item[1]["expires"],
+            )
+            self.sessions = dict(live[-(MAX_SESSIONS - 1):])
+            self.sessions[_sha256(sid)] = record
+            self._save_sessions()
+        return sid
+
+    def role_for_session(self, sid: str | None) -> str | None:
+        if not sid:
+            return None
+        with self.lock:
+            record = self.sessions.get(_sha256(sid))
+            if not record or record["expires"] <= time.time():
+                return None
+            share_id = record.get("share_id")
+            if share_id:
+                # Looked up every time, so revoking a share link also ends its sessions.
+                for share in self.shares:
+                    if share.get("id") == share_id and _share_active(share):
+                        return share.get("role") or "viewer"
+                return None
+        admin = str(self.cfg.get("admin_token") or "")
+        if admin and hmac.compare_digest(str(record.get("admin", "")), _keyed_hash(sid, admin)):
+            return "admin"
+        return None
+
+    def end_session(self, sid: str | None) -> None:
+        if not sid:
+            return
+        with self.lock:
+            if self.sessions.pop(_sha256(sid), None) is not None:
+                self._save_sessions()
 
     def create_share(self, name: str, role: str, expires_in: int | None) -> dict:
         if role not in ("viewer", "operator"):
@@ -1042,8 +1190,96 @@ class HaCommandListener(threading.Thread):
 STATE: State | None = None
 
 
+PARTIAL_SUFFIX = ".part"
+
+
 def _digest_eq(a: str, b: str) -> bool:
     return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _keyed_hash(key: str, text: str) -> str:
+    return hmac.new(key.encode("utf-8"), text.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _share_active(share: dict) -> bool:
+    if share.get("revoked"):
+        return False
+    return not share.get("expires") or int(share["expires"]) >= int(time.time())
+
+
+def _scan_files(folder: Path) -> list[tuple[str, os.stat_result]]:
+    """(name, stat) for each finished file in a folder, with one stat call per file."""
+    found = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file() and not entry.name.endswith(PARTIAL_SUFFIX):
+                        found.append((entry.name, entry.stat()))
+                except OSError:
+                    continue  # deleted while scanning
+    except OSError:
+        pass
+    return found
+
+
+def _parse_range(value: str, size: int) -> tuple[int, int] | str | None:
+    """Parse a single byte range into inclusive (start, end).
+
+    Returns None when the header should be ignored (malformed or multi-range) and
+    "unsatisfiable" when the client needs a 416.
+    """
+    m = re.fullmatch(r"bytes=([0-9]{0,18})-([0-9]{0,18})", value.strip())
+    if not m or not (m.group(1) or m.group(2)):
+        return None
+    if m.group(1):
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else size - 1
+        if m.group(2) and end < start:
+            return None
+        end = min(end, size - 1)
+    else:
+        start = max(0, size - int(m.group(2)))
+        end = size - 1
+    return (start, end) if start < size else "unsatisfiable"
+
+
+# name -> (mtime_ns, body, gzipped body, digest)
+_ASSETS: dict[str, tuple[int, bytes, bytes, str]] = {}
+
+
+def load_asset(name: str) -> tuple[bytes, bytes, str] | None:
+    """Return (body, gzipped body, digest) for a UI file, re-reading it only when it changes."""
+    path = STATIC_DIR / name
+    try:
+        if not path.is_file():
+            return None
+        stamp = path.stat().st_mtime_ns
+        cached = _ASSETS.get(name)
+        if cached is None or cached[0] != stamp:
+            body = path.read_bytes()
+            cached = (stamp, body, gzip.compress(body, 9, mtime=0), hashlib.sha256(body).hexdigest()[:16])
+            _ASSETS[name] = cached
+    except OSError:
+        return None
+    return cached[1:]
+
+
+def index_page() -> bytes | None:
+    """The app shell, with versioned asset URLs so CSS and JS can be cached for good."""
+    page = load_asset("index.html")
+    if page is None:
+        return None
+    body = page[0]
+    for name in ("app.css", "app.js"):
+        asset = load_asset(name)
+        if asset:
+            body = body.replace(f"/static/{name}\"".encode(), f"/static/{name}?v={asset[2]}\"".encode())
+    return body
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1052,47 +1288,215 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
 
-    def _send(self, code: int, body: bytes, content_type: str) -> None:
+    def _start(self, code: int, headers: dict) -> None:
+        """Send the status line and headers. A list value repeats the header."""
         self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # Share links carry their token in the URL; keep it out of Referer headers.
+        self.send_header("Referrer-Policy", "same-origin")
+        for key, value in headers.items():
+            for item in value if isinstance(value, list) else [value]:
+                self.send_header(key, item)
         self.end_headers()
-        self.wfile.write(body)
 
-    def _json(self, code: int, obj) -> None:
-        self._send(code, json.dumps(obj).encode("utf-8"), "application/json")
+    def _accepts_gzip(self) -> bool:
+        for part in (self.headers.get("Accept-Encoding") or "").lower().split(","):
+            name, _, params = part.partition(";")
+            if name.strip() == "gzip":
+                return not re.fullmatch(r"\s*q=0(\.0*)?\s*", params)
+        return False
+
+    def _etag_matches(self, etag: str) -> bool:
+        sent = self.headers.get("If-None-Match")
+        if not sent:
+            return False
+        if sent.strip() == "*":
+            return True
+        # Weak comparison, as required for If-None-Match.
+        return etag.replace("W/", "", 1) in [t.strip().replace("W/", "", 1) for t in sent.split(",")]
+
+    def _send(self, code: int, body: bytes, content_type: str, headers: dict | None = None,
+              gzipped: bytes | None = None) -> None:
+        out = {"Content-Type": content_type, "Cache-Control": CACHE_NEVER}
+        out.update(headers or {})
+        if "ETag" in out and code == 200 and self._etag_matches(out["ETag"]):
+            code, body, gzipped = 304, b"", None
+        kind = content_type.split(";", 1)[0]
+        if kind.startswith("text/") or kind in GZIP_TYPES:
+            out["Vary"] = "Accept-Encoding"
+            if len(body) >= GZIP_MIN_BYTES and self._accepts_gzip():
+                body = gzipped if gzipped is not None else gzip.compress(body, 5, mtime=0)
+                out["Content-Encoding"] = "gzip"
+        if code != 304:
+            out["Content-Length"] = str(len(body))
+        try:
+            self._start(code, out)
+            if self.command != "HEAD":
+                self.wfile.write(body)
+        except ConnectionError:
+            self.close_connection = True  # the client left before the response finished
+
+    def _send_file(self, path: Path, cache: str) -> None:
+        """Stream a file from disk with ETag and single byte-range support."""
+        try:
+            fh = path.open("rb")
+        except OSError:
+            self._json(404, {"error": "not found"})
+            return
+        with fh:
+            st = os.fstat(fh.fileno())
+            size = st.st_size
+            etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+            headers = {
+                "Content-Type": CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+                "Cache-Control": cache,
+                "ETag": etag,
+                "Accept-Ranges": "bytes",
+            }
+            code, start, end = 200, 0, size - 1
+            if self._etag_matches(etag):
+                code = 304
+            elif self.headers.get("Range") and self.headers.get("If-Range", etag) == etag:
+                wanted = _parse_range(self.headers["Range"], size)
+                if wanted == "unsatisfiable":
+                    self._send(416, b"", headers["Content-Type"], {"Content-Range": f"bytes */{size}"})
+                    return
+                if wanted is not None:
+                    code = 206
+                    start, end = wanted
+                    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+            length = end - start + 1
+            if code != 304:
+                headers["Content-Length"] = str(length)
+            try:
+                self._start(code, headers)
+                if self.command != "HEAD" and code != 304 and length > 0:
+                    self.connection.sendfile(fh, start, length)
+            except ConnectionError:
+                self.close_connection = True  # normal when a player seeks or the tab closes
+
+    def _send_media(self, folder: str, name: str, cache: str = CACHE_MEDIA) -> None:
+        """Serve one file that sits directly inside a data folder."""
+        assert STATE is not None
+        root = (STATE.data / folder).resolve()
+        target = (root / name).resolve()
+        if not name or target.parent != root or name.endswith(PARTIAL_SUFFIX) or not target.is_file():
+            self._json(404, {"error": "not found"})
+            return
+        self._send_file(target, cache)
+
+    def _json(self, code: int, obj, headers: dict | None = None) -> None:
+        self._send(code, json.dumps(obj).encode("utf-8"), "application/json", headers)
 
     def _read_body(self) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
+        if n < 0:
+            raise ValueError("bad content length")
         if n > 32 * 1024 * 1024:
             raise ValueError("body too large")
         return self.rfile.read(n) if n else b""
 
-
-    def _token(self) -> str | None:
+    def _explicit_token(self) -> str | None:
+        """A token the caller sent on purpose, as opposed to a cookie the browser attached."""
         auth = self.headers.get("Authorization") or ""
         if auth.lower().startswith("bearer "):
             return auth.split(" ", 1)[1].strip()
         query = parse_qs(urlparse(self.path).query)
-        if query.get("token"):
-            return query["token"][0]
-        cookie = self.headers.get("Cookie") or ""
-        for part in cookie.split(";"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                if k.strip() == "vico_token":
-                    return v.strip()
+        return query["token"][0] if query.get("token") else None
+
+    def _cookie(self, name: str) -> str | None:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            key, sep, value = part.partition("=")
+            if sep and key.strip() == name:
+                return value.strip()
         return None
+
+    def _token(self) -> str | None:
+        return self._explicit_token() or self._cookie(SHARE_COOKIE)
+
+    def _same_origin(self) -> bool:
+        """Whether a cookie may authorize this request.
+
+        SameSite ignores ports, so another web app on the same host still counts as
+        same-site. Browsers send Origin with every write, which settles it.
+        """
+        assert STATE is not None
+        origin = self.headers.get("Origin")
+        if not origin:
+            return True
+        ours = {self.headers.get("Host"), self.headers.get("X-Forwarded-Host"),
+                urlparse(str(STATE.cfg.get("public_base_url") or "")).netloc,
+                urlparse(str(STATE.ha.ha_config().get("public_base_url") or "")).netloc}
+        return urlparse(origin).netloc.lower() in {host.lower() for host in ours if host}
+
+    def _cookie_role(self) -> str | None:
+        assert STATE is not None
+        return (STATE.role_for_session(self._cookie(SESSION_COOKIE))
+                or STATE.role_for_token(self._cookie(SHARE_COOKIE)))
 
     def _role(self) -> str | None:
         assert STATE is not None
-        return STATE.role_for_token(self._token())
+        token = self._explicit_token()
+        if token or not STATE.auth_enabled():
+            return STATE.role_for_token(token)
+        if self.command not in ("GET", "HEAD") and not self._same_origin():
+            return None
+        return self._cookie_role()
+
+    def _session_info(self) -> dict:
+        assert STATE is not None
+        role = self._role()
+        return {
+            "auth_enabled": STATE.auth_enabled(),
+            "authenticated": role is not None,
+            "role": role,
+            # True only when the cookie itself came back, so the UI knows it can drop the token.
+            "session": STATE.role_for_session(self._cookie(SESSION_COOKIE)) is not None,
+        }
+
+    def _login(self, body: bytes) -> None:
+        assert STATE is not None
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except ValueError:
+            self._json(400, {"error": "invalid json"})
+            return
+        token = data.get("token") if isinstance(data, dict) else None
+        token = token.strip() if isinstance(token, str) else self._explicit_token()
+        if not STATE.auth_enabled():
+            self._json(200, {"ok": True, **self._session_info()})
+            return
+        sid = STATE.create_session(token or "")
+        if sid is None:
+            self._json(401, {"error": "invalid token"})
+            return
+        STATE.end_session(self._cookie(SESSION_COOKIE))
+        self._json(200, {
+            "ok": True, "auth_enabled": True, "authenticated": True, "role": STATE.role_for_session(sid),
+            "expires_in": SESSION_SECONDS,
+        }, {"Set-Cookie": self._set_cookie(SESSION_COOKIE, sid, SESSION_SECONDS)})
+
+    def _logout(self) -> None:
+        assert STATE is not None
+        STATE.end_session(self._cookie(SESSION_COOKIE))
+        # Clear the share-link cookie too, or the browser would stay signed in as a viewer.
+        self._json(200, {"ok": True}, {"Set-Cookie": [
+            self._set_cookie(SESSION_COOKIE, "", 0),
+            self._set_cookie(SHARE_COOKIE, "", 0),
+        ]})
+
+    def _set_cookie(self, name: str, value: str, max_age: int) -> str:
+        secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") or "").lower() == "https" else ""
+        return f"{name}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Strict{secure}"
 
     def _require(self, minimum: str) -> str | None:
         role = self._role()
         order = {"viewer": 1, "operator": 2, "admin": 3}
         if role is None:
-            self._json(401, {"error": "authentication required"})
+            if self._cookie_role() and not self._explicit_token() and not self._same_origin():
+                self._json(403, {"error": "cross-origin request blocked; set public_base_url if Roost is behind a proxy"})
+            else:
+                self._json(401, {"error": "authentication required"})
             return None
         if order.get(role, 0) < order[minimum]:
             self._json(403, {"error": "insufficient role", "role": role})
@@ -1108,7 +1512,9 @@ class Handler(BaseHTTPRequestHandler):
         for token in candidates:
             if token and _digest_eq(token, expected):
                 return True
-        if STATE.auth_enabled() and any(STATE.role_for_token(t) == "admin" for t in candidates if t):
+        if STATE.auth_enabled() and (
+            self._role() == "admin" or any(STATE.role_for_token(t) == "admin" for t in candidates if t)
+        ):
             return True
         self._json(401, {"error": "device token required"})
         return False
@@ -1129,7 +1535,7 @@ class Handler(BaseHTTPRequestHandler):
                     return True
             resp = STATE.birds_api.handle(method, path, urlparse(self.path).query, body,
                                           self.headers.get("Content-Type") or "")
-            send_birds_response(self, resp)
+            self._send(resp.status, resp.body, resp.content_type, resp.headers)
             if method in ("POST", "PUT", "PATCH") and 200 <= resp[0] < 300 and path != "/api/birds/identify":
                 visit = None
                 try:
@@ -1184,44 +1590,30 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/healthz":
             self._json(200, {"ok": True, "name": "Roost"})
             return
+        if path == "/api/auth/session":
+            self._json(200, self._session_info())
+            return
         if path.startswith("/share/"):
             token = path[len("/share/"):]
-            role = STATE.role_for_token(token)
-            if STATE.auth_enabled() and role is None:
-                # role_for_token returns admin when auth is disabled, so None means invalid
+            share = STATE.share_for_token(token)
+            if share:
+                role = share.get("role") or "viewer"
+            else:
+                # The admin token also opens this page, but only when auth is on.
+                role = STATE.role_for_token(token) if STATE.auth_enabled() else None
+            if role is None:
                 self._json(403, {"error": "invalid or expired share"})
                 return
-            if not STATE.auth_enabled():
-                # still validate share token when auth is off
-                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-                ok = False
-                now = int(time.time())
-                with STATE.lock:
-                    for share in STATE.shares:
-                        if share.get("revoked"):
-                            continue
-                        if share.get("expires") and int(share["expires"]) < now:
-                            continue
-                        if hmac.compare_digest(str(share.get("token_hash", "")), digest):
-                            ok = True
-                            role = share.get("role") or "viewer"
-                if not ok:
-                    self._json(403, {"error": "invalid or expired share"})
-                    return
-            page = share_html(STATE, token, role or "viewer")
-            body = page.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Set-Cookie", f"vico_token={token}; Path=/; HttpOnly; SameSite=Lax")
-            self.end_headers()
-            self.wfile.write(body)
+            self._send(200, share_html(STATE, token, role).encode("utf-8"), "text/html; charset=utf-8",
+                       {"Set-Cookie": f"{SHARE_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax"})
             return
         if path in ("/", "/dashboard"):
-            index = Path(__file__).resolve().parent / "static" / "index.html"
-            if index.is_file():
+            body = index_page()
+            if body is not None:
                 # The app shell holds no data; every API call it makes is still authorized.
-                self._send(200, index.read_bytes(), "text/html; charset=utf-8")
+                etag = f'W/"{hashlib.sha256(body).hexdigest()[:16]}"'
+                self._send(200, body, "text/html; charset=utf-8",
+                           {"Cache-Control": CACHE_REVALIDATE, "ETag": etag})
                 return
             # The fallback dashboard shows camera status and events, so it needs auth.
             if self._require("viewer") is None:
@@ -1259,7 +1651,8 @@ class Handler(BaseHTTPRequestHandler):
             if self._require("viewer") is None:
                 return
             with STATE.lock:
-                self._json(200, {"events": list(STATE.events)})
+                events = list(STATE.events)
+            self._json(200, {"events": events})
             return
         if path == "/snapshot.jpg":
             if self._require("viewer") is None:
@@ -1268,9 +1661,8 @@ class Handler(BaseHTTPRequestHandler):
             if not snap:
                 self._json(404, {"error": "no snapshot"})
                 return
-            data = snap.read_bytes()
-            ctype = "image/jpeg" if snap.suffix.lower() in (".jpg", ".jpeg") else "application/octet-stream"
-            self._send(200, data, ctype)
+            # The URL is fixed but the image changes, so clients revalidate with the ETag.
+            self._send_file(snap, CACHE_REVALIDATE)
             return
         if path.startswith("/hls/"):
             if self._require("viewer") is None:
@@ -1279,58 +1671,8 @@ class Handler(BaseHTTPRequestHandler):
             if ".." in rel or rel.startswith("/"):
                 self._json(400, {"error": "bad path"})
                 return
-            target = STATE.data / "hls" / rel
-            if not target.is_file():
-                self._json(404, {"error": "not found"})
-                return
-            ctype = "application/vnd.apple.mpegurl" if target.suffix == ".m3u8" else "video/mp2t"
-            self._send(200, target.read_bytes(), ctype)
-            return
-
-
-
-        if path == "/api/birds/summary":
-            if self._require("viewer") is None:
-                return
-            summary = STATE.db.summary()
-            summary["classifier"] = STATE.birds.status()
-            self._json(200, summary)
-            return
-        if path == "/api/birds/visits":
-            if self._require("viewer") is None:
-                return
-            query = parse_qs(urlparse(self.path).query)
-            visits = STATE.db.list_visits(
-                limit=int(query.get("limit", ["50"])[0]),
-                offset=int(query.get("offset", ["0"])[0]),
-                species=(query.get("species") or [None])[0],
-                status=(query.get("status") or [None])[0],
-                camera=(query.get("camera") or [None])[0],
-            )
-            self._json(200, {"visits": visits})
-            return
-        if path.startswith("/api/birds/visits/"):
-            if self._require("viewer") is None:
-                return
-            raw_id = path[len("/api/birds/visits/"):]
-            if not raw_id.isdigit():
-                self._json(400, {"error": "bad visit id"})
-                return
-            visit = STATE.db.get(int(raw_id))
-            if not visit:
-                self._json(404, {"error": "visit not found"})
-                return
-            self._json(200, {"visit": visit})
-            return
-        if path == "/api/birds/species":
-            if self._require("viewer") is None:
-                return
-            self._json(200, STATE.db.species_list())
-            return
-        if path == "/api/birds/classifier":
-            if self._require("viewer") is None:
-                return
-            self._json(200, STATE.birds.status())
+            # ffmpeg reuses segment names after a restart, so they are not immutable.
+            self._send_media("hls", rel, CACHE_REVALIDATE)
             return
         if path.startswith("/media/"):
             if self._require("viewer") is None:
@@ -1345,29 +1687,24 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) != 2 or parts[0] not in ("snapshots", "clips") or not parts[1]:
                 self._json(404, {"error": "not found"})
                 return
-            root = (STATE.data / parts[0]).resolve()
-            target = (root / parts[1]).resolve()
-            if not target.is_relative_to(root) or not target.is_file():
-                self._json(404, {"error": "not found"})
-                return
-            suffix = target.suffix.lower()
-            ctype = {
-                ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-                ".webp": "image/webp", ".mp4": "video/mp4",
-            }.get(suffix, "application/octet-stream")
-            self._send(200, target.read_bytes(), ctype)
+            self._send_media(parts[0], parts[1])
             return
         if path.startswith("/static/"):
             name = path[len("/static/"):]
             if not name or "/" in name or ".." in name:
                 self._json(400, {"error": "bad path"})
                 return
-            target = Path(__file__).resolve().parent / "static" / name
-            if not target.is_file():
+            asset = load_asset(name)
+            if asset is None:
                 self._json(404, {"error": "not found"})
                 return
-            ctype = {".css": "text/css", ".js": "application/javascript", ".svg": "image/svg+xml"}.get(target.suffix, "application/octet-stream")
-            self._send(200, target.read_bytes(), ctype)
+            body, gzipped, digest = asset
+            # Only a URL carrying the current digest may be cached without revalidation.
+            versioned = parse_qs(urlparse(self.path).query).get("v") == [digest]
+            self._send(200, body, CONTENT_TYPES.get(Path(name).suffix, "application/octet-stream"), {
+                "Cache-Control": CACHE_ASSET if versioned else CACHE_REVALIDATE,
+                "ETag": f'W/"{digest}"',
+            }, gzipped=gzipped)
             return
 
         if path == "/api/unsubscribird/status":
@@ -1409,19 +1746,12 @@ class Handler(BaseHTTPRequestHandler):
             if not name or "/" in name or ".." in name:
                 self._json(400, {"error": "bad path"})
                 return
-            target = STATE.data / "clips" / name
-            if not target.is_file():
-                self._json(404, {"error": "not found"})
-                return
-            self._send(200, target.read_bytes(), "video/mp4")
+            self._send_media("clips", name)
             return
         if path == "/api/shares":
             if self._require("admin") is None:
                 return
             self._json(200, {"shares": STATE.list_shares(), "auth_enabled": STATE.auth_enabled()})
-            return
-        if path == "/healthz":
-            self._json(200, {"ok": True})
             return
         self._json(404, {"error": "not found"})
 
@@ -1432,41 +1762,16 @@ class Handler(BaseHTTPRequestHandler):
         self.do_POST()
 
     def do_PATCH(self):
-        assert STATE is not None
-        path = urlparse(self.path).path
         if self._route_modules("PATCH"):
-            return
-        try:
-            body = self._read_body()
-        except ValueError as exc:
-            self._json(413, {"error": str(exc)})
-            return
-        if path.startswith("/api/birds/visits/"):
-            if self._require("operator") is None:
-                return
-            raw_id = path[len("/api/birds/visits/"):]
-            if not raw_id.isdigit():
-                self._json(400, {"error": "bad visit id"})
-                return
-            try:
-                patch = json.loads(body.decode("utf-8") or "{}")
-            except json.JSONDecodeError:
-                self._json(400, {"error": "invalid json"})
-                return
-            if not isinstance(patch, dict):
-                self._json(400, {"error": "patch must be an object"})
-                return
-            visit = STATE.db.update_visit(int(raw_id), patch)
-            if not visit:
-                self._json(404, {"error": "visit not found"})
-                return
-            self._json(200, {"ok": True, "visit": visit})
             return
         self._json(404, {"error": "not found"})
 
     def do_DELETE(self):
         assert STATE is not None
         path = urlparse(self.path).path
+        if path == "/api/auth/session":
+            self._logout()
+            return
         if path.startswith("/api/shares/"):
             if self._require("admin") is None:
                 return
@@ -1488,6 +1793,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._json(413, {"error": str(exc)})
             return
+        if path == "/api/auth/session":
+            self._login(body)
+            return
         if path in ("/api/events", "/api/event"):
             if not self._device_ok():
                 return
@@ -1508,16 +1816,6 @@ class Handler(BaseHTTPRequestHandler):
                 visit = STATE.note_visit(source="event", camera=str(event.get("camera") or STATE.cfg.get("camera_name")))
             self._json(200, {"ok": True, "status": status, "unsubscribird": forward, "visit": visit})
             return
-        if path == "/api/birds/identify":
-            if self._require("operator") is None:
-                return
-            image = _extract_image(self.headers.get("Content-Type") or "", body)
-            if not image:
-                self._json(400, {"error": "image required"})
-                return
-            result = STATE.birds.identify(image)
-            self._json(200, {"ok": True, "result": result, "classifier": STATE.birds.status()})
-            return
         if path in ("/api/snapshot", "/api/clip"):
             if not self._device_ok():
                 return
@@ -1525,10 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "empty body"})
                 return
             folder = "snapshots" if path.endswith("snapshot") else "clips"
-            suffix = ".jpg" if folder == "snapshots" else ".mp4"
-            name = f"{int(time.time() * 1000)}{suffix}"
-            dest = STATE.data / folder / name
-            dest.write_bytes(body)
+            name = STATE.store_media(folder, body, ".jpg" if folder == "snapshots" else ".mp4")
             kind = "snapshot" if folder == "snapshots" else "clip"
             STATE.record_event({"event": kind, "file": name})
             forward = None
@@ -1589,26 +1884,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"error": "share not found"})
             return
         self._json(404, {"error": "not found"})
-
-
-
-def _extract_image(content_type: str, body: bytes) -> bytes:
-    if not body:
-        return b""
-    if "multipart/form-data" in content_type and "boundary=" in content_type:
-        boundary = content_type.split("boundary=", 1)[1].strip().strip('"').encode()
-        parts = body.split(b"--" + boundary)
-        for part in parts:
-            if b"Content-Disposition" not in part:
-                continue
-            header, _, data = part.partition(b"\r\n\r\n")
-            if not data:
-                continue
-            data = data.rstrip(b"\r\n")
-            if b"filename=" in header or b"name=\"image\"" in header or b"name=\"file\"" in header:
-                return data
-        return b""
-    return body
 
 
 

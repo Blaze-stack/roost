@@ -21,7 +21,13 @@ From the repository root:
 docker compose up -d --build
 ```
 
-The data volume holds `roost.sqlite3`, snapshots, clips, settings, and shares.
+The data volume holds `roost.sqlite3`, snapshots, clips, settings, shares, and
+browser sessions (`sessions.json`, safe to delete: it only signs browsers out).
+
+The database uses SQLite's WAL mode, so recent visits can sit in
+`roost.sqlite3-wal`. To back up, stop Roost first and copy the whole data directory,
+or run `sqlite3 roost.sqlite3 ".backup copy.sqlite3"` while it is running. Keep the
+data directory on a local disk; WAL does not work on network filesystems.
 
 ## Optional legacy bridge
 

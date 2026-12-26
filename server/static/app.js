@@ -127,12 +127,57 @@
   function toast(msg, bad) {
     const root = $("#toast-root");
     if (!root) return;
+    while (root.children.length >= 3) root.firstElementChild.remove();
     const el = document.createElement("div");
     el.className = "toast" + (bad ? " bad" : "");
     el.textContent = msg;
     root.appendChild(el);
-    setTimeout(() => { el.style.opacity = "0"; el.style.transition = "opacity .25s"; setTimeout(() => el.remove(), 260); }, bad ? 4200 : 2800);
+    setTimeout(() => { el.classList.add("leaving"); setTimeout(() => el.remove(), 260); }, bad ? 4200 : 2800);
   }
+
+  /* Replace an element's HTML only when it differs from what setHtml last wrote there, so
+     periodic refreshes don't reload images, restart animations, or drop keyboard focus.
+     An element managed by setHtml must not have its innerHTML changed any other way. */
+  const painted = new WeakMap();
+  function setHtml(el, html) {
+    if (!el || painted.get(el) === html) return;
+    const focused = el.contains(document.activeElement) ? focusSelector(document.activeElement) : "";
+    el.innerHTML = html;
+    painted.set(el, html);
+    const again = focused && $(focused, el);
+    if (again) again.focus({ preventScroll: true });
+  }
+  function focusSelector(el) {
+    for (const name of ["data-action", "data-go", "data-visit", "data-rv", "data-rv-jump", "data-lb-step"]) {
+      if (el.hasAttribute(name)) return "[" + name + '="' + CSS.escape(el.getAttribute(name)) + '"]';
+    }
+    return "";
+  }
+
+  function debounce(fn, ms) {
+    let t = null;
+    return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+  }
+
+  /* Loading placeholders, sized like the content that replaces them */
+  function skeletonLines(n) {
+    return Array.from({ length: n }, (_, i) => '<div class="skeleton sk-line" style="width:' + [70, 92, 55, 80][i % 4] + '%"></div>').join("");
+  }
+  function skeletonCard(lines) { return '<div class="card pad" aria-busy="true">' + skeletonLines(lines) + "</div>"; }
+  function skeletonGrid(n) { return '<div class="visitor-grid" aria-busy="true">' + '<div class="skeleton sk-tile"></div>'.repeat(n) + "</div>"; }
+
+  function imgHtml(src, cls) {
+    return '<img' + (cls ? ' class="' + cls + '"' : "") + ' src="' + esc(src) + '" alt="" loading="lazy" decoding="async" data-fallback>';
+  }
+  // A deleted snapshot shows an icon instead of the browser's broken-image glyph.
+  document.addEventListener("error", (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.hasAttribute("data-fallback")) return;
+    const span = document.createElement("span");
+    span.className = img.className;
+    span.innerHTML = icon("image");
+    img.replaceWith(span);
+  }, true);
 
   function fmtTime(ts, opts) {
     if (ts == null || ts === "") return "—";
@@ -193,7 +238,7 @@
 
   async function api(path, opts) {
     opts = opts || {};
-    const init = { method: opts.method || "GET", headers: authHeaders(opts.headers), credentials: "same-origin" };
+    const init = { method: opts.method || "GET", headers: opts.anon ? {} : authHeaders(opts.headers), credentials: "same-origin" };
     if (opts.json !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.json); }
     else if (opts.body !== undefined) init.body = opts.body;
     try {
@@ -212,9 +257,63 @@
   async function apiBlob(path) {
     try {
       const res = await fetch(path, { headers: authHeaders(), credentials: "same-origin" });
-      if (!res.ok) return { ok: false, status: res.status, missing: res.status === 404 || res.status === 405 || res.status === 501 };
-      return { ok: true, status: res.status, blob: await res.blob() };
-    } catch (e) { return { ok: false, status: 0 }; }
+      if (!res.ok) return { ok: false, status: res.status, error: "HTTP " + res.status };
+      return { ok: true, status: res.status, blob: await res.blob(), etag: res.headers.get("etag") };
+    } catch (e) { return { ok: false, status: 0, error: "Server unreachable" }; }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Sign-in: trade the access token for an HttpOnly session cookie       */
+  /* ------------------------------------------------------------------ */
+  function setAuth(d) {
+    S.auth = { enabled: !!d.auth_enabled, authenticated: d.authenticated !== false, role: d.role || null };
+  }
+  function signInNeeded() { return S.auth.enabled && !S.auth.authenticated; }
+
+  /* Returns "" on success, otherwise a message to show. */
+  async function signIn(token) {
+    const r = await api("/api/auth/session", { method: "POST", json: { token }, anon: true });
+    if (!r.ok) return r.status === 401 ? "That token was not accepted." : (r.error || "Sign-in failed");
+    setAuth(r.data);
+    const check = await api("/api/auth/session", { anon: true });
+    if (!S.auth.enabled || (check.ok && check.data && check.data.session)) store.del("token");
+    else store.set("token", token); // cookies are blocked here (e.g. a cross-site iframe), so keep sending the token
+    return "";
+  }
+
+  async function initAuth() {
+    const saved = store.get("token", "");
+    // Tokens saved by earlier versions move out of localStorage on the first visit.
+    if (saved && (await signIn(saved)) === "") return;
+    const r = await api("/api/auth/session");
+    if (r.ok && r.data) setAuth(r.data);
+  }
+
+  async function signOut() {
+    const r = await api("/api/auth/session", { method: "DELETE" });
+    if (!r.ok) { toast(r.error || "Could not sign out", true); return; }
+    store.del("token");
+    location.reload(); // drops every visit, image and setting held in memory
+  }
+
+  function renderSignIn() {
+    if ($("#signin")) return; // already showing; don't discard what was typed
+    $("#view").innerHTML = '<form class="card signin" id="signin"><span class="brand-mark">' + LOGO + "</span>" +
+      '<div><h2>Sign in to Roost</h2><p class="muted">Enter the server\'s access token or a share token.</p></div>' +
+      '<label class="field">Access token<input id="signin-token" type="password" autocomplete="current-password" required></label>' +
+      '<p class="form-error" id="signin-error" role="alert" hidden></p>' +
+      '<button class="btn primary" type="submit">Sign in</button></form>';
+    $("#signin-token").focus();
+    $("#signin").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("#signin button"), out = $("#signin-error");
+      btn.disabled = true;
+      const error = await signIn($("#signin-token").value.trim());
+      btn.disabled = false;
+      out.textContent = error;
+      out.hidden = !error;
+      if (!error) { onRoute(); loadSpecies(); }
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -241,19 +340,24 @@
     settings: null,
     applied: null,
     species: null,
+    auth: { enabled: false, authenticated: true, role: null },
     pending: 0,
     events: [],
     muted: store.get("muted", true),
     hls: null,
     snapshotOk: null,
+    snapshotTag: null,
     cameraHidden: store.get("cameraHidden", false),
-    review: { items: [], index: 0, loaded: false },
-    gallery: { species: "", status: "all", q: "" },
-    library: { type: "all" },
+    visits: [], // visits on the current screen, in order; the lightbox steps through these
+    review: { items: [], index: 0 },
+    gallery: { species: "", status: "all", q: "", offset: 0, total: 0 },
+    library: { type: "all", clips: [], snaps: [], items: [], shown: 0 },
+    patterns: null,
     trendDays: 7,
-    patternDays: 30,
-    timer: null,
   };
+  const PATTERN_DAYS = 30;
+  const GALLERY_PAGE = 60;
+  const LIBRARY_PAGE = 48;
 
   function parseRoute() {
     const h = (location.hash || "#/home").replace(/^#\/?/, "");
@@ -267,15 +371,19 @@
 
   function go(path) { location.hash = "#/" + path.replace(/^#?\/?/, ""); }
 
+  const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
   function theme() { return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light"; }
-  function setTheme(t) {
+  /* What the user picked: "light", "dark", or "auto" (follow the device). */
+  function themeChoice() { const t = store.get("theme", "auto"); return t === "light" || t === "dark" ? t : "auto"; }
+  function applyTheme() {
+    const choice = themeChoice();
+    const t = choice === "auto" ? (darkQuery.matches ? "dark" : "light") : choice;
     document.documentElement.setAttribute("data-theme", t);
-    store.set("theme", t);
-    const meta = $('meta[name="theme-color"]');
-    if (meta) meta.setAttribute("content", t === "dark" ? "#0d1114" : "#f4f6f8");
+    $('meta[name="theme-color"]').setAttribute("content", t === "dark" ? "#0d1114" : "#f4f6f8");
     renderNav();
     renderTopbar();
   }
+  function setTheme(choice) { store.set("theme", choice); applyTheme(); }
   function toggleTheme() { setTheme(theme() === "dark" ? "light" : "dark"); }
 
   function homeName() { return store.get("homeName", "My House"); }
@@ -290,8 +398,8 @@
       S.status = r.data;
       S.events = Array.isArray(r.data.events) ? r.data.events : S.events;
     } else if (r.status === 401) {
-      S.status = S.status || null;
-      S.authRequired = true;
+      // The session ended (expired, revoked, or the token changed). render() shows the sign-in card.
+      S.auth = { enabled: true, authenticated: false, role: null };
     }
     setConn(r.ok, r.status);
     return r;
@@ -372,7 +480,21 @@
     toast(r.error || "Could not save settings", true);
     return false;
   }
+
+  /* Flip one setting right away, then put it back if the server refuses. */
+  async function saveOptimistic(group, key, value, message) {
+    if (!S.settings) await loadSettings();
+    if (!S.settings || !S.settings[group]) { toast("Camera settings are unavailable", true); return; }
+    const before = S.settings[group][key];
+    S.settings[group][key] = value;
+    paintCamera();
+    if (await saveSettings({ [group]: { [key]: value } }, true)) toast(message + (S.applied === false ? " — saved on Roost server" : ""));
+    else if (S.settings) S.settings[group][key] = before;
+    paintCamera();
+  }
+
   function setConn(ok, status) {
+    $("#conn-banner").hidden = ok || status !== 0;
     const el = $("#side-status");
     if (!el) return;
     el.classList.toggle("ok", !!ok);
@@ -434,37 +556,31 @@
     }).join("");
   }
   function renderNav() {
-    $("#bottomnav").innerHTML = navHtml();
-    $("#side-tabs").innerHTML = navHtml();
-    const st = $("#side-theme");
-    if (st) st.innerHTML = icon(theme() === "dark" ? "sun" : "moon") + "<span>" + (theme() === "dark" ? "Light theme" : "Dark theme") + "</span>";
-    const mark = $(".brand-mark");
-    if (mark && !mark.innerHTML) mark.innerHTML = LOGO;
+    const html = navHtml();
+    setHtml($("#bottomnav"), html);
+    setHtml($("#side-tabs"), html);
+    setHtml($("#side-theme"), icon(theme() === "dark" ? "sun" : "moon") + "<span>" + (theme() === "dark" ? "Light theme" : "Dark theme") + "</span>");
+    setHtml($(".sidenav .brand-mark"), LOGO);
   }
 
-  function renderTopbar() {
-    const bar = $("#topbar");
+  function renderTopbar() { setHtml($("#topbar"), topbarHtml()); }
+  function topbarHtml() {
     const r = S.route;
     const themeBtn = '<button class="icon-btn" data-action="theme" type="button" title="Toggle light / dark theme" aria-label="Toggle theme">' + icon(theme() === "dark" ? "sun" : "moon") + "</button>";
     const alerts = unreadAlerts();
-    const bell = '<button class="icon-btn" data-action="alerts" type="button" aria-label="Notifications">' + icon("bell") + (alerts ? '<span class="dot">' + (alerts > 9 ? "9+" : alerts) + "</span>" : "") + "</button>";
+    const bell = '<button class="icon-btn" data-action="alerts" type="button" aria-label="Notifications' + (alerts ? ", " + alerts + " new" : "") + '">' + icon("bell") + (alerts ? '<span class="dot">' + (alerts > 9 ? "9+" : alerts) + "</span>" : "") + "</button>";
     if (r.tab === "settings") {
-      bar.innerHTML = '<div class="topbar-inner settings-head"><button class="icon-btn" data-action="back-home" type="button" aria-label="Back">' + icon("chevLeft") + '</button><h1>Camera Setting</h1>' + themeBtn + "</div>";
-      return;
+      return '<div class="topbar-inner settings-head"><button class="icon-btn" data-action="back-home" type="button" aria-label="Back">' + icon("chevLeft") + "</button><h1>Camera Settings</h1>" + themeBtn + "</div>";
     }
     if (r.tab === "home") {
-      bar.innerHTML = '<div class="topbar-inner">' +
-        '<button class="house-btn" data-action="house" type="button">' + esc(homeName()) + icon("chevDown") + "</button>" +
-        '<span class="spacer"></span>' + bell +
-        '<button class="icon-btn" data-action="library" type="button" aria-label="Library">' + icon("monitor") + "</button>" +
-        themeBtn +
+      return '<div class="topbar-inner">' +
+        '<button class="house-btn" data-action="house" type="button"><span>' + esc(homeName()) + "</span>" + icon("chevDown") + "</button>" +
+        '<span class="spacer"></span>' + bell + themeBtn +
         '<button class="icon-btn filled" data-action="add-camera" type="button" aria-label="Add camera">' + icon("plus") + "</button>" +
         "</div>";
-      return;
     }
-    const titles = { birds: "Birds", library: "Library", user: "User" };
-    if (r.tab === "user") { bar.innerHTML = '<div class="topbar-inner"><span class="spacer"></span>' + bell + themeBtn + "</div>"; return; }
-    bar.innerHTML = '<div class="topbar-inner"><h1>' + titles[r.tab] + '</h1><span class="spacer"></span>' + bell + themeBtn + "</div>";
+    const titles = { birds: "Birds", library: "Library", user: "" };
+    return '<div class="topbar-inner">' + (titles[r.tab] ? "<h1>" + titles[r.tab] + "</h1>" : "") + '<span class="spacer"></span>' + bell + themeBtn + "</div>";
   }
 
   function unreadAlerts() {
@@ -475,37 +591,52 @@
   /* ------------------------------------------------------------------ */
   /* Overlays: sheets, drawers, dialogs                                  */
   /* ------------------------------------------------------------------ */
-  let overlayClose = null;
+  let overlayClose = null, overlayReturn = null;
+  function overlayOpen() { return $("#overlay-root").children.length > 0; }
   function closeOverlay() {
-    const root = $("#overlay-root");
-    root.innerHTML = "";
+    if (!overlayOpen()) return;
+    $("#overlay-root").innerHTML = "";
+    $("#app").inert = false;
     document.body.style.overflow = "";
+    const back = overlayReturn; overlayReturn = null;
+    if (back && back.isConnected) back.focus({ preventScroll: true });
     if (overlayClose) { const f = overlayClose; overlayClose = null; f(); }
   }
-  function openSheet(opts) {
+  /* Show a dialog. The app behind it becomes inert, so Tab and screen readers stay inside,
+     and focus returns to the control that opened it. */
+  function mountOverlay(html, onClose) {
     const root = $("#overlay-root");
+    const opener = overlayReturn && overlayReturn.isConnected ? overlayReturn : document.activeElement;
+    closeOverlay(); // settles whatever was open, such as an unanswered confirmDialog
+    root.innerHTML = html;
+    overlayReturn = opener;
+    overlayClose = onClose || null;
+    $("#app").inert = true;
+    document.body.style.overflow = "hidden";
+    const ov = $("[data-overlay]", root);
+    ov.addEventListener("mousedown", (e) => { if (e.target === ov) closeOverlay(); });
+    ov.addEventListener("click", (e) => { if (e.target.closest("[data-close]")) closeOverlay(); });
+    $('[role="dialog"]', root).focus({ preventScroll: true });
+    return root;
+  }
+  function openSheet(opts) {
     const drawer = !!opts.drawer;
-    root.innerHTML = '<div class="overlay' + (drawer ? " right" : "") + (opts.cls ? " " + opts.cls : "") + '" data-overlay>' +
-      '<div class="sheet' + (drawer ? " drawer" : "") + '" role="dialog" aria-modal="true" aria-label="' + esc(opts.title || "") + '">' +
+    const root = mountOverlay('<div class="overlay' + (drawer ? " right" : "") + '" data-overlay>' +
+      '<div class="sheet' + (drawer ? " drawer" : "") + '" role="dialog" aria-modal="true" tabindex="-1" aria-label="' + esc(opts.title || "") + '">' +
       (drawer ? "" : '<div class="grab"></div>') +
       '<div class="sheet-head"><h2>' + esc(opts.title || "") + '</h2><button class="icon-btn" data-close type="button" aria-label="Close">' + icon("x") + "</button></div>" +
       '<div class="sheet-body">' + (opts.body || "") + "</div>" +
       (opts.foot ? '<div class="sheet-foot">' + opts.foot + "</div>" : "") +
-      "</div></div>";
-    document.body.style.overflow = "hidden";
-    overlayClose = opts.onClose || null;
-    const ov = $("[data-overlay]", root);
-    ov.addEventListener("mousedown", (e) => { if (e.target === ov) closeOverlay(); });
-    $("[data-close]", root).addEventListener("click", closeOverlay);
+      "</div></div>", opts.onClose);
     if (opts.onMount) opts.onMount($(".sheet", root));
     return $(".sheet", root);
   }
   function confirmDialog(opts) {
     return new Promise((resolve) => {
       let done = false;
-      const sheet = openSheet({
+      openSheet({
         title: opts.title,
-        body: '<p class="muted">' + esc(opts.message || "") + "</p>" + (opts.extra || ""),
+        body: '<p class="muted">' + esc(opts.message || "") + "</p>",
         foot: '<button class="btn" data-no type="button">' + esc(opts.cancel || "Cancel") + '</button><button class="btn ' + (opts.danger ? "danger solid" : "primary") + '" data-yes type="button">' + esc(opts.confirm || "Confirm") + "</button>",
         onClose: () => { if (!done) { done = true; resolve(false); } },
         onMount: (el) => {
@@ -513,10 +644,9 @@
           $("[data-yes]", el).addEventListener("click", () => { done = true; closeOverlay(); resolve(true); });
         },
       });
-      void sheet;
     });
   }
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $("#overlay-root").children.length) closeOverlay(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeOverlay(); });
 
   /* ------------------------------------------------------------------ */
   /* Header actions                                                      */
@@ -613,49 +743,65 @@
     if (cs === "standby") return '<span class="live-pill standby"><i></i>Standby</span>';
     return '<span class="live-pill standby"><i></i>' + (S.snapshotOk ? "Snapshot" : "Standby") + "</span>";
   }
+  function cameraPill() {
+    const cs = cameraState();
+    return '<span class="pill dot ' + (cs === "online" ? "ok" : cs === "standby" ? "warn" : "") + '">' + titleCase(cs) + "</span>";
+  }
+
+  /* The camera card is painted in sections, so refreshing its status never touches the stage and its video. */
+  function camHeadHtml() {
+    const st = cam();
+    const pirOn = setting("pir", "pirSensor", true) !== false;
+    const events = (S.events || []).length;
+    const evBadge = events ? '<span class="badge-count">' + (events > 99 ? "99+" : events) + "</span>" : "";
+    return '<div class="cam-avatar">' + FEEDER_SMALL + "</div>" +
+      '<div class="cam-id"><div class="cam-title"><span class="cam-name">' + esc(cameraName()) + "</span>" + (S.status ? cameraPill() : "") + "</div>" +
+        '<div class="cam-meta">' +
+          '<span class="' + (!pirOn ? "off" : st.motion ? "active" : "") + '" title="Motion detection ' + (!pirOn ? "off" : st.motion ? "on, motion detected" : "on") + '">' + icon("pir") + "</span>" +
+          '<span title="Wi-Fi: ' + esc(wifiLabel()) + '">' + icon("wifi") + "</span>" +
+          '<span class="batt" title="' + (isCharging() ? "Charging" : "Battery") + '">' + batteryIcon() + "<span>" + esc(batteryText()) + "</span>" + (isCharging() ? icon("bolt", "bolt") : "") + "</span>" +
+        "</div></div>" +
+      '<div class="cam-actions">' +
+        '<button class="icon-btn" data-action="share" type="button" aria-label="Share" title="Share">' + icon("share") + "</button>" +
+        '<button class="icon-btn" data-action="camera-settings" type="button" aria-label="Camera settings" title="Camera settings">' + icon("gear") + "</button>" +
+        '<button class="icon-btn" data-action="library" type="button" aria-label="Events and library" title="Events &amp; Library">' + icon("mail") + evBadge + "</button>" +
+      "</div>";
+  }
+
+  function camQuickHtml() {
+    const quick = (action, ico, label, title, on) =>
+      '<button class="quick" data-action="' + action + '" type="button" title="' + title + '"' + (on == null ? "" : ' aria-pressed="' + on + '"') + '><span class="q-ico">' + icon(ico) + "</span><span>" + label + "</span></button>";
+    return quick("sound", S.muted ? "mute" : "sound", "Sound", "Live sound", !S.muted) +
+      quick("light", "bulb", "Light", "White light", Number(setting("image", "whiteLight", 0)) === 1) +
+      quick("magicpix", "magic", "MagicPix", "Low-light night vision", Number(setting("image", "nightVisionMode", 0)) === 1) +
+      quick("alarm", "alarm", "Alarm", "Sound the audible alarm") +
+      quick("more", "more", "More", "More actions");
+  }
+
+  function paintCamera() {
+    setHtml($("#cam-head"), camHeadHtml());
+    setHtml($("#cam-quick"), camQuickHtml());
+    setHtml($("#stage-state"), liveStatePill());
+  }
 
   function cameraCardHtml() {
     if (S.cameraHidden) {
       return '<div class="card"><div class="empty">' + icon("camera") + "<strong>No camera on this home</strong><span>The camera card was hidden in this browser.</span><button class=\"btn soft\" data-action=\"show-camera\" type=\"button\">Show camera again</button></div></div>";
     }
-    const st = cam();
-    const pir = S.settings && S.settings.pir ? S.settings.pir : null;
-    const pirOn = pir ? pir.pirSensor !== false : true;
-    const events = (S.events || []).length;
-    const evBadge = events ? '<span class="badge-count">' + (events > 99 ? "99+" : events) + "</span>" : "";
-    const nv = S.settings && S.settings.image ? Number(S.settings.image.nightVisionMode) === 1 : false;
     return '<section class="cam-card" aria-label="Camera">' +
-      '<div class="cam-head">' +
-        '<div class="cam-avatar">' + FEEDER_SMALL + "</div>" +
-        '<div class="cam-id"><div class="cam-name">' + esc(cameraName()) + "</div>" +
-          '<div class="cam-meta" title="Motion detection ' + (pirOn ? "on" : "off") + '">' +
-            '<span style="opacity:' + (pirOn ? 1 : .4) + (st.motion ? ";color:var(--accent)" : "") + '">' + icon("pir") + "</span>" +
-            '<span title="Wi-Fi: ' + esc(wifiLabel()) + '">' + icon("wifi") + "</span>" +
-            '<span class="batt" title="' + (isCharging() ? "Charging" : "Battery") + '">' + batteryIcon() + "<span>" + esc(batteryText()) + "</span>" + (isCharging() ? icon("bolt", "bolt") : "") + "</span>" +
-          "</div></div>" +
-        '<div class="cam-actions">' +
-          '<button class="icon-btn" data-action="share" type="button" aria-label="Share" title="Share">' + icon("share") + "</button>" +
-          '<button class="icon-btn" data-action="camera-settings" type="button" aria-label="Camera settings" title="Camera settings">' + icon("gear") + "</button>" +
-          '<button class="icon-btn" data-action="library" type="button" aria-label="Events and library" title="Events & Library">' + icon("mail") + evBadge + "</button>" +
-        "</div>" +
-      "</div>" +
+      '<div class="cam-head" id="cam-head"></div>' +
       '<div class="stage" id="stage">' +
         '<div class="placeholder" id="stage-ph">' + icon("camera") + "<span>Waiting for the first snapshot or stream</span></div>" +
-        '<img id="stage-img" alt="Latest camera snapshot" hidden>' +
+        '<img id="stage-img" alt="Latest camera snapshot" decoding="async" hidden>' +
         '<video id="stage-video" playsinline muted autoplay hidden></video>' +
-        liveStatePill() +
+        '<div class="stage-state" id="stage-state"></div>' +
         '<div class="stage-tools">' +
           '<button data-action="record" type="button" class="rec" aria-label="Record" title="Record">' + icon("record") + "</button>" +
           '<button data-action="snapshot" type="button" aria-label="Snapshot" title="Snapshot">' + icon("camera") + "</button>" +
           '<button data-action="fullscreen" type="button" aria-label="Fullscreen" title="Fullscreen">' + icon("fullscreen") + "</button>" +
         "</div>" +
       "</div>" +
-      '<div class="quick-row">' +
-        '<button class="quick' + (S.muted ? "" : " on") + '" data-action="sound" type="button"><span class="q-ico">' + icon(S.muted ? "mute" : "sound") + '</span><span>' + (S.muted ? "Sound" : "Sound On") + "</span></button>" +
-        '<button class="quick" data-action="alarm" type="button"><span class="q-ico">' + icon("alarm") + '</span><span>Audible Alarm</span></button>' +
-        '<button class="quick' + (nv ? " on" : "") + '" data-action="magicpix" type="button"><span class="q-ico">' + icon("magic") + '</span><span>MagicPix</span></button>' +
-        '<button class="quick" data-action="more" type="button"><span class="q-ico">' + icon("more") + '</span><span>More</span></button>' +
-      "</div>" +
+      '<div class="quick-row" id="cam-quick"></div>' +
       '<div class="talk">' +
         '<button class="talk-btn" id="talk-btn" type="button" aria-label="Press to speak">' + icon("mic") + "</button>" +
         '<div class="talk-label" id="talk-label">Press to speak</div>' +
@@ -684,44 +830,57 @@
         '<div class="stat"><div class="k">Species today</div><div class="v">' + esc(species.length) + "</div></div>" +
         '<div class="stat"><div class="k">Needs review</div><div class="v">' + esc(s.pending_review ?? "—") + "</div></div>" +
       "</div>" +
-      '<p class="small muted" style="margin:12px 0 8px">Top species today: <strong style="color:var(--text)">' + esc(top) + "</strong></p>" +
+      '<p class="small muted top-species">Top species today: <strong>' + esc(top) + "</strong></p>" +
       speciesBars(species, 5) +
       "</div>";
   }
 
   function recentVisitorsHtml(visits) {
     if (!visits.length) return '<div class="empty" style="padding:18px">' + icon("image") + "<span>No visits recorded yet.</span></div>";
-    return visits.slice(0, 6).map((v) => {
-      const img = v.snapshot_url ? '<img class="thumb" src="' + esc(v.snapshot_url) + '" alt="" loading="lazy">' : '<span class="thumb">' + icon("birds") + "</span>";
-      return '<div class="mini-visit">' + img + '<div class="mv-main"><strong>' + esc(visitLabel(v)) + "</strong><span>" + esc(fmtTime(v.time || v.ts)) + "</span></div>" + statusPill(v) + "</div>";
+    return visits.map((v) => {
+      const img = v.snapshot_url ? imgHtml(v.snapshot_url, "thumb") : '<span class="thumb">' + icon("birds") + "</span>";
+      return '<button class="mini-visit" data-visit="' + esc(v.id) + '" type="button">' + img + '<span class="mv-main"><strong>' + esc(visitLabel(v)) + "</strong><span>" + esc(fmtTime(v.time || v.ts)) + "</span></span>" + statusPill(v) + "</button>";
     }).join("");
   }
 
-  async function renderHome() {
-    const view = $("#view");
-    view.innerHTML = '<div class="promo"><div class="promo-ico">' + P.envelope.replace("<path", '<svg viewBox="0 0 24 24"').replace(/$/, "") + '</div><div><h2>Your local feeder hub</h2><p>See what happened at home — all on your own network</p></div>' +
-      '<button class="promo-go" data-go="birds/review" type="button" aria-label="Open review queue">' + (S.pending ? '<span class="badge">' + (S.pending > 99 ? "99+" : S.pending) + "</span>" : "") + icon("arrowRight") + "</button></div>" +
-      '<div class="home-grid"><div class="stack" id="home-left">' + cameraCardHtml() + '<div id="today-desktop"></div></div>' +
-      '<div class="side-stack" id="home-side"></div></div>';
-    // envelope icon: build properly
-    const promoIco = $(".promo-ico", view);
-    promoIco.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + P.envelope + "</svg>";
+  function promoHtml() {
+    return '<div class="promo-ico"><svg viewBox="0 0 24 24" aria-hidden="true">' + P.envelope + "</svg></div>" +
+      "<div><h2>Your local feeder hub</h2><p>" + (S.pending ? S.pending + (S.pending === 1 ? " visit is" : " visits are") + " waiting for review" : "See what happened at home — all on your own network") + "</p></div>" +
+      '<button class="promo-go" data-go="birds/review" type="button" aria-label="Open review queue">' + (S.pending ? '<span class="badge">' + (S.pending > 99 ? "99+" : S.pending) + "</span>" : "") + icon("arrowRight") + "</button>";
+  }
 
-    const [, , , visitsR] = await Promise.all([loadStatus(), loadSummary(), S.settings ? Promise.resolve() : loadSettings(), api("/api/birds/visits?limit=6")]);
-    if (S.route.tab !== "home") return;
-    const left = $("#home-left");
-    left.innerHTML = cameraCardHtml() + '<div id="today-desktop"></div>';
-    const visits = visitsR.ok ? asArray(visitsR.data, ["visits", "items"]) : [];
-    const wide = window.matchMedia("(min-width: 1100px)").matches;
-    const today = todayStripHtml();
-    if (wide) $("#today-desktop").innerHTML = today; 
-    $("#home-side").innerHTML = (wide ? "" : today) +
-      '<div class="card pad"><div class="card-title"><h3>Recent visitors</h3><button class="btn sm" data-go="birds/gallery" type="button">Gallery</button></div>' + recentVisitorsHtml(visits) + "</div>" +
-      cameraHealthHtml();
+  let homeVisits = null; // null until the first load, which shows skeletons
+  function paintHome() {
+    setHtml($("#home-promo"), promoHtml());
+    paintCamera();
+    setHtml($("#home-today"), homeVisits ? todayStripHtml() : skeletonCard(6));
+    setHtml($("#home-visitors"), homeVisits
+      ? '<div class="card pad"><div class="card-title"><h3>Recent visitors</h3><button class="btn sm" data-go="birds/gallery" type="button">Gallery</button></div>' + recentVisitorsHtml(homeVisits) + "</div>"
+      : skeletonCard(6));
+    setHtml($("#home-health"), S.status ? cameraHealthHtml() : skeletonCard(6));
+  }
+
+  async function renderHome() {
+    S.hls = null;
+    $("#view").innerHTML = '<div class="promo" id="home-promo"></div>' +
+      '<div class="home-grid"><div class="stack">' + cameraCardHtml() + '<div id="home-today"></div></div>' +
+      '<div class="side-stack"><div id="home-visitors"></div><div id="home-health"></div></div></div>';
+    S.visits = homeVisits || [];
+    paintHome();
+    if (!S.cameraHidden) { setupStage(); bindTalk(); }
+    await Promise.all([refreshHome(), loadSettings()]);
+    paintCamera();
+  }
+
+  /* Reload the Home data and repaint only the sections that changed. */
+  async function refreshHome() {
+    const [, , visitsR] = await Promise.all([loadStatus(), loadSummary(), api("/api/birds/visits?limit=6")]);
+    if (S.route.tab !== "home" || signInNeeded()) return;
+    homeVisits = visitsR.ok ? asArray(visitsR.data, ["visits"]) : homeVisits || [];
+    S.visits = homeVisits;
+    paintHome();
     renderTopbar();
     renderNav();
-    setupStage();
-    bindTalk();
   }
 
   function cameraHealthHtml() {
@@ -736,7 +895,7 @@
       ["Last update", st.updated ? fmtTime(st.updated) : "—"],
     ];
     return '<div class="card pad"><div class="card-title"><h3>Camera health</h3><button class="btn sm" data-action="camera-settings" type="button">Settings</button></div>' +
-      rows.map((r) => '<div class="setting-line" style="padding:6px 0;border-bottom:1px solid var(--line)"><span class="muted small">' + r[0] + '</span><strong style="font-weight:600;font-size:14px">' + esc(r[1]) + "</strong></div>").join("") + "</div>";
+      rows.map((r) => '<div class="kv"><span class="muted small">' + r[0] + "</span><strong>" + esc(r[1]) + "</strong></div>").join("") + "</div>";
   }
 
   async function setupStage() {
@@ -748,7 +907,8 @@
       const head = await fetch("/hls/index.m3u8", { method: "GET", headers: authHeaders(), credentials: "same-origin", cache: "no-store" });
       hlsOk = head.ok && (head.headers.get("content-type") || "").includes("mpegurl");
     } catch (e) { hlsOk = false; }
-    if (!$("#stage-img")) return;
+    if (!img.isConnected) return;
+    img.onerror = () => { S.snapshotOk = false; img.hidden = true; ph.hidden = S.hls === true; paintCamera(); };
     if (hlsOk && vid.canPlayType("application/vnd.apple.mpegurl")) {
       vid.src = "/hls/index.m3u8";
       vid.muted = S.muted;
@@ -759,21 +919,30 @@
       S.hls = false;
       loadSnapshot();
     }
-    const pill = $(".live-pill");
-    if (pill) pill.outerHTML = liveStatePill();
+    paintCamera();
   }
 
-  function loadSnapshot() {
+  let snapshotUrl = "";
+  /* Fetch the latest snapshot. The browser revalidates it by ETag, so an unchanged
+     image costs one small 304 and leaves the picture on screen alone. */
+  async function loadSnapshot() {
+    if (!$("#stage-img")) return;
+    const r = await apiBlob("/snapshot.jpg");
     const img = $("#stage-img"), ph = $("#stage-ph");
-    if (!img) return;
-    const probe = new Image();
-    probe.onload = () => {
-      if (!$("#stage-img")) return;
-      img.src = probe.src; img.hidden = false; if (ph) ph.hidden = true; S.snapshotOk = true;
-      const pill = $(".live-pill"); if (pill && S.hls !== true) pill.outerHTML = liveStatePill();
-    };
-    probe.onerror = () => { S.snapshotOk = false; if (img) img.hidden = true; if (ph) ph.hidden = false; };
-    probe.src = "/snapshot.jpg?t=" + Date.now();
+    if (!img || S.hls === true) return;
+    if (r.ok) {
+      if (!snapshotUrl || !r.etag || r.etag !== S.snapshotTag) {
+        if (snapshotUrl) URL.revokeObjectURL(snapshotUrl);
+        snapshotUrl = URL.createObjectURL(r.blob);
+        S.snapshotTag = r.etag;
+      }
+      S.snapshotOk = true;
+      if (img.getAttribute("src") !== snapshotUrl) { img.src = snapshotUrl; img.hidden = false; ph.hidden = true; }
+    } else if (r.status === 404) {
+      S.snapshotOk = false;
+      img.hidden = true; ph.hidden = false;
+    } // on any other failure keep showing the last picture
+    paintCamera();
   }
 
   let recorder = null, recChunks = [], recCanvasTimer = null;
@@ -814,7 +983,7 @@
   }
 
   async function saveSnapshot() {
-    const vid = $("#stage-video"), img = $("#stage-img");
+    const vid = $("#stage-video");
     try {
       if (vid && !vid.hidden && vid.videoWidth) {
         const c = document.createElement("canvas"); c.width = vid.videoWidth; c.height = vid.videoHeight;
@@ -823,10 +992,9 @@
         return;
       }
     } catch (e) {}
-    const r = await apiBlob("/snapshot.jpg?t=" + Date.now());
-    if (r.ok && r.blob && r.blob.size && (r.blob.type || "").startsWith("image")) { downloadBlob(r.blob, "roost-snapshot-" + Date.now() + ".jpg"); toast("Snapshot saved"); }
-    else toast("No snapshot available yet", true);
-    void img;
+    const r = await apiBlob("/snapshot.jpg");
+    if (r.ok && r.blob.size) { downloadBlob(r.blob, "roost-snapshot-" + Date.now() + ".jpg"); toast("Snapshot saved"); }
+    else toast(r.status === 404 ? "No snapshot available yet" : r.error, true);
   }
 
   function toggleFullscreen() {
@@ -859,19 +1027,16 @@
     toast(m[0], m[1]);
   }
 
-  async function magicPix() {
+  async function toggleImageSetting(key, label) {
     if (!S.settings) await loadSettings();
-    const cur = S.settings && S.settings.image ? Number(S.settings.image.nightVisionMode) === 1 : false;
-    const ok = await saveSettings({ image: { nightVisionMode: cur ? 0 : 1 } }, true);
-    if (ok) { toast("MagicPix (low-light night vision) " + (cur ? "off" : "on") + (S.applied === false ? " — saved on Roost server" : "")); render(); }
+    const on = Number(setting("image", key, 0)) === 1;
+    await saveOptimistic("image", key, on ? 0 : 1, label + (on ? " off" : " on"));
   }
 
   function openMore() {
-    const white = S.settings && S.settings.image ? Number(S.settings.image.whiteLight) === 1 : false;
     openSheet({
       title: "More",
       body:
-        '<button class="menu-item" data-more="white" type="button">' + icon("bulb") + '<span>White Light<small>' + (white ? "Currently on" : "Currently off") + "</small></span></button>" +
         '<button class="menu-item" data-more="sleep" type="button">' + icon("moonSleep") + "<span>Sleep Now<small>Ask the camera to enter its sleep mode</small></span></button>" +
         '<button class="menu-item" data-more="refresh" type="button">' + icon("refresh") + "<span>Refresh<small>Reload status and latest snapshot</small></span></button>" +
         '<button class="menu-item" data-more="settings" type="button">' + icon("gear") + "<span>Camera Settings</span></button>",
@@ -879,16 +1044,14 @@
         $$("[data-more]", el).forEach((b) => b.addEventListener("click", async () => {
           const a = b.dataset.more;
           closeOverlay();
-          if (a === "white") {
-            const ok = await saveSettings({ image: { whiteLight: white ? 0 : 1 } }, true);
-            if (ok) toast("White light " + (white ? "off" : "on") + (S.applied === false ? " — saved on Roost server" : ""));
-          } else if (a === "sleep") {
+          if (a === "sleep") {
             const r = await sendCommand("sleep_now");
             const m = commandMessage(r, "Sleep command sent", "Sleep request recorded by Roost, but the camera's local control link isn't connected yet");
             toast(m[0], m[1]);
           } else if (a === "refresh") {
-            await Promise.all([loadStatus(), loadSummary()]);
-            render(); toast("Refreshed");
+            await Promise.all([refreshHome(), S.hls === true ? null : loadSnapshot()]);
+            const down = !$("#conn-banner").hidden; // set by the status request that just ran
+            toast(down ? "Could not reach the server" : "Refreshed", down);
           } else if (a === "settings") go("settings");
         }));
       },
@@ -946,59 +1109,73 @@
     const cls = s === "verified" ? "ok" : s === "empty" ? "" : s === "identified" ? "accent" : "warn";
     return '<span class="pill ' + cls + '">' + esc(titleCase(s)) + "</span>";
   }
-  function mediaThumb(v) {
-    if (v && v.snapshot_url) return '<img src="' + esc(v.snapshot_url) + '" alt="" loading="lazy" onerror="this.replaceWith(Object.assign(document.createElement(\'span\'),{className:\'thumb\'}))">';
-    return "";
+  /* True while this screen is still showing; checked after each request before drawing. */
+  function showing(tab, sub) { return S.route.tab === tab && (sub == null || S.route.sub === sub) && !signInNeeded(); }
+
+  function loadFailed(el, r) {
+    if (r.status === 401) { S.auth = { enabled: true, authenticated: false, role: null }; return; } // render() asks for sign-in
+    el.innerHTML = '<div class="card"><div class="empty">' + icon("info") + "<strong>Could not load this screen</strong><span>" + esc(r.error) + '</span><button class="btn" data-action="refresh" type="button">Retry</button></div></div>';
   }
 
-  async function fetchVisits(params) {
-    const q = new URLSearchParams(Object.assign({ limit: "200" }, params || {}));
-    const r = await api("/api/birds/visits?" + q.toString());
-    return r.ok ? asArray(r.data, ["visits", "items", "results"]) : [];
+  /* A visit was edited: update every copy on the current screen without reloading it. */
+  function visitChanged(v) {
+    for (const list of [S.visits, S.library.snaps]) {
+      const i = list.findIndex((x) => x.id === v.id);
+      if (i >= 0) list[i] = v;
+    }
+    $$('.media-card[data-visit="' + v.id + '"], .clip-card[data-snapshot="' + v.id + '"]').forEach((el) => {
+      const box = document.createElement("div");
+      box.innerHTML = el.matches(".media-card") ? visitCard(v) : libraryItem({ kind: "snapshot", t: toMs(v.ts || v.time), v });
+      const next = box.firstElementChild;
+      if (el.contains(overlayReturn)) overlayReturn = next.matches("button") ? next : $("button", next);
+      el.replaceWith(next);
+    });
+    if (S.route.tab === "home") refreshHome();
+    else loadSummary().then(() => { renderNav(); paintBirdsNav(); });
   }
 
-  function birdsSubnav() {
-    return '<div class="subnav" role="tablist">' + BIRD_VIEWS.map((v) => {
+  function paintBirdsNav() {
+    setHtml($("#birds-nav"), BIRD_VIEWS.map((v) => {
       const c = v.id === "review" && S.pending ? '<span class="count">' + (S.pending > 99 ? "99+" : S.pending) + "</span>" : "";
-      return '<button role="tab" class="' + (S.route.sub === v.id ? "on" : "") + '" data-go="birds/' + v.id + '" type="button">' + v.label + c + "</button>";
-    }).join("") + "</div>";
+      const on = S.route.sub === v.id;
+      return '<button class="' + (on ? "on" : "") + '"' + (on ? ' aria-current="page"' : "") + ' data-go="birds/' + v.id + '" type="button">' + v.label + c + "</button>";
+    }).join(""));
   }
 
   async function renderBirds() {
-    const view = $("#view");
-    view.innerHTML = birdsSubnav() + '<div id="birds-body"><div class="card"><div class="empty"><span class="skeleton" style="width:160px;height:14px"></span></div></div></div>';
-    await loadSummary();
-    if (S.route.tab !== "birds") return;
-    const nav = $(".subnav", view);
-    if (nav) nav.outerHTML = birdsSubnav();
-    renderNav();
-    const sub = S.route.sub;
-    if (sub === "review") return renderReview();
-    if (sub === "gallery") return renderGallery();
-    if (sub === "patterns") return renderPatterns();
-    if (sub === "dataset") return renderDataset();
-    return renderBirdsOverview();
+    // Keep the sub-navigation in place when moving between Birds screens.
+    if (!$("#birds-body")) $("#view").innerHTML = '<nav class="subnav" id="birds-nav" aria-label="Birds sections"></nav><div id="birds-body"></div>';
+    paintBirdsNav();
+    const current = $("#birds-nav .on");
+    if (current) current.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const body = $("#birds-body"), sub = S.route.sub;
+    const counts = loadSummary().then(() => { renderNav(); paintBirdsNav(); });
+    if (sub === "review") await renderReview(body);
+    else if (sub === "gallery") await renderGallery(body);
+    else if (sub === "patterns") await renderPatterns(body);
+    else if (sub === "dataset") await renderDataset(body);
+    else await renderBirdsOverview(body, counts);
   }
 
-  async function renderBirdsOverview() {
-    const body = $("#birds-body");
-    const [visits, speciesR] = await Promise.all([fetchVisits({ limit: "12" }), api("/api/birds/species")]);
-    if (!$("#birds-body") || S.route.sub !== "overview") return;
+  async function renderBirdsOverview(body, counts) {
+    body.innerHTML = '<div class="kpi-grid" aria-busy="true">' + '<div class="skeleton sk-block" style="height:138px"></div>'.repeat(4) + "</div>" +
+      '<div class="two-col section-gap">' + skeletonCard(6) + skeletonCard(6) + "</div>";
+    const [r] = await Promise.all([api("/api/birds/visits?limit=12"), counts]);
+    if (!showing("birds", "overview")) return;
+    if (!r.ok) return loadFailed(body, r);
+    const visits = S.visits = asArray(r.data, ["visits"]);
     const s = S.summary || {};
     const today = s.today || {};
     const todaySpecies = Array.isArray(today.species) ? today.species : [];
     const week = s.week && Array.isArray(s.week.species) ? s.week.species : [];
     const all = s.all_time || {};
     const allSpecies = Array.isArray(all.species) ? all.species : [];
-    const observed = speciesR.ok && speciesR.data ? asArray(speciesR.data, ["observed"]) : [];
-    const uniqueToday = todaySpecies.length;
-    const uniqueAll = observed.length || allSpecies.length;
     body.innerHTML =
       '<div class="kpi-grid">' +
         kpi("birds", "", today.visits ?? "—", "Visits today") +
-        kpi("sparkle", "blue", uniqueToday, "Species today") +
+        kpi("sparkle", "blue", todaySpecies.length, "Species today") +
         kpi("clock", "warn", s.pending_review ?? "—", "Pending review", "birds/review") +
-        kpi("chart", "purple", all.visits ?? "—", "All-time visits · " + uniqueAll + " species") +
+        kpi("chart", "purple", all.visits ?? "—", "All-time visits · " + allSpecies.length + " species") +
       "</div>" +
       '<div class="two-col section-gap">' +
         '<div class="card pad"><div class="card-title"><h3>Today\'s leaderboard</h3><button class="btn sm" data-go="birds/patterns" type="button">Patterns</button></div>' + speciesBars(todaySpecies, 8) + "</div>" +
@@ -1009,55 +1186,65 @@
       "</div>";
   }
   function kpi(ico, color, value, label, link) {
-    return '<div class="kpi"' + (link ? ' data-go="' + link + '" style="cursor:pointer"' : "") + '><div class="k-ico ' + color + '">' + icon(ico) + '</div><div class="v">' + esc(value) + '</div><div class="k">' + esc(label) + "</div></div>";
+    const tag = link ? "button" : "div";
+    return "<" + tag + ' class="kpi"' + (link ? ' data-go="' + link + '" type="button"' : "") + '><span class="k-ico ' + color + '">' + icon(ico) + '</span><span class="v">' + esc(value) + '</span><span class="k">' + esc(label) + "</span></" + tag + ">";
   }
   function visitCard(v) {
     const conf = pct(v.confidence);
     return '<button class="media-card" data-visit="' + esc(v.id) + '" type="button">' +
-      '<div class="mc-img">' + (v.snapshot_url ? '<img src="' + esc(v.snapshot_url) + '" alt="" loading="lazy">' : icon(v.clip_url ? "videoSet" : "birds")) +
+      '<div class="mc-img">' + (v.snapshot_url ? imgHtml(v.snapshot_url) : icon(v.clip_url ? "videoSet" : "birds")) +
       statusPill(v) + (v.clip_url ? '<span class="clip-flag">' + icon("play") + "Clip</span>" : "") + "</div>" +
       '<div class="mc-body"><strong>' + esc(visitLabel(v)) + "</strong><span>" + esc(fmtTime(v.time || v.ts)) + (conf != null && !v.empty ? " · " + conf + "%" : "") + "</span></div></button>";
   }
 
   /* Review queue */
-  async function loadReviewQueue() {
+  async function renderReview(body) {
+    body.innerHTML = '<div class="review-layout"><div class="skeleton sk-block" style="aspect-ratio:16/13" aria-busy="true"></div>' + skeletonCard(8) + "</div>";
     const r = await api("/api/birds/review?limit=200");
-    let items;
-    if (r.ok) items = asArray(r.data, ["visits", "items", "queue", "review"]);
-    else items = await fetchVisits({ status: "pending", limit: "200" });
-    items = items.filter((v) => v && !v.empty && visitStatus(v) !== "verified");
-    S.review.items = items;
-    S.review.loaded = true;
-    if (S.review.index >= items.length) S.review.index = Math.max(0, items.length - 1);
-    S.pending = items.length;
-    return items;
-  }
-
-  async function renderReview() {
-    const body = $("#birds-body");
-    await loadReviewQueue();
-    if (!$("#birds-body") || S.route.sub !== "review") return;
+    if (!showing("birds", "review")) return;
+    if (!r.ok) return loadFailed(body, r);
+    S.review.items = asArray(r.data, ["visits"]);
+    S.review.index = 0;
+    S.pending = r.data.pending_count;
+    body.innerHTML = '<div id="rv-root"></div>';
     drawReview();
-    renderNav();
   }
 
   function drawReview() {
-    const body = $("#birds-body");
-    if (!body) return;
+    if (!$("#rv-root")) return;
     const items = S.review.items;
+    S.review.index = Math.max(0, Math.min(S.review.index, items.length - 1));
+    renderNav();
+    paintBirdsNav();
     if (!items.length) {
-      body.innerHTML = '<div class="card"><div class="empty">' + icon("check") + "<strong>Review queue is clear</strong><span>Every visit has been confirmed, corrected, or marked empty.</span><button class=\"btn soft\" data-go=\"birds/gallery\" type=\"button\">Browse gallery</button></div></div>";
+      $("#rv-root").innerHTML = '<div class="card"><div class="empty">' + icon("check") + "<strong>Review queue is clear</strong><span>Every visit has been confirmed, corrected, or marked empty.</span><button class=\"btn soft\" data-go=\"birds/gallery\" type=\"button\">Browse gallery</button></div></div>";
       return;
     }
-    const i = S.review.index;
-    const v = items[i];
+    if (!$("#rv-main")) $("#rv-root").innerHTML = '<div class="review-layout"><div class="review-card"><div id="rv-main"></div><div class="review-pos" id="rv-pos"></div></div><div class="card pad" id="rv-queue"></div></div>';
+    setHtml($("#rv-main"), reviewCardHtml(items[S.review.index]));
+    drawReviewQueue();
+    const next = items[S.review.index + 1];
+    if (next && next.snapshot_url) new Image().src = next.snapshot_url; // so confirming feels instant
+  }
+
+  /* The queue list and position, painted apart from the card so an update never clears typed text. */
+  function drawReviewQueue() {
+    const items = S.review.items, i = S.review.index, list = $(".queue-list");
+    const top = list ? list.scrollTop : 0;
+    setHtml($("#rv-pos"), '<button class="btn sm" data-rv="prev" type="button"' + (i === 0 ? " disabled" : "") + ">" + icon("chevLeft") + 'Previous</button><span class="muted small">' + (i + 1) + " of " + items.length + '</span><button class="btn sm" data-rv="next" type="button"' + (i >= items.length - 1 ? " disabled" : "") + ">Skip" + icon("chevRight") + "</button>");
+    setHtml($("#rv-queue"), '<div class="card-title"><h3>Queue</h3><span class="pill warn">' + S.pending + " pending</span></div>" +
+      '<div class="queue-list">' + items.map((q, idx) => '<button class="queue-item' + (idx === i ? " on" : "") + '" data-rv-jump="' + idx + '" type="button">' +
+        (q.snapshot_url ? imgHtml(q.snapshot_url, "thumb") : '<span class="thumb">' + icon("birds") + "</span>") +
+        '<span class="qi-main"><strong>' + esc(q.species || "Unidentified") + "</strong><span>" + esc(fmtTime(q.time || q.ts)) + "</span></span></button>").join("") + "</div>");
+    if (top) $(".queue-list").scrollTop = top;
+  }
+
+  function reviewCardHtml(v) {
     const conf = pct(v.confidence);
     const media = v.clip_url
       ? '<video src="' + esc(v.clip_url) + '" controls playsinline preload="metadata"' + (v.snapshot_url ? ' poster="' + esc(v.snapshot_url) + '"' : "") + "></video>"
-      : v.snapshot_url ? '<img src="' + esc(v.snapshot_url) + '" alt="Visit snapshot">' : icon("birds");
-    body.innerHTML =
-      '<div class="review-layout"><div class="review-card">' +
-        '<div class="review-media">' + media + "</div>" +
+      : v.snapshot_url ? '<img src="' + esc(v.snapshot_url) + '" alt="Visit snapshot" decoding="async">' : icon("birds");
+    return '<div class="review-media">' + media + "</div>" +
         '<div class="review-body">' +
           '<div class="review-detect"><div class="grow"><div class="muted small">Detected species</div><h3>' + esc(v.species || "Unidentified") + "</h3></div>" +
             (conf != null ? '<span class="conf">Confidence<div class="bar-track"><i style="width:' + conf + '%"></i></div><b>' + conf + "%</b></span>" : "") + statusPill(v) + "</div>" +
@@ -1069,212 +1256,190 @@
             '<button class="btn soft" data-rv="correct" type="button">' + icon("feedback") + "Save correction</button>" +
             '<button class="btn" data-rv="empty" type="button">' + icon("x") + "Mark empty</button>" +
           "</div>" +
-          '<div class="row"><button class="btn sm" data-rv="prev" type="button"' + (i === 0 ? " disabled" : "") + ">" + icon("chevLeft") + 'Previous</button><span class="muted small grow" style="text-align:center">' + (i + 1) + " of " + items.length + '</span><button class="btn sm" data-rv="next" type="button"' + (i >= items.length - 1 ? " disabled" : "") + ">Skip" + icon("chevRight") + "</button></div>" +
-        "</div></div>" +
-        '<div class="card pad"><div class="card-title"><h3>Queue</h3><span class="pill warn">' + items.length + " pending</span></div>" +
-          '<div class="queue-list">' + items.map((q, idx) => '<button class="queue-item' + (idx === i ? " on" : "") + '" data-rv-jump="' + idx + '" type="button">' +
-            (q.snapshot_url ? '<img class="thumb" src="' + esc(q.snapshot_url) + '" alt="" loading="lazy">' : '<span class="thumb">' + icon("birds") + "</span>") +
-            '<div class="qi-main"><strong>' + esc(q.species || "Unidentified") + "</strong><span>" + esc(fmtTime(q.time || q.ts)) + "</span></div></button>").join("") + "</div></div>" +
-      "</div>";
+          '<p class="muted small kbd-hint"><kbd>C</kbd> confirm · <kbd>E</kbd> empty · <kbd>←</kbd> <kbd>→</kbd> move through the queue</p>' +
+        "</div>";
   }
 
+  function stepReview(by) {
+    if (!S.review.items[S.review.index + by]) return;
+    S.review.index += by;
+    drawReview();
+  }
+
+  let reviewSaving = 0;
+  /* Move on to the next visit at once; if saving fails, the visit returns to the queue. */
   async function reviewAction(action) {
-    const items = S.review.items;
-    const v = items[S.review.index];
+    const { items, index } = S.review;
+    const v = items[index];
     if (!v) return;
-    const notes = ($("#rv-notes") || {}).value;
-    const species = (($("#rv-species") || {}).value || "").trim();
-    let r;
-    if (action === "confirm") {
-      r = await api("/api/birds/review/" + v.id + "/confirm", { method: "POST", json: Object.assign(notes != null ? { notes } : {}, species && species !== (v.species || "") ? { species } : {}) });
-      if (!r.ok && r.missing) r = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: Object.assign({ verified: true }, species ? { species } : {}, notes != null ? { notes } : {}) });
-      if (r.ok) toast("Confirmed " + (species || v.species || "visit"));
-    } else if (action === "correct") {
-      if (!species) { toast("Enter the correct species first", true); return; }
-      r = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: Object.assign({ species, verified: true }, notes != null ? { notes } : {}) });
-      if (r.ok) toast("Saved as " + species);
-    } else if (action === "empty") {
-      r = await api("/api/birds/review/" + v.id + "/empty", { method: "POST", json: notes ? { notes } : {} });
-      if (!r.ok && r.missing) r = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: { empty: true } });
-      if (r.ok) toast("Marked as empty");
+    const notes = $("#rv-notes").value;
+    const species = $("#rv-species").value.trim();
+    if (action === "correct" && !species) { toast("Enter the correct species first", true); $("#rv-species").focus(); return; }
+    const json = {};
+    if (notes !== (v.notes || "")) json.notes = notes;
+    if (action !== "empty" && species && species !== (v.species || "")) json.species = species;
+    items.splice(index, 1);
+    S.pending = Math.max(0, S.pending - 1);
+    drawReview();
+    reviewSaving++;
+    const r = await api("/api/birds/review/" + v.id + (action === "empty" ? "/empty" : "/confirm"), { method: "POST", json });
+    reviewSaving--;
+    if (r.ok) {
+      toast(action === "empty" ? "Marked as empty" : "Confirmed " + (species || "visit"));
+    } else {
+      toast("Visit #" + v.id + " was not saved: " + r.error, true);
+      if (S.review.items !== items) return; // the queue was reloaded meanwhile and has it again
+      const wasEmpty = !items.length;
+      const at = Math.min(index, items.length);
+      items.splice(at, 0, v);
+      if (!wasEmpty && at <= S.review.index) S.review.index++; // stay on the visit being looked at
+      S.pending++;
+      if (wasEmpty) drawReview();
+      else if ($("#rv-main")) { drawReviewQueue(); renderNav(); paintBirdsNav(); }
     }
-    if (!r) return;
-    if (!r.ok) { toast(r.error || "Could not update visit", true); return; }
-    items.splice(S.review.index, 1);
-    if (S.review.index >= items.length) S.review.index = Math.max(0, items.length - 1);
-    S.pending = items.length;
-    drawReview(); renderNav();
-    const nav = $(".subnav"); if (nav) nav.outerHTML = birdsSubnav();
+    // The queue loads 200 at a time; fetch the next batch once this one is done.
+    if (!S.review.items.length && S.pending > 0 && !reviewSaving && showing("birds", "review")) renderReview($("#birds-body"));
   }
 
   /* Gallery */
-  async function renderGallery() {
-    const body = $("#birds-body");
-    if (!S.species) await loadSpecies();
+  async function renderGallery(body) {
+    const reload = debounce(() => loadGallery(), 250);
     body.innerHTML =
       '<div class="filterbar">' +
-        '<label class="search">' + icon("search") + '<input class="input" id="gal-q" placeholder="Search species or notes" value="' + esc(S.gallery.q) + '"></label>' +
-        '<select class="input" id="gal-species"><option value="">All species</option>' + (S.species || []).map((n) => '<option' + (S.gallery.species === n ? " selected" : "") + ">" + esc(n) + "</option>").join("") + "</select>" +
-        '<div class="seg" id="gal-status">' + ["all", "verified", "pending", "empty"].map((s) => '<button data-gs="' + s + '" class="' + (S.gallery.status === s ? "on" : "") + '" type="button">' + titleCase(s) + "</button>").join("") + "</div>" +
+        '<label class="search">' + icon("search") + '<input class="input" id="gal-q" type="search" aria-label="Search visits" placeholder="Search species or notes" value="' + esc(S.gallery.q) + '"></label>' +
+        '<select class="input" id="gal-species" aria-label="Species">' + speciesOptions(S.species || []) + "</select>" +
+        '<div class="seg" id="gal-status">' + ["all", "verified", "pending", "empty"].map((s) => '<button data-gs="' + s + '" class="' + (S.gallery.status === s ? "on" : "") + '" aria-pressed="' + (S.gallery.status === s) + '" type="button">' + titleCase(s) + "</button>").join("") + "</div>" +
       "</div>" +
       '<div id="gal-grid"></div>';
-    $("#gal-q").addEventListener("input", (e) => { S.gallery.q = e.target.value; drawGallery(); });
+    $("#gal-q").addEventListener("input", (e) => { S.gallery.q = e.target.value; reload(); });
     $("#gal-species").addEventListener("change", (e) => { S.gallery.species = e.target.value; loadGallery(); });
     $$("#gal-status [data-gs]").forEach((b) => b.addEventListener("click", () => {
       S.gallery.status = b.dataset.gs;
-      $$("#gal-status [data-gs]").forEach((x) => x.classList.toggle("on", x === b));
+      $$("#gal-status [data-gs]").forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); });
       loadGallery();
     }));
     await loadGallery();
   }
 
-  async function loadGallery() {
-    const grid = $("#gal-grid");
-    if (!grid) return;
-    grid.innerHTML = '<div class="visitor-grid">' + Array.from({ length: 4 }).map(() => '<div class="skeleton" style="aspect-ratio:4/3.6"></div>').join("") + "</div>";
-    const params = new URLSearchParams({ limit: "200" });
-    if (S.gallery.species) params.set("species", S.gallery.species);
-    if (S.gallery.status !== "all") params.set("status", S.gallery.status);
-    const r = await api("/api/birds/gallery?" + params.toString());
-    let items;
-    if (r.ok) items = asArray(r.data, ["visits", "items", "gallery", "results"]);
-    else {
-      const p = { limit: "300" };
-      if (S.gallery.species) p.species = S.gallery.species;
-      items = await fetchVisits(p);
-    }
-    if (S.gallery.status !== "all") items = items.filter((v) => {
-      const s = visitStatus(v);
-      if (S.gallery.status === "pending") return s === "pending" || s === "identified";
-      return s === S.gallery.status;
-    });
-    if (S.gallery.species) items = items.filter((v) => !v.species || v.species === S.gallery.species || S.gallery.status === "empty");
-    S.galleryItems = items;
-    drawGallery();
+  function speciesOptions(names) {
+    const chosen = S.gallery.species;
+    if (chosen && !names.includes(chosen)) names = [chosen].concat(names);
+    return '<option value="">All species</option>' + names.map((n) => "<option" + (n === chosen ? " selected" : "") + ">" + esc(n) + "</option>").join("");
   }
 
-  function drawGallery() {
+  let gallerySeq = 0;
+  /* Load the first page for the current filters, or append the next one. */
+  async function loadGallery(more) {
     const grid = $("#gal-grid");
     if (!grid) return;
-    const q = (S.gallery.q || "").toLowerCase().trim();
-    let items = S.galleryItems || [];
-    if (q) items = items.filter((v) => (visitLabel(v) + " " + (v.notes || "") + " " + (v.camera || "")).toLowerCase().includes(q));
-    grid.innerHTML = items.length
-      ? '<p class="muted small" style="margin:0 2px 10px">' + items.length + " item" + (items.length === 1 ? "" : "s") + '</p><div class="visitor-grid">' + items.map(visitCard).join("") + "</div>"
-      : '<div class="card"><div class="empty">' + icon("image") + "<strong>No matching visits</strong><span>Try a different species, status, or search.</span></div></div>";
+    const seq = ++gallerySeq, g = S.gallery;
+    if (more) $("#gal-more button").disabled = true;
+    else { g.offset = 0; grid.innerHTML = skeletonGrid(8); }
+    const params = new URLSearchParams({ limit: GALLERY_PAGE, offset: g.offset });
+    if (g.species) params.set("species", g.species);
+    if (g.status !== "all") params.set("status", g.status);
+    if (g.q.trim()) params.set("q", g.q.trim());
+    const r = await api("/api/birds/gallery?" + params);
+    if (seq !== gallerySeq || !grid.isConnected) return; // a newer search replaced this one
+    if (!r.ok) {
+      if (!more) { loadFailed(grid, r); if (signInNeeded()) render(); return; }
+      toast(r.error, true);
+      $("#gal-more button").disabled = false;
+      return;
+    }
+    const page = asArray(r.data, ["visits"]);
+    g.offset += page.length;
+    g.total = r.data.total;
+    if (more) {
+      // A visit that arrived since the last page shifts the offsets, so skip repeats.
+      const seen = new Set(S.visits.map((v) => v.id));
+      const fresh = page.filter((v) => !seen.has(v.id));
+      S.visits = S.visits.concat(fresh);
+      $(".visitor-grid", grid).insertAdjacentHTML("beforeend", fresh.map(visitCard).join(""));
+    } else {
+      S.visits = page;
+      setHtml($("#gal-species"), speciesOptions(asArray(r.data, ["species"])));
+      grid.innerHTML = page.length
+        ? '<p class="muted small gal-count" id="gal-count" role="status"></p><div class="visitor-grid">' + page.map(visitCard).join("") + '</div><div class="more-row" id="gal-more"></div>'
+        : '<div class="card"><div class="empty">' + icon("image") + "<strong>No matching visits</strong><span>Try a different species, status, or search.</span></div></div>";
+      if (!page.length) return;
+    }
+    $("#gal-count").textContent = "Showing " + S.visits.length + " of " + g.total;
+    const done = !page.length || g.offset >= g.total;
+    $("#gal-more").innerHTML = done ? "" : '<button class="btn" data-action="gallery-more" type="button">Load more</button>';
   }
 
   /* Lightbox / visit detail */
-  async function openVisit(id) {
-    let v = (S.galleryItems || []).concat(S.review.items || []).find((x) => String(x.id) === String(id));
-    const r = await api("/api/birds/visits/" + id);
-    if (r.ok && r.data) v = r.data.visit || r.data;
-    if (!v) { toast("Visit not found", true); return; }
-    if (!S.species) loadSpecies();
+  let lightbox = null; // { list, index } while open; the list stays fixed even if the screen refreshes
+  function openVisit(id) {
+    const list = S.visits;
+    const index = list.findIndex((x) => String(x.id) === String(id));
+    if (index < 0) return;
+    mountOverlay('<div class="overlay lightbox" data-overlay><div class="lb-inner" id="lightbox" role="dialog" aria-modal="true" tabindex="-1" aria-label="Visit details"></div></div>', () => { lightbox = null; });
+    lightbox = { list, index };
+    drawVisit();
+  }
+  function stepVisit(by) {
+    if (!lightbox || !lightbox.list[lightbox.index + by]) return;
+    lightbox.index += by;
+    drawVisit();
+    if (document.activeElement === document.body) $("#lightbox").focus(); // the arrow just used is gone at either end
+  }
+  function drawVisit() {
+    const { list, index } = lightbox;
+    const v = list[index];
     const conf = pct(v.confidence);
-    const root = $("#overlay-root");
     const media = v.clip_url
-      ? '<video src="' + esc(v.clip_url) + '" controls playsinline' + (v.snapshot_url ? ' poster="' + esc(v.snapshot_url) + '"' : "") + "></video>"
-      : v.snapshot_url ? '<img src="' + esc(v.snapshot_url) + '" alt="Visit snapshot">' : '<div style="color:#9aa6ad;padding:40px">No media for this visit</div>';
-    root.innerHTML = '<div class="overlay lightbox" data-overlay><div class="lb-inner">' +
-      '<div class="lb-media">' + media + "</div>" +
-      '<div class="lb-side"><div class="row"><h2 class="grow" style="font-size:20px">' + esc(visitLabel(v)) + "</h2>" + statusPill(v) + '<button class="icon-btn" data-close type="button" aria-label="Close">' + icon("x") + "</button></div>" +
+      ? '<video src="' + esc(v.clip_url) + '" controls playsinline preload="metadata"' + (v.snapshot_url ? ' poster="' + esc(v.snapshot_url) + '"' : "") + "></video>"
+      : v.snapshot_url ? '<img src="' + esc(v.snapshot_url) + '" alt="Visit snapshot" decoding="async">' : '<div class="lb-empty">No media for this visit</div>';
+    const arrow = (by, name, ico, label) => '<button class="lb-nav ' + name + '" data-lb-step="' + by + '" type="button" aria-label="' + label + '"' + (list[index + by] ? "" : " disabled") + ">" + icon(ico) + "</button>";
+    setHtml($("#lightbox"),
+      '<div class="lb-media">' + media + arrow(-1, "prev", "chevLeft", "Previous visit") + arrow(1, "next", "chevRight", "Next visit") + "</div>" +
+      '<div class="lb-side"><div class="row"><h2 class="grow">' + esc(visitLabel(v)) + "</h2>" + statusPill(v) + '<button class="icon-btn" data-close type="button" aria-label="Close">' + icon("x") + "</button></div>" +
       '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (conf != null && !v.empty ? " · " + conf + "% confidence" : "") + "</div>" +
       '<label class="field">Species<input id="lb-species" list="species-list" value="' + esc(v.species || "") + '"></label>' +
       '<label class="field">Notes<textarea id="lb-notes" rows="3">' + esc(v.notes || "") + "</textarea></label>" +
-      '<div class="review-actions"><button class="btn primary" data-lb="save" type="button">Save</button><button class="btn" data-lb="verify" type="button">' + icon("check") + 'Confirm</button><button class="btn" data-lb="empty" type="button">Mark empty</button></div>' +
+      '<div class="review-actions"><button class="btn primary" data-lb="save" type="button">Save</button><button class="btn" data-lb="confirm" type="button">' + icon("check") + 'Confirm</button><button class="btn" data-lb="empty" type="button">Mark empty</button></div>' +
       (v.clip_url ? '<a class="btn sm" href="' + esc(v.clip_url) + '" download>' + icon("download") + "Download clip</a>" : "") +
       (v.snapshot_url ? '<a class="btn sm" href="' + esc(v.snapshot_url) + '" download>' + icon("download") + "Download snapshot</a>" : "") +
-      "</div></div></div>";
-    document.body.style.overflow = "hidden";
-    const ov = $("[data-overlay]", root);
-    ov.addEventListener("mousedown", (e) => { if (e.target === ov) closeOverlay(); });
-    $("[data-close]", root).addEventListener("click", closeOverlay);
-    $$("[data-lb]", root).forEach((b) => b.addEventListener("click", async () => {
-      const a = b.dataset.lb;
-      const species = $("#lb-species", root).value.trim();
-      const notes = $("#lb-notes", root).value;
-      let res;
-      if (a === "empty") {
-        res = await api("/api/birds/review/" + v.id + "/empty", { method: "POST", json: {} });
-        if (!res.ok && res.missing) res = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: { empty: true, notes } });
-      } else if (a === "verify") {
-        res = await api("/api/birds/review/" + v.id + "/confirm", { method: "POST", json: Object.assign({ notes }, species && species !== (v.species || "") ? { species } : {}) });
-        if (!res.ok && res.missing) res = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: Object.assign({ verified: true, notes }, species ? { species } : {}) });
-      } else {
-        res = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: Object.assign({ notes }, species ? { species, verified: true } : {}) });
-      }
-      if (!res.ok) { toast(res.error || "Could not update visit", true); return; }
-      toast("Visit updated");
-      closeOverlay();
-      if (S.route.tab === "birds") renderBirds();
-    }));
+      "</div>");
+  }
+
+  async function saveVisit(action) {
+    const v = lightbox.list[lightbox.index];
+    const species = $("#lb-species").value.trim();
+    const notes = $("#lb-notes").value;
+    const json = {};
+    if (notes !== (v.notes || "")) json.notes = notes;
+    if (action !== "empty" && species && species !== (v.species || "")) json.species = species;
+    if (action === "save" && !Object.keys(json).length) { closeOverlay(); return; }
+    if (action === "save" && json.species) json.verified = true; // naming the bird settles the review; editing notes does not
+    const buttons = $$("[data-lb]");
+    buttons.forEach((b) => { b.disabled = true; });
+    const r = action === "save"
+      ? await api("/api/birds/visits/" + v.id, { method: "PATCH", json })
+      : await api("/api/birds/review/" + v.id + "/" + action, { method: "POST", json });
+    buttons.forEach((b) => { b.disabled = false; });
+    if (!r.ok) { toast(r.error || "Could not update visit", true); return; }
+    toast("Visit updated");
+    visitChanged(r.data.visit);
+    if (lightbox && lightbox.list[lightbox.index].id === v.id) closeOverlay();
   }
 
   /* Patterns */
-  function computePatterns(visits, days) {
-    const hours = Array.from({ length: 24 }, (_, h) => ({ hour: h, count: 0 }));
-    const dayMap = {};
-    const sp = {};
-    const since = Date.now() - days * 86400000;
-    visits.forEach((v) => {
-      const t = toMs(v.ts || v.time);
-      if (!t || v.empty) return;
-      const d = new Date(t);
-      if (v.species) hours[d.getHours()].count++;
-      const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-      if (t >= since) dayMap[key] = (dayMap[key] || 0) + 1;
-      if (!v.species) return;
-      const s = sp[v.species] || (sp[v.species] = { species: v.species, count: 0, confSum: 0, confN: 0, hours: Array(24).fill(0), first: t, last: t });
-      s.count++;
-      const c = pct(v.confidence); if (c != null) { s.confSum += c; s.confN++; }
-      s.hours[d.getHours()]++;
-      s.first = Math.min(s.first, t); s.last = Math.max(s.last, t);
-    });
-    const trend = [];
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - i);
-      const key = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-      trend.push({ date: key, label: d.toLocaleDateString(undefined, days > 7 ? { month: "numeric", day: "numeric" } : { weekday: "short" }), count: dayMap[key] || 0 });
-    }
-    const species = Object.values(sp).map((s) => ({
-      species: s.species, count: s.count, avg_confidence: s.confN ? s.confSum / s.confN : null,
-      peak_hour: s.hours.indexOf(Math.max.apply(null, s.hours)), first_seen: s.first, last_seen: s.last,
-    })).sort((a, b) => b.count - a.count);
-    return { hours, trend, species };
+  async function renderPatterns(body) {
+    if (S.patterns) drawPatterns(body); // show the last result while a fresh one loads
+    else body.innerHTML = skeletonCard(6) + '<div class="section-gap">' + skeletonCard(6) + "</div>";
+    const r = await api("/api/birds/patterns?days=" + PATTERN_DAYS);
+    if (!showing("birds", "patterns")) return;
+    if (!r.ok) return loadFailed(body, r);
+    S.patterns = r.data;
+    drawPatterns(body);
   }
 
-  function normalizeHours(h) {
-    if (!h) return null;
-    if (Array.isArray(h)) {
-      if (h.length === 24 && typeof h[0] === "number") return h.map((c, i) => ({ hour: i, count: c }));
-      const out = Array.from({ length: 24 }, (_, i) => ({ hour: i, count: 0 }));
-      h.forEach((x) => { const hr = num(x.hour ?? x.h); if (hr != null && hr >= 0 && hr < 24) out[hr].count = num(x.count ?? x.visits, 0); });
-      return out;
-    }
-    if (typeof h === "object") {
-      return Array.from({ length: 24 }, (_, i) => ({ hour: i, count: num(h[i] ?? h[String(i)], 0) }));
-    }
-    return null;
-  }
-
-  async function renderPatterns() {
-    const body = $("#birds-body");
-    const days = S.patternDays;
-    const [r, visits] = await Promise.all([api("/api/birds/patterns?days=" + days), fetchVisits({ limit: "500" })]);
-    if (!$("#birds-body") || S.route.sub !== "patterns") return;
-    const local = computePatterns(visits, days);
-    let hours = local.hours, trend = local.trend, species = local.species;
-    if (r.ok && r.data && typeof r.data === "object") {
-      const d = r.data;
-      hours = normalizeHours(d.hours || d.hourly || d.by_hour || d.activity) || hours;
-      const tr = asArray(d.trend || d.daily || d.days || d, ["trend", "daily", "days"]);
-      if (tr.length) trend = tr.map((x) => ({ date: x.date || x.day, label: x.label || shortDate(x.date || x.day, days), count: num(x.count ?? x.visits, 0) }));
-      const sp = asArray(d.species_stats || d.species || d, ["species_stats", "species", "species_table"]);
-      if (sp.length) species = sp.map((x) => typeof x === "string" ? { species: x } : x);
-    }
-    if (trend.length > S.trendDays) trend = trend.slice(-S.trendDays);
-    trend = trend.map((t) => Object.assign({}, t, { label: shortDate(t.date, S.trendDays) }));
+  function drawPatterns(body) {
+    const hours = S.patterns.hourly, species = S.patterns.species_stats;
+    const trend = S.patterns.daily.slice(-S.trendDays).map((d) => ({ date: d.date, count: d.count, label: shortDate(d.date, S.trendDays) }));
     const maxH = Math.max.apply(null, hours.map((h) => h.count).concat([1]));
     const maxT = Math.max.apply(null, trend.map((h) => h.count).concat([1]));
     const peak = hours.reduce((a, b) => (b.count > a.count ? b : a), hours[0]);
@@ -1291,67 +1456,43 @@
           species.map((s) => { const c = pct(s.avg_confidence ?? s.confidence); const ph = s.peak_hour; return "<tr><td><strong>" + esc(s.species || s.name) + '</strong></td><td class="num">' + esc(s.count ?? "—") + '</td><td class="num">' + (c != null ? c + "%" : "—") + "</td><td>" + (ph != null && ph !== "" ? esc(typeof ph === "number" ? hourLabel(ph) : ph) : "—") + "</td><td>" + esc(s.first_seen ? fmtTime(s.first_seen, { month: "short", day: "numeric" }) : "—") + "</td><td>" + esc(s.last_seen ? fmtTime(s.last_seen) : "—") + "</td></tr>"; }).join("") +
           "</tbody></table></div>" : '<div class="empty">' + icon("birds") + "<span>No identified species yet.</span></div>") +
       "</div>";
-    $$("[data-trend]", body).forEach((b) => b.addEventListener("click", () => { S.trendDays = Number(b.dataset.trend); S.patternDays = Math.max(S.patternDays, S.trendDays); renderPatterns(); }));
+    $$("[data-trend]", body).forEach((b) => b.addEventListener("click", () => {
+      S.trendDays = Number(b.dataset.trend);
+      drawPatterns(body);
+      $('[data-trend="' + S.trendDays + '"]', body).focus({ preventScroll: true });
+    }));
   }
   function shortDate(d, days) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || "")); const t = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(d); if (isNaN(t.getTime())) return String(d || ""); return t.toLocaleDateString(undefined, days > 7 ? { month: "numeric", day: "numeric" } : { weekday: "short" }); }
   function hourLabel(h) { h = Number(h); const ap = h >= 12 ? "PM" : "AM"; const hh = h % 12 === 0 ? 12 : h % 12; return hh + " " + ap; }
 
   /* Dataset & model */
-  async function renderDataset() {
-    const body = $("#birds-body");
-    const [ds, model, visits] = await Promise.all([api("/api/birds/dataset"), api("/api/birds/model"), fetchVisits({ limit: "500" })]);
-    if (!$("#birds-body") || S.route.sub !== "dataset") return;
-    let stats = {};
-    if (ds.ok && ds.data && typeof ds.data === "object") stats = ds.data.stats || ds.data.dataset || ds.data;
-    else {
-      const verified = visits.filter((v) => visitStatus(v) === "verified").length;
-      const empty = visits.filter((v) => visitStatus(v) === "empty").length;
-      const pending = visits.filter((v) => ["pending", "identified"].includes(visitStatus(v))).length;
-      const species = new Set(visits.filter((v) => v.species && !v.empty).map((v) => v.species)).size;
-      stats = { total: visits.length, verified, labeled: verified + empty, empty, pending, species };
-    }
-    stats = Object.assign({}, stats, {
-        total: stats.total ?? stats.total_visits, labeled: stats.labeled ?? stats.labeled_count,
-        verified: stats.verified ?? stats.verified_count, empty: stats.empty ?? stats.empty_count,
-        pending: stats.pending ?? stats.pending_count,
-        species: stats.species ?? stats.species_count ?? (Array.isArray(stats.species_breakdown) ? stats.species_breakdown.length : undefined),
-      });
-    let m = {};
-    if (model.ok && model.data && typeof model.data === "object") m = model.data.model || model.data.config || model.data;
-    else {
-      const c = await api("/api/birds/classifier");
-      if (c.ok && c.data) m = c.data;
-    }
-    if (m.status && typeof m.status === "object") m = Object.assign({}, m, { note: m.note || m.status.note, active: m.active_backend || m.status.active });
-    let supports = (m.supports || m.backends || ["onnx", "tflite", "huggingface", "speciesnet", "openai", "pending"]).slice();
-    if (!supports.includes("auto")) supports.unshift("auto");
-    const backend = m.backend || m.requested || m.bird_backend || "auto";
-    const active = m.active || m.active_backend || "";
-    const modelPath = m.model_path || m.bird_model_path || "";
-    const endpoint = m.endpoint_url || m.vision_endpoint || m.endpoint || m.openai_base_url || m.bird_openai_base_url || "";
-    const threshold = m.confidence_threshold ?? m.threshold ?? m.min_confidence ?? "";
+  async function renderDataset(body) {
+    body.innerHTML = skeletonCard(5) + '<div class="two-col section-gap">' + skeletonCard(8) + skeletonCard(5) + "</div>";
+    const [ds, model] = await Promise.all([api("/api/birds/dataset"), api("/api/birds/model")]);
+    if (!showing("birds", "dataset")) return;
+    if (!ds.ok || !model.ok) return loadFailed(body, ds.ok ? model : ds);
+    const d = ds.data, m = model.data;
+    const active = m.active_backend, note = m.status && m.status.note;
     const kpis = [
-      ["Total visits", stats.total ?? stats.total_visits ?? visits.length],
-      ["Labeled", stats.labeled ?? stats.labeled_count ?? "—"],
-      ["Verified", stats.verified ?? "—"],
-      ["Marked empty", stats.empty ?? "—"],
-      ["Pending", stats.pending ?? stats.pending_review ?? "—"],
-      ["Species", stats.species ?? stats.species_count ?? (Array.isArray(stats.by_species) ? stats.by_species.length : "—")],
+      ["Total visits", d.total_visits],
+      ["Labeled", d.labeled_count],
+      ["Verified", d.verified_count],
+      ["Marked empty", d.empty_count],
+      ["Pending", d.pending_count],
+      ["Species", d.species_breakdown.length],
     ];
     body.innerHTML =
       '<div class="card pad"><div class="card-title"><h3>Labeled dataset</h3><div class="row"><button class="btn sm" data-export="csv" type="button">' + icon("download") + 'Export CSV</button><button class="btn sm" data-export="json" type="button">' + icon("download") + "Export JSON</button></div></div>" +
-        (ds.ok ? "" : '<p class="muted small" style="margin-bottom:10px">Dataset endpoint not available yet — stats are computed from the visit log, and exports are generated in your browser.</p>') +
-        '<div class="kpi-grid" style="grid-template-columns:repeat(3,minmax(0,1fr))">' + kpis.map((k) => '<div class="stat"><div class="k">' + k[0] + '</div><div class="v" style="font-size:22px">' + esc(k[1]) + "</div></div>").join("") + "</div>" +
+        '<div class="today-strip">' + kpis.map((k) => '<div class="stat"><div class="k">' + k[0] + '</div><div class="v sm">' + esc(k[1]) + "</div></div>").join("") + "</div>" +
       "</div>" +
       '<div class="two-col section-gap">' +
         '<div class="card pad"><div class="card-title"><h3>Classifier</h3>' + (active ? '<span class="pill ' + (active === "pending" ? "warn" : "ok") + '">' + esc(active === "pending" ? "Pending-review mode" : "Active: " + active) + "</span>" : "") + "</div>" +
-          (m.note ? '<p class="muted small" style="margin-bottom:12px">' + esc(m.note) + "</p>" : "") +
-          (!model.ok ? '<p class="muted small" style="margin-bottom:12px">Model settings endpoint not available yet. Status is read from the classifier; saving will work once it is wired.</p>' : "") +
+          (note ? '<p class="muted small" style="margin-bottom:12px">' + esc(note) + "</p>" : "") +
           '<form id="model-form" class="stack" style="gap:12px">' +
-            '<label class="field">Backend<select name="backend">' + supports.map((b) => "<option" + (String(b) === String(backend) ? " selected" : "") + ">" + esc(b) + "</option>").join("") + "</select></label>" +
-            '<label class="field">Model path<input name="model_path" value="' + esc(modelPath) + '" placeholder="/data/models/birds.onnx"></label>' +
-            '<label class="field">Vision endpoint URL<input name="vision_endpoint" value="' + esc(endpoint) + '" placeholder="http://vision-host:port/v1"></label>' +
-            '<label class="field">Confidence threshold<input name="confidence_threshold" type="number" min="0" max="1" step="0.01" value="' + esc(threshold) + '" placeholder="0.50"></label>' +
+            '<label class="field">Backend<select name="backend">' + m.supports.map((b) => "<option" + (b === m.backend ? " selected" : "") + ">" + esc(b) + "</option>").join("") + "</select></label>" +
+            '<label class="field">Model path<input name="model_path" value="' + esc(m.model_path) + '" placeholder="/data/models/birds.onnx"></label>' +
+            '<label class="field">Vision endpoint URL<input name="vision_endpoint" value="' + esc(m.endpoint_url) + '" placeholder="http://vision-host:port/v1"></label>' +
+            '<label class="field">Confidence threshold<input name="confidence_threshold" type="number" min="0" max="1" step="0.01" value="' + esc(m.confidence_threshold) + '" placeholder="0.50"></label>' +
             '<div class="row"><button class="btn primary" type="submit">Save classifier settings</button><span class="muted small" id="model-msg"></span></div>' +
           "</form></div>" +
         '<div class="card pad"><div class="card-title"><h3>Test Bird ID</h3></div>' +
@@ -1368,29 +1509,17 @@
       if (fd.get("confidence_threshold") !== "") payload.confidence_threshold = Number(fd.get("confidence_threshold"));
       const r = await api("/api/birds/model", { method: "PUT", json: payload });
       const msg = $("#model-msg");
-      if (r.ok) { toast("Classifier settings saved"); if (msg) msg.textContent = "Saved"; }
-      else { toast(r.missing ? "Model settings endpoint isn't wired yet" : (r.error || "Save failed"), true); if (msg) msg.textContent = r.missing ? "Not available yet" : "Failed"; }
+      toast(r.ok ? "Classifier settings saved" : r.error, !r.ok);
+      if (msg) msg.textContent = r.ok ? "Saved" : "Not saved";
     });
     bindDropzone();
   }
 
   async function exportDataset(format) {
     const r = await apiBlob("/api/birds/dataset/export?format=" + format);
-    if (r.ok && r.blob && r.blob.size && !(r.blob.type || "").includes("json") || (r.ok && format === "json" && r.blob && r.blob.size)) {
-      downloadBlob(r.blob, "roost-bird-dataset." + format); toast("Export downloaded"); return;
-    }
-    if (r.status !== 404) { toast("Export failed: " + (r.error || (r.status ? "HTTP " + r.status : "server unreachable")), true); return; }
-    const vr = await api("/api/birds/visits?limit=500");
-    if (!vr.ok) { toast("Export failed: " + (vr.error || "could not load visits"), true); return; }
-    const visits = asArray(vr.data, ["visits", "items", "results"]);
-    if (format === "json") downloadBlob(new Blob([JSON.stringify({ visits }, null, 2)], { type: "application/json" }), "roost-bird-dataset.json");
-    else {
-      const cols = ["id", "time", "camera", "species", "confidence", "status", "verified", "empty", "notes", "snapshot_url", "clip_url"];
-      const q = (v) => '"' + String(v ?? "").replace(/"/g, '""') + '"';
-      const csv = [cols.join(",")].concat(visits.map((v) => cols.map((c) => q(v[c])).join(","))).join("\n");
-      downloadBlob(new Blob([csv], { type: "text/csv" }), "roost-bird-dataset.csv");
-    }
-    toast("Exported from the visit log");
+    if (!r.ok) { toast("Export failed: " + r.error, true); return; }
+    downloadBlob(r.blob, "roost-bird-dataset." + format);
+    toast("Export downloaded");
   }
 
   function bindDropzone() {
@@ -1404,14 +1533,16 @@
     input.addEventListener("change", () => { if (input.files && input.files[0]) identifyFile(input.files[0]); });
   }
 
+  let testImageUrl = "";
   async function identifyFile(file) {
     const out = $("#id-result");
     if (!out) return;
     if (!/^image\//.test(file.type || "")) { toast("Please choose an image file", true); return; }
-    const url = URL.createObjectURL(file);
+    if (testImageUrl) URL.revokeObjectURL(testImageUrl);
+    const url = testImageUrl = URL.createObjectURL(file);
     out.innerHTML = '<div class="id-result"><img src="' + url + '" alt="Test image"><div><span class="skeleton" style="display:block;width:60%;height:18px"></span><p class="muted small" style="margin-top:8px">Identifying…</p></div></div>';
     const r = await api("/api/birds/identify", { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
-    if (!$("#id-result")) return;
+    if (!out.isConnected || url !== testImageUrl) return;
     if (!r.ok) {
       out.innerHTML = '<div class="id-result"><img src="' + url + '" alt="Test image"><div><strong>Identification unavailable</strong><p class="muted small">' + esc(r.error || "Request failed") + "</p></div></div>";
       return;
@@ -1432,38 +1563,35 @@
   /* ------------------------------------------------------------------ */
   /* LIBRARY                                                             */
   /* ------------------------------------------------------------------ */
+  const LIBRARY_VISITS = 500; // the most the visits API returns at once
+
   async function renderLibrary() {
     const view = $("#view");
-    view.innerHTML = '<div class="card"><div class="empty"><span class="skeleton" style="width:160px;height:14px"></span></div></div>';
-    const [clipsR, visits, ] = await Promise.all([api("/api/clips"), fetchVisits({ limit: "300" }), S.settings ? Promise.resolve() : loadSettings(), loadStatus()]);
-    if (S.route.tab !== "library") return;
-    const clips = clipsR.ok ? asArray(clipsR.data, ["clips", "items"]) : [];
-    const snaps = visits.filter((v) => v.snapshot_url);
+    view.innerHTML = '<div class="two-col">' + skeletonCard(3) + skeletonCard(3) + '</div><div class="section-gap">' + skeletonGrid(8) + "</div>";
+    const [clipsR, visitsR] = await Promise.all([api("/api/clips"), api("/api/birds/visits?limit=" + LIBRARY_VISITS), S.settings ? null : loadSettings(), loadStatus()]);
+    if (!showing("library")) return;
+    if (!clipsR.ok || !visitsR.ok) return loadFailed(view, clipsR.ok ? visitsR : clipsR);
+    const clips = S.library.clips = asArray(clipsR.data, ["clips"]);
+    const visits = asArray(visitsR.data, ["visits"]);
+    const snaps = S.library.snaps = visits.filter((v) => v.snapshot_url);
+    const partial = visits.length === LIBRARY_VISITS;
     const sd = sdNumbers();
-    const sdMode = S.settings && S.settings.sd ? S.settings.sd.sdCardVideoMode : null;
-    const type = S.library.type;
-    const items = [];
-    if (type !== "snapshots") clips.forEach((c) => items.push({ kind: "clip", t: toMs(c.mtime || c.ts || c.time), c }));
-    if (type !== "clips") snaps.forEach((v) => items.push({ kind: "snapshot", t: toMs(v.ts || v.time), v }));
-    items.sort((a, b) => (b.t || 0) - (a.t || 0));
-    const groups = [];
-    items.forEach((it) => {
-      const day = it.t ? fmtDay(it.t) : "Unknown date";
-      let g = groups.find((x) => x.day === day);
-      if (!g) { g = { day, items: [] }; groups.push(g); }
-      g.items.push(it);
-    });
+    const sdMode = setting("sd", "sdCardVideoMode", null);
     const usedPct = sd.used != null && sd.total ? Math.min(100, Math.round((sd.used / sd.total) * 100)) : null;
     view.innerHTML =
       '<div class="two-col"><div class="card pad"><div class="card-title"><h3>SD Card Video</h3><span class="pill accent">' + esc(sdMode === "eventual" ? "Event" : sdMode ? titleCase(sdMode) : "—") + "</span></div>" +
         '<p class="muted small">The camera records motion events to its microSD card. Direct SD playback needs the local camera control channel; clips uploaded to Roost appear in the timeline below.</p></div>' +
         '<div class="card pad"><div class="card-title"><h3>Local Storage</h3><span class="muted small">' + (sd.used != null && sd.total != null ? sd.used.toFixed(1) + "GB/" + sd.total.toFixed(1) + "GB" : "—") + "</span></div>" +
-        '<div class="storage-bar"><i style="width:' + (usedPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s") + " stored on Roost</p></div></div>" +
-      '<div class="filterbar section-gap"><div class="seg" id="lib-type">' + [["all", "All"], ["clips", "Clips"], ["snapshots", "Snapshots"]].map((x) => '<button data-lt="' + x[0] + '" class="' + (type === x[0] ? "on" : "") + '" type="button">' + x[1] + "</button>").join("") + "</div>" +
-        '<span class="grow"></span><label class="btn sm" for="clip-upload" style="cursor:pointer">' + icon("upload") + 'Upload clip (test)</label><input type="file" id="clip-upload" accept="video/mp4,video/*" hidden></div>' +
-      (groups.length ? '<div class="timeline">' + groups.map((g) => '<div class="tl-day"><h3>' + esc(g.day) + '</h3><div class="clip-grid">' + g.items.map(libraryItem).join("") + "</div></div>").join("") + "</div>"
-        : '<div class="card"><div class="empty">' + icon("library") + "<strong>Nothing recorded yet</strong><span>Clips and snapshots uploaded by the camera will show up here.</span></div></div>");
-    $$("#lib-type [data-lt]").forEach((b) => b.addEventListener("click", () => { S.library.type = b.dataset.lt; renderLibrary(); }));
+        '<div class="storage-bar"><i style="width:' + (usedPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " stored on Roost</p></div></div>" +
+      '<div class="filterbar section-gap"><div class="seg" id="lib-type"></div>' +
+        '<span class="grow"></span><button class="btn sm" id="clip-pick" type="button">' + icon("upload") + 'Upload clip (test)</button><input type="file" id="clip-upload" accept="video/mp4,video/*" hidden></div>' +
+      '<div class="timeline" id="lib-list"></div><div class="more-row" id="lib-more"></div>';
+    $("#lib-type").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-lt]");
+      if (b) { S.library.type = b.dataset.lt; drawLibrary(); $('[data-lt="' + S.library.type + '"]').focus({ preventScroll: true }); }
+    });
+    drawLibrary();
+    $("#clip-pick").addEventListener("click", () => $("#clip-upload").click());
     $("#clip-upload").addEventListener("change", async (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
@@ -1489,16 +1617,63 @@
     });
   }
 
+  /* Draw the timeline for the chosen type from data already loaded. */
+  function drawLibrary() {
+    const lib = S.library;
+    $("#lib-type").innerHTML = [["all", "All"], ["clips", "Clips"], ["snapshots", "Snapshots"]].map((x) => '<button data-lt="' + x[0] + '" class="' + (lib.type === x[0] ? "on" : "") + '" aria-pressed="' + (lib.type === x[0]) + '" type="button">' + x[1] + "</button>").join("");
+    lib.items = [];
+    if (lib.type !== "snapshots") lib.clips.forEach((c) => lib.items.push({ kind: "clip", t: toMs(c.mtime), c }));
+    if (lib.type !== "clips") lib.snaps.forEach((v) => lib.items.push({ kind: "snapshot", t: toMs(v.ts || v.time), v }));
+    lib.items.sort((a, b) => (b.t || 0) - (a.t || 0));
+    lib.shown = 0;
+    S.visits = lib.snaps;
+    if (clipObserver) clipObserver.disconnect();
+    $("#lib-list").innerHTML = lib.items.length ? ""
+      : '<div class="card"><div class="empty">' + icon("library") + "<strong>Nothing recorded yet</strong><span>Clips and snapshots uploaded by the camera will show up here.</span></div></div>";
+    showMoreLibrary();
+  }
+
+  /* Append the next page, continuing the last day's group where the previous page stopped. */
+  function showMoreLibrary() {
+    const lib = S.library, root = $("#lib-list");
+    const page = lib.items.slice(lib.shown, lib.shown + LIBRARY_PAGE);
+    lib.shown += page.length;
+    const groups = [];
+    page.forEach((it) => {
+      const day = it.t ? fmtDay(it.t) : "Unknown date";
+      const last = groups[groups.length - 1];
+      if (last && last.day === day) last.html += libraryItem(it);
+      else groups.push({ day, html: libraryItem(it) });
+    });
+    groups.forEach((g) => {
+      const last = root.lastElementChild;
+      if (last && last.dataset.day === g.day) $(".clip-grid", last).insertAdjacentHTML("beforeend", g.html);
+      else root.insertAdjacentHTML("beforeend", '<div class="tl-day" data-day="' + esc(g.day) + '"><h3>' + esc(g.day) + '</h3><div class="clip-grid">' + g.html + "</div></div>");
+    });
+    $$('video[preload="none"]', root).forEach((v) => { if (clipObserver) clipObserver.observe(v); else v.preload = "metadata"; });
+    const left = lib.items.length - lib.shown;
+    $("#lib-more").innerHTML = left > 0 ? '<button class="btn" data-action="library-more" type="button">Show more (' + left + " left)</button>" : "";
+  }
+
+  // Clips fetch their first frame only when they come near the screen.
+  const clipObserver = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+    entries.forEach((e) => {
+      if (!e.isIntersecting) return;
+      e.target.preload = "metadata";
+      clipObserver.unobserve(e.target);
+    });
+  }, { rootMargin: "200px" }) : null;
+
   function libraryItem(it) {
     if (it.kind === "clip") {
       const c = it.c;
-      return '<div class="clip-card"><video src="' + esc(c.url || ("/clips/" + c.file)) + '" controls preload="metadata" playsinline></video>' +
-        '<div class="cc-body"><span class="pill accent">Clip</span><div class="grow"><strong>' + esc(c.file || "Clip") + "</strong><span>" + esc(it.t ? fmtClock(it.t) : "") + (c.bytes ? " · " + bytes(c.bytes) : "") + "</span></div>" +
-        '<a class="icon-btn" href="' + esc(c.url || ("/clips/" + c.file)) + '" download aria-label="Download clip">' + icon("download") + "</a></div></div>";
+      return '<div class="clip-card"><video src="' + esc(c.url) + '" controls preload="none" playsinline></video>' +
+        '<div class="cc-body"><span class="pill accent">Clip</span><div class="grow"><strong>' + esc(c.file) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + (c.bytes ? " · " + bytes(c.bytes) : "") + "</small></div>" +
+        '<a class="icon-btn" href="' + esc(c.url) + '" download aria-label="Download clip">' + icon("download") + "</a></div></div>";
     }
     const v = it.v;
-    return '<div class="clip-card"><img src="' + esc(v.snapshot_url) + '" alt="" loading="lazy" data-visit="' + esc(v.id) + '" style="cursor:pointer">' +
-      '<div class="cc-body"><span class="pill">Snapshot</span><div class="grow"><strong>' + esc(visitLabel(v)) + "</strong><span>" + esc(it.t ? fmtClock(it.t) : "") + "</span></div>" + statusPill(v) + "</div></div>";
+    return '<div class="clip-card" data-snapshot="' + esc(v.id) + '"><button class="cc-open" data-visit="' + esc(v.id) + '" type="button" aria-label="Open ' + esc(visitLabel(v)) + '">' + imgHtml(v.snapshot_url) + "</button>" +
+      '<div class="cc-body"><span class="pill">Snapshot</span><div class="grow"><strong>' + esc(visitLabel(v)) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + "</small></div>" + statusPill(v) + "</div></div>";
   }
 
   /* ------------------------------------------------------------------ */
@@ -1516,11 +1691,12 @@
         row("ha", "ha", "Home Assistant &amp; MQTT", S.status && S.status.mqtt_enabled ? "MQTT on" : "") +
       "</div>" +
       '<div class="list">' +
-        row("theme", "language", "Appearance", theme() === "dark" ? "Dark" : "Light") +
+        row("theme", theme() === "dark" ? "moon" : "sun", "Appearance", titleCase(themeChoice())) +
         row("location", "pin", "Home &amp; Location", homeName()) +
       "</div>" +
       '<div class="list">' +
-        row("token", "key", "Access Token", store.get("token", "") ? "Set" : "Not set", "Only needed if Roost requires authentication") +
+        (S.auth.enabled ? row("signout", "key", "Sign Out", "", "Signed in as " + esc(titleCase(S.auth.role || "viewer")))
+          : '<div class="list-row static"><span class="li-ico">' + icon("key") + '</span><span class="li-label">Sign-in<small>Set <code>admin_token</code> on the server to require a token</small></span><span class="li-value">Off</span></div>') +
         row("install", "wrench", "Installation Guide") +
         row("about", "about", "About Roost") +
       "</div>";
@@ -1532,7 +1708,7 @@
     if (a === "ha") return openHA();
     if (a === "theme") return openAppearance();
     if (a === "location") return openLocation();
-    if (a === "token") return openToken();
+    if (a === "signout") return signOut();
     if (a === "install") return openSheet({ title: "Installation Guide", body: sdGuideHtml(""), onMount: bindSdGuide });
     if (a === "about") return openAbout();
   }
@@ -1549,7 +1725,7 @@
           '<button class="list-row" data-share type="button"><span class="li-ico">' + icon("share") + '</span><span class="li-label">Share</span><span class="chev">' + icon("chevRight") + "</span></button></div>" +
           '<div class="card pad"><div class="card-title"><h3>Telemetry</h3></div>' +
           [["Motion", st.motion == null ? "—" : st.motion ? "Detected" : "Clear"], ["Charging", st.charging == null ? "—" : isCharging() ? "Yes" : "No"], ["Solar", st.solar ?? st.solar_state ?? "—"], ["Dormancy", st.dormancy ?? "—"], ["Last event", st.last_event ? (typeof st.last_event === "object" ? (st.last_event.event || st.last_event.type || "event") : st.last_event) : "—"]]
-            .map((r) => '<div class="setting-line" style="padding:6px 0"><span class="muted small">' + r[0] + "</span><strong style=\"font-weight:600;font-size:14px\">" + esc(titleCase(String(r[1]))) + "</strong></div>").join("") + "</div>",
+            .map((r) => '<div class="kv"><span class="muted small">' + r[0] + "</span><strong>" + esc(titleCase(String(r[1]))) + "</strong></div>").join("") + "</div>",
       onMount: (el) => {
         const cs = $("[data-cs]", el); if (cs) cs.addEventListener("click", () => { closeOverlay(); go("settings"); });
         const sh = $("[data-share]", el); if (sh) sh.addEventListener("click", () => { closeOverlay(); openShare(); });
@@ -1580,8 +1756,14 @@
   function openAppearance() {
     openSheet({
       title: "Appearance",
-      body: '<div class="seg" id="theme-seg"><button data-t="light" class="' + (theme() === "light" ? "on" : "") + '" type="button">' + icon("sun") + ' Light</button><button data-t="dark" class="' + (theme() === "dark" ? "on" : "") + '" type="button">' + icon("moon") + " Dark</button></div>",
-      onMount: (el) => $$("[data-t]", el).forEach((b) => b.addEventListener("click", () => { setTheme(b.dataset.t); $$("[data-t]", el).forEach((x) => x.classList.toggle("on", x === b)); render(); })),
+      body: '<div class="row"><div class="seg">' + [["auto", "monitor", "Auto"], ["light", "sun", "Light"], ["dark", "moon", "Dark"]].map((t) =>
+        '<button data-t="' + t[0] + '" class="' + (themeChoice() === t[0] ? "on" : "") + '" aria-pressed="' + (themeChoice() === t[0]) + '" type="button">' + icon(t[1]) + t[2] + "</button>").join("") + "</div></div>" +
+        '<p class="muted small">Auto follows this device\'s light or dark setting.</p>',
+      onMount: (el) => $$("[data-t]", el).forEach((b) => b.addEventListener("click", () => {
+        setTheme(b.dataset.t);
+        $$("[data-t]", el).forEach((x) => { x.classList.toggle("on", x === b); x.setAttribute("aria-pressed", x === b); });
+        if (S.route.tab === "user") renderUser();
+      })),
     });
   }
 
@@ -1606,18 +1788,6 @@
     });
   }
 
-  function openToken() {
-    openSheet({
-      title: "Access Token",
-      body: '<p class="muted small">If this Roost server has an admin token configured, paste it here. It is stored only in this browser and sent as a Bearer token.</p><label class="field">Token<input id="acc-token" type="password" autocomplete="off" value="' + esc(store.get("token", "")) + '"></label>',
-      foot: '<button class="btn" data-clear type="button">Clear</button><button class="btn primary" data-save type="button">Save</button>',
-      onMount: (el) => {
-        $("[data-save]", el).addEventListener("click", () => { store.set("token", $("#acc-token", el).value.trim()); closeOverlay(); toast("Token saved"); render(); });
-        $("[data-clear]", el).addEventListener("click", () => { store.del("token"); closeOverlay(); toast("Token cleared"); render(); });
-      },
-    });
-  }
-
   function openAbout() {
     openSheet({
       title: "About Roost",
@@ -1634,7 +1804,7 @@
   }
 
   async function openHA() {
-    const sheet = openSheet({ title: "Home Assistant & MQTT", body: '<div class="empty"><span class="skeleton" style="width:160px;height:14px"></span></div>' });
+    const sheet = openSheet({ title: "Home Assistant & MQTT", body: '<div aria-busy="true">' + skeletonLines(8) + "</div>" });
     const r = await api("/api/ha/config");
     const body = $(".sheet-body", sheet);
     if (!body) return;
@@ -1685,7 +1855,7 @@
   /* SHARE                                                               */
   /* ------------------------------------------------------------------ */
   async function openShare() {
-    const sheet = openSheet({ title: "Share", body: '<div class="empty"><span class="skeleton" style="width:140px;height:14px"></span></div>' });
+    const sheet = openSheet({ title: "Share", body: '<div aria-busy="true">' + skeletonLines(6) + "</div>" });
     await drawShare(sheet);
   }
   async function drawShare(sheet, created) {
@@ -1694,7 +1864,7 @@
     if (!body) return;
     const shares = r.ok ? asArray(r.data, ["shares"]) : [];
     body.innerHTML =
-      (r.ok ? "" : '<div class="banner">' + icon("info") + "<div>" + esc(r.status === 403 || r.status === 401 ? "Managing shares requires an admin token (User → Access Token)." : "Share list unavailable: " + (r.error || "")) + "</div></div>") +
+      (r.ok ? "" : '<div class="banner">' + icon("info") + "<div>" + esc(r.status === 403 || r.status === 401 ? "Managing shares requires signing in with the admin token." : "Share list unavailable: " + (r.error || "")) + "</div></div>") +
       (created ? '<div class="banner info">' + icon("link") + '<div class="grow"><strong>Share link created — shown once.</strong><div class="code" style="margin-top:6px">' + esc(created) + '</div><button class="btn sm" data-copy-link type="button" style="margin-top:8px">' + icon("copy") + "Copy link</button></div></div>" : "") +
       '<form id="share-form" class="stack" style="gap:12px"><div class="form-grid"><label class="field">Name<input name="name" placeholder="Family" maxlength="40"></label>' +
         '<label class="field">Role<select name="role"><option value="viewer">Viewer — watch only</option><option value="operator">Operator — watch & control</option></select></label></div>' +
@@ -1720,12 +1890,11 @@
     if (cp) cp.addEventListener("click", () => copyText(created));
     $$("[data-revoke]", body).forEach((b) => b.addEventListener("click", async () => {
       const ok = await confirmDialog({ title: "Revoke this share link?", message: "Anyone using it will lose access.", confirm: "Revoke", danger: true });
-      openShare();
-      if (!ok) return;
-      let res = await api("/api/shares/" + encodeURIComponent(b.dataset.revoke) + "/revoke", { method: "POST" });
-      if (!res.ok && res.missing) res = await api("/api/shares/" + encodeURIComponent(b.dataset.revoke), { method: "DELETE" });
-      toast(res.ok ? "Share revoked" : (res.error || "Could not revoke"), !res.ok);
-      closeOverlay(); openShare();
+      if (ok) {
+        const res = await api("/api/shares/" + encodeURIComponent(b.dataset.revoke) + "/revoke", { method: "POST" });
+        toast(res.ok ? "Share revoked" : (res.error || "Could not revoke"), !res.ok);
+      }
+      openShare(); // the confirmation replaced this sheet
     }));
   }
 
@@ -1741,16 +1910,16 @@
     return '<label class="switch"><input type="checkbox" id="' + id + '"' + (on ? " checked" : "") + '><span></span></label>';
   }
   function selectHtml(id, value, options) {
-    return '<select class="input" id="' + id + '" style="width:auto;min-width:120px">' + options.map((o) => { const v = Array.isArray(o) ? o[0] : o; const l = Array.isArray(o) ? o[1] : o; return '<option value="' + esc(v) + '"' + (String(v) === String(value) ? " selected" : "") + ">" + esc(l) + "</option>"; }).join("") + "</select>";
-  }
-  function rangeHtml(id, value, min, max, unit) {
-    return '<div class="range-line"><div class="rl-top"><span>' + "" + '</span><b id="' + id + '-v">' + esc(value) + (unit || "") + "</b></div><input type=\"range\" id=\"" + id + '" min="' + min + '" max="' + max + '" value="' + esc(value) + '"></div>';
+    return '<select class="input" id="' + id + '">' + options.map((o) => { const v = Array.isArray(o) ? o[0] : o; const l = Array.isArray(o) ? o[1] : o; return '<option value="' + esc(v) + '"' + (String(v) === String(value) ? " selected" : "") + ">" + esc(l) + "</option>"; }).join("") + "</select>";
   }
 
   async function renderSettings() {
     const view = $("#view");
+    if (!$(".settings-layout", view)) {
+      view.innerHTML = '<div class="settings-layout">' + skeletonCard(6) + '<div class="tile-grid">' + '<div class="skeleton sk-block" style="height:118px"></div>'.repeat(4) + "</div>" + skeletonCard(5) + "</div>";
+    }
     await Promise.all([loadSettings(), loadStatus()]);
-    if (S.route.tab !== "settings") return;
+    if (!showing("settings")) return;
     const panel = S.route.sub || "";
     const sens = String(setting("pir", "pirSensitivity", "mid"));
     const sd = sdNumbers();
@@ -1874,19 +2043,19 @@
       const sp = sleepPlanInfo();
       const st = cam();
       return panelShell("Power Settings",
-        '<h4 style="font-size:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">Night sleep schedule</h4>' +
+        "<h4>Night sleep schedule</h4>" +
         line("Sleep schedule", switchHtml("p-dormancyPlanSwitch", setting("sleep", "dormancyPlanSwitch", true) !== false), "Let the camera sleep during the scheduled hours") +
         '<div class="form-grid"><label class="field">Sleep start<input type="time" id="p-sleepStart" value="' + esc(sp.start) + '"></label><label class="field">Wake time<input type="time" id="p-sleepEnd" value="' + esc(sp.end) + '"></label></div>' +
         '<div class="days" id="p-days">' + DAYS.map((d, i) => '<button type="button" data-day="' + i + '" class="' + (sp.days.includes(i) ? "on" : "") + '">' + d + "</button>").join("") + "</div>" +
-        '<h4 style="font-size:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:6px">Charging</h4>' +
+        "<h4>Charging</h4>" +
         line("Auto turn on at full charge", switchHtml("p-chargeAutoPowerOnSwitch", !!setting("power", "chargeAutoPowerOnSwitch", false))) +
         rangeLine("p-chargeAutoPowerOnCapacity", "Auto turn-on capacity", setting("power", "chargeAutoPowerOnCapacity", 100), 1, 100, "%") +
         line("Charging mode", selectHtml("p-chargingMode", setting("power", "chargingMode", 2), Array.from({ length: 11 }, (_, i) => [i, "Mode " + i]))) +
         '<div class="form-grid"><label class="field">Resume charge capacity (%)<input type="number" id="p-resumeChargeCapacity" min="0" max="100" value="' + esc(setting("power", "resumeChargeCapacity", "") ?? "") + '" placeholder="Default"></label>' +
         '<label class="field">Full charge max duration<input type="number" id="p-fullChargeMaxDuration" min="0" value="' + esc(setting("power", "fullChargeMaxDuration", "") ?? "") + '" placeholder="Default"></label></div>' +
         line("Quantity charge", switchHtml("p-quantityCharge", !!setting("power", "quantityCharge", false))) +
-        '<h4 style="font-size:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-top:6px">Solar & battery status</h4>' +
-        '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v" style="font-size:20px">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Solar</div><div class="v" style="font-size:20px">' + esc(st.solar ?? st.solar_state ?? "—") + '</div></div><div class="stat"><div class="k">Solar voltage</div><div class="v" style="font-size:20px">' + esc(st.solar_voltage ?? "—") + "</div></div></div>",
+        "<h4>Solar &amp; battery status</h4>" +
+        '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v sm">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Solar</div><div class="v sm">' + esc(st.solar ?? st.solar_state ?? "—") + '</div></div><div class="stat"><div class="k">Solar voltage</div><div class="v sm">' + esc(st.solar_voltage ?? "—") + "</div></div></div>",
         "save-power");
     }
     if (panel === "audio") {
@@ -1902,7 +2071,7 @@
     if (panel === "storage") {
       const sd = sdNumbers();
       return panelShell("Local Storage",
-        '<div class="today-strip"><div class="stat"><div class="k">Used</div><div class="v" style="font-size:20px">' + (sd.used != null ? sd.used.toFixed(1) + " GB" : "—") + '</div></div><div class="stat"><div class="k">Free</div><div class="v" style="font-size:20px">' + (sd.free != null ? sd.free.toFixed(1) + " GB" : "—") + '</div></div><div class="stat"><div class="k">Total</div><div class="v" style="font-size:20px">' + (sd.total != null ? sd.total.toFixed(1) + " GB" : "—") + "</div></div></div>" +
+        '<div class="today-strip"><div class="stat"><div class="k">Used</div><div class="v sm">' + (sd.used != null ? sd.used.toFixed(1) + " GB" : "—") + '</div></div><div class="stat"><div class="k">Free</div><div class="v sm">' + (sd.free != null ? sd.free.toFixed(1) + " GB" : "—") + '</div></div><div class="stat"><div class="k">Total</div><div class="v sm">' + (sd.total != null ? sd.total.toFixed(1) + " GB" : "—") + "</div></div></div>" +
         line("SD card video mode", selectHtml("p-sdCardVideoMode", setting("sd", "sdCardVideoMode", "eventual"), [["eventual", "Event"]])) +
         '<button class="btn" data-go="library" type="button">' + icon("library") + "Open Library</button>",
         "save-storage");
@@ -1972,32 +2141,61 @@
   /* Global events & render loop                                         */
   /* ------------------------------------------------------------------ */
   async function render() {
+    if (signInNeeded()) return renderSignIn();
     const r = S.route;
     try {
       if (r.tab === "home") await renderHome();
       else if (r.tab === "birds") await renderBirds();
       else if (r.tab === "library") await renderLibrary();
-      else if (r.tab === "user") { renderUser(); loadStatus().then(() => { if (S.route.tab === "user") renderUser(); }); }
+      else if (r.tab === "user") {
+        renderUser();
+        if (!S.status) { await loadStatus(); if (showing("user")) renderUser(); }
+      }
       else if (r.tab === "settings") await renderSettings();
     } catch (e) {
       const view = $("#view");
       if (view) view.innerHTML = '<div class="card"><div class="empty">' + icon("info") + "<strong>Something went wrong drawing this screen</strong><span>" + esc(e && e.message) + '</span><button class="btn" data-action="refresh" type="button">Retry</button></div></div>';
     }
+    if (signInNeeded()) renderSignIn(); // a request found that the session has ended
   }
 
   function onRoute() {
     const prev = S.route;
     S.route = parseRoute();
+    closeOverlay(); // the Back button leaves a dialog along with its screen
     if (prev.tab !== S.route.tab) window.scrollTo(0, 0);
     renderNav();
     renderTopbar();
-    if (!S.status) loadStatus().then(() => { renderNav(); renderTopbar(); });
+    if (!S.status && S.route.tab === "birds" && !signInNeeded()) loadStatus().then(renderTopbar); // the other tabs load it themselves
     render();
   }
 
+  /* Refresh while the page is visible. Polling stops in a hidden tab and catches up on return. */
+  const POLL_MS = 20000;
+  let pollTimer = null;
+  async function poll() {
+    clearTimeout(pollTimer);
+    if (!overlayOpen() && !signInNeeded()) {
+      if (S.route.tab === "home") await Promise.all([refreshHome(), S.hls === true ? null : loadSnapshot()]);
+      else {
+        await Promise.all([loadStatus(), loadSummary()]);
+        renderNav(); renderTopbar(); paintBirdsNav();
+      }
+      if (signInNeeded()) render();
+    }
+    schedulePoll();
+  }
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    if (!document.hidden) pollTimer = setTimeout(poll, POLL_MS);
+  }
+  document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(pollTimer); else poll(); });
+
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-go],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump]");
+    const t = e.target.closest("[data-go],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step]");
     if (!t) return;
+    if (t.dataset.lb != null) { saveVisit(t.dataset.lb); return; }
+    if (t.dataset.lbStep != null) { stepVisit(Number(t.dataset.lbStep)); return; }
     if (t.dataset.go != null) { go(t.dataset.go); return; }
     if (t.dataset.visit != null) { openVisit(t.dataset.visit); return; }
     if (t.dataset.user != null) { userAction(t.dataset.user); return; }
@@ -2005,8 +2203,7 @@
     if (t.dataset.rvJump != null) { S.review.index = Number(t.dataset.rvJump); drawReview(); return; }
     if (t.dataset.rv != null) {
       const a = t.dataset.rv;
-      if (a === "prev") { S.review.index = Math.max(0, S.review.index - 1); drawReview(); }
-      else if (a === "next") { S.review.index = Math.min(S.review.items.length - 1, S.review.index + 1); drawReview(); }
+      if (a === "prev" || a === "next") stepReview(a === "next" ? 1 : -1);
       else reviewAction(a);
       return;
     }
@@ -2026,10 +2223,13 @@
       S.muted = !S.muted; store.set("muted", S.muted);
       const v = $("#stage-video"); if (v) v.muted = S.muted;
       if (!v || v.hidden) toast(S.muted ? "Sound off" : "Sound on — live audio plays once the stream is available");
-      render();
+      paintCamera();
     }
     else if (a === "alarm") audibleAlarm();
-    else if (a === "magicpix") magicPix();
+    else if (a === "magicpix") toggleImageSetting("nightVisionMode", "MagicPix (low-light night vision)");
+    else if (a === "light") toggleImageSetting("whiteLight", "White light");
+    else if (a === "gallery-more") loadGallery(true);
+    else if (a === "library-more") showMoreLibrary();
     else if (a === "more") openMore();
     else if (a === "remove-camera") removeCamera();
     else if (a === "show-camera") { S.cameraHidden = false; store.set("cameraHidden", false); render(); }
@@ -2041,23 +2241,26 @@
 
   window.addEventListener("hashchange", onRoute);
   window.addEventListener("unhandledrejection", (e) => { e.preventDefault(); });
-  let resizeT = null, lastWide = window.matchMedia("(min-width: 1100px)").matches;
-  window.addEventListener("resize", () => {
-    clearTimeout(resizeT);
-    resizeT = setTimeout(() => { const w = window.matchMedia("(min-width: 1100px)").matches; if (w !== lastWide) { lastWide = w; if (S.route.tab === "home") render(); } }, 200);
+
+  // Arrow keys step through the lightbox and the review queue; C and E settle a review.
+  document.addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest("input, select, textarea, video")) return;
+    const by = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+    if (lightbox) { if (by) stepVisit(by); return; }
+    if (overlayOpen() || !$("#rv-main")) return;
+    if (by) stepReview(by);
+    else if (!e.repeat && e.key.toLowerCase() === "c") reviewAction("confirm");
+    else if (!e.repeat && e.key.toLowerCase() === "e") reviewAction("empty");
   });
 
-  // Periodic refresh of status on the Home tab (snapshot only, never interrupts playback).
-  setInterval(async () => {
-    if (document.hidden) return;
-    if (S.route.tab === "home" && !$("#overlay-root").children.length) {
-      await Promise.all([loadStatus(), loadSummary()]);
-      if (S.hls !== true && S.route.tab === "home") loadSnapshot();
-    }
-  }, 20000);
+  darkQuery.addEventListener("change", applyTheme); // only matters while the choice is "auto"
 
-  setTheme(theme());
-  if (!location.hash) history.replaceState(null, "", "#/home");
-  onRoute();
-  loadSpecies();
+  (async function start() {
+    applyTheme();
+    if (!location.hash) history.replaceState(null, "", "#/home");
+    await initAuth();
+    onRoute();
+    if (!signInNeeded()) loadSpecies();
+    schedulePoll();
+  })();
 })();

@@ -90,6 +90,7 @@ The `server/` directory stores desired native settings and exposes telemetry. It
 
 Sharing:
 - If `admin_token` is empty, the LAN server stays open, matching the earlier unauthenticated API.
-- If `admin_token` is set, viewers need a bearer token, `?token=`, or the cookie set by `/share/<token>`.
+- If `admin_token` is set, viewers need a bearer token, `?token=`, the cookie set by `/share/<token>`, or a session cookie.
+- `/api/auth/session`: `POST {"token": "..."}` signs in with the admin token or a share token and sets the session cookie, `GET` reports the current role, `DELETE` signs out.
 - Roles: admin manages shares; operator can change local settings; viewer can read status, snapshots, HLS, and clips.
 - `POST /api/shares` returns a share link path once. Only a hash is stored.
