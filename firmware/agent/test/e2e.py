@@ -454,7 +454,7 @@ def main():
     runner = W/"mipsrun"
     sh("gcc", "-O2", "-w", "-o", str(runner), str(HERE/"mipsrun.c"))
     v1 = build_agent(W/"agent-1", [good, rsa])
-    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "3.4"', 'VERSION "3.5"'))
+    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "3.5"', 'VERSION "3.6"'))
     dead = build_agent(W/"agent-dead", [good, rsa], ('"/api/camera/poll"', '"/api/camera/pole"'))
     h264 = W/"cam.h264"
     sh("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=15", "-t", "8", "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", "-b:v", "900k", "-f", "h264", str(h264))
@@ -534,7 +534,7 @@ def main():
     # ---- at home
     power_on(card/"debug.sh")
     i = until(lambda: (d := info())["online"] and d, 40) or info()
-    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "3.4", (i, clog and (W/"camera.log").read_text()[-600:]))
+    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "3.5", (i, clog and (W/"camera.log").read_text()[-600:]))
     with InNet(cam):
         check("internet is blocked", reach(OTHER, 443) != "reachable" and i["info"].get("internet_blocked"))
     ev = [e["event"] for e in api("/api/events")["events"]]
@@ -638,7 +638,7 @@ def main():
     swap(v2)
     api("/api/camera/update", "POST", {})
     i = until(lambda: (d := info())["last_update"] and d, 120)
-    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "3.5" and not i["new_version"], i)
+    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "3.6" and not i["new_version"], i)
     check("and is kept for the next start", all((p/"roost/roost-agent").read_bytes() == v2.read_bytes() for p in (card, R/"config")))
     power_off(); (R/"tmp/roost-agent.lock").unlink()
     (card/"roost/roost-agent").write_bytes(v1.read_bytes())  # an old card is put back in
@@ -821,6 +821,26 @@ def main():
     wake_up("0")
     check("motion wakes it", until(lambda: [e["event"] for e in api("/api/events")["events"]].count("pir_wake") == ev + 1, 60), st()["sleep"])
     api("/api/settings", "POST", {"power": {"batterySaver": "never"}}); time.sleep(8)
+
+    # ---- a direct address, for a camera on another router: the chip gets through again
+    DIRECT = "192.168.50.78"
+    with InNet(world): addr("v0:8", DIRECT, "255.255.255.0")
+    api("/api/camera/setup", "POST", {"direct": DIRECT}); chip.only = "ws://"; sleeps.clear(); chip.messages.clear(); n0 = chip.woken
+    check("the camera takes over a direct address", until(lambda: info()["via"] == "home" and info()["online"], 60) and (R/"config/roost/home").read_text().endswith(f" {DIRECT}:8787"), info())
+    check("while the network still cannot open its video", info()["info"]["lan_closed"] and not from_network(), info())
+    api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
+    ok = until(lambda: chip.info and chip.info["server"] == f"ws://{DIRECT}:8788" and st()["sleep"]["chip"], 60)
+    check("the Wi-Fi chip connects there", ok, (chip.info, st()["sleep"]))
+    ok = until(lambda: st()["sleep"]["proven"] and not st()["sleep"]["alone"] and chip.woken > n0, 200)
+    check("it sleeps, and Roost can wake it", ok, st()["sleep"])
+    until(lambda: len(sleeps) == 2 and st()["sleep"]["state"] == "asleep", 200); t0 = time.time()
+    check("Connect starts the video right away", until(lambda: watch() == "live", 60, 0.5), st()["sleep"])
+    print(f"     (asleep to live video, direct: {time.time() - t0:.1f} s, of which 2 s are the pretend start)")
+    api("/api/live/disconnect", "POST", {"id": "e2e-test"})
+    with InNet(world):
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from net import *; io(0x8914, 'v0:8', struct.pack('<H', 0))", str(HERE)])
+    api("/api/settings", "POST", {"power": {"batterySaver": "never"}}); wake_up("5")
+    check("without it the web address does again", until(lambda: info()["via"] == "tunnel" and info()["online"], 120), info())
     if os.environ.get("ROOST_TEST_UNTIL") == "alone": return
     cf.long = False; time.sleep(12); api("/api/camera/retry-sleep", "POST", {}); api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
 
@@ -828,6 +848,8 @@ def main():
     with InNet(world):
         addr("v0:1", HOME_IP, "255.255.255.0")
     chip.only = "ws://"
+    api("/api/camera/setup", "POST", {"direct": ""})
+    check("a direct address that is taken away is forgotten", until(lambda: (R/"config/roost/home").read_text().endswith(f" {HOME_IP}:8787"), 60))
     until(lambda: info()["via"] == "home", 150, 1)
     api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
     ok = until(lambda: st()["sleep"]["chip"] and chip.info["server"].startswith("ws://"), 120, 1)

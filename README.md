@@ -30,6 +30,10 @@ is independent and starts empty.
 - **Full Birds hub.** Review Queue with one-click confirm, mark empty, and
   reopen; a filterable Gallery; Patterns & Species charts by hour and day; and
   Dataset & Model tools with CSV/JSON export and classifier settings.
+- **Empty visits stay out of the way.** Birds by day, with visits that show no
+  bird filed and hidden, and their clips deleted after a while, by the rules of
+  [un-subscribird](https://github.com/jbuck2005/unsubscribird). See
+  [docs/BIRD_ID.md](docs/BIRD_ID.md#empty-visits).
 - **Zero-flash microSD RTSP.** A `hardware_test.conf` file on the camera's
   microSD card can start the stock RTSP server without flashing.
 - **Home Assistant integration.** A HACS-ready custom integration in

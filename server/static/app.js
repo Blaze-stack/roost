@@ -148,7 +148,7 @@
     if (again) again.focus({ preventScroll: true });
   }
   function focusSelector(el) {
-    for (const name of ["data-action", "data-go", "data-visit", "data-rv", "data-rv-jump", "data-lb-step"]) {
+    for (const name of ["data-action", "data-go", "data-visit", "data-rv", "data-rv-jump", "data-lb-step", "data-queue", "data-day-species"]) {
       if (el.hasAttribute(name)) return "[" + name + '="' + CSS.escape(el.getAttribute(name)) + '"]';
     }
     return "";
@@ -333,11 +333,12 @@
     { id: "user", label: "User", icon: "user" },
   ];
   const BIRD_VIEWS = [
-    { id: "overview", label: "Overview" },
-    { id: "review", label: "Review Queue" },
+    { id: "overview", label: "By Day" },
+    { id: "review", label: "Review" },
     { id: "gallery", label: "Gallery" },
-    { id: "patterns", label: "Patterns & Species" },
+    { id: "patterns", label: "Patterns" },
     { id: "dataset", label: "Dataset & Model" },
+    { id: "settings", label: "Settings" },
   ];
 
   const S = {
@@ -359,9 +360,11 @@
     snapshotTag: null,
     cameraHidden: store.get("cameraHidden", false),
     visits: [], // visits on the current screen, in order; the lightbox steps through these
-    review: { items: [], index: 0 },
-    gallery: { species: "", status: "all", q: "", offset: 0, total: 0 },
-    library: { type: "all", clips: [], snaps: [], items: [], shown: 0 },
+    review: { items: [], index: 0, queue: "review", counts: {} },
+    day: { date: "", species: "", sort: store.get("birdSort", ""), visits: [], counts: {} },
+    birdSort: "", // the order set for everybody under Birds > Settings
+    gallery: { species: "", status: "birds", q: "", offset: 0, total: 0 },
+    library: { type: "all", empties: false, clips: [], snaps: [], items: [], shown: 0 },
     patterns: null,
     trendDays: 7,
   };
@@ -967,7 +970,7 @@
 
   /* Reload the Home data and repaint only the sections that changed. */
   async function refreshHome() {
-    const [, , visitsR] = await Promise.all([loadStatus(), loadSummary(), api("/api/birds/visits?limit=6")]);
+    const [, , visitsR] = await Promise.all([loadStatus(), loadSummary(), api("/api/birds/gallery?status=birds&limit=6")]);
     if (S.route.tab !== "home" || signInNeeded()) return;
     homeVisits = visitsR.ok ? asArray(visitsR.data, ["visits"]) : homeVisits || [];
     S.visits = homeVisits;
@@ -1376,7 +1379,7 @@
   /* ------------------------------------------------------------------ */
   function visitLabel(v) {
     if (!v) return "Unknown";
-    if (v.empty || v.status === "empty") return "Empty / no bird";
+    if (v.empty || v.status === "empty") return v.species === "Person" ? "Person" : "Empty / no bird";
     return v.species || "Unidentified";
   }
   function visitStatus(v) {
@@ -1448,41 +1451,85 @@
     else if (sub === "gallery") await renderGallery(body);
     else if (sub === "patterns") await renderPatterns(body);
     else if (sub === "dataset") await renderDataset(body);
-    else await renderBirdsOverview(body, counts);
+    else if (sub === "settings") await renderBirdSettings(body);
+    else await renderBirdsDay(body, counts);
   }
 
-  async function renderBirdsOverview(body, counts) {
-    body.innerHTML = '<div class="kpi-grid" aria-busy="true">' + '<div class="skeleton sk-block" style="height:138px"></div>'.repeat(4) + "</div>" +
-      '<div class="two-col section-gap">' + skeletonCard(6) + skeletonCard(6) + "</div>";
-    const [r] = await Promise.all([api("/api/birds/visits?limit=12"), counts]);
-    if (!showing("birds", "overview")) return;
-    if (!r.ok) return loadFailed(body, r);
-    const visits = S.visits = asArray(r.data, ["visits"]);
-    const s = S.summary || {};
-    const today = s.today || {};
-    const todaySpecies = Array.isArray(today.species) ? today.species : [];
-    const week = s.week && Array.isArray(s.week.species) ? s.week.species : [];
-    const all = s.all_time || {};
-    const allSpecies = Array.isArray(all.species) ? all.species : [];
+  /* One day at the feeder: the birds that came, and nothing else. */
+  const dayKey = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  const BIRD_SORTS = [["new", "Newest first"], ["old", "Oldest first"], ["bird", "By bird"]];
+  let daySeq = 0;
+
+  async function renderBirdsDay(body, counts) {
+    const today = dayKey(new Date());
+    if (!S.day.date || S.day.date > today) S.day.date = today;
     body.innerHTML =
-      '<div class="kpi-grid">' +
-        kpi("birds", "", today.visits ?? "—", "Visits today") +
-        kpi("sparkle", "blue", todaySpecies.length, "Species today") +
-        kpi("clock", "warn", s.pending_review ?? "—", "Pending review", "birds/review") +
-        kpi("chart", "purple", all.visits ?? "—", "All-time visits · " + allSpecies.length + " species") +
-      "</div>" +
-      '<div class="two-col section-gap">' +
-        '<div class="card pad"><div class="card-title"><h3>Today\'s leaderboard</h3><button class="btn sm" data-go="birds/patterns" type="button">Patterns</button></div>' + speciesBars(todaySpecies, 8) + "</div>" +
-        '<div class="card pad"><div class="card-title"><h3>Last 7 days</h3></div>' + speciesBars(week.length ? week : allSpecies, 8) + "</div>" +
-      "</div>" +
-      '<div class="card pad section-gap"><div class="card-title"><h3>Recent visitors</h3><button class="btn sm" data-go="birds/gallery" type="button">Open gallery</button></div>' +
-        (visits.length ? '<div class="visitor-grid">' + visits.map(visitCard).join("") + "</div>" : '<div class="empty">' + icon("birds") + "<strong>No visits yet</strong><span>Visits appear when the camera uploads snapshots or clips.</span></div>") +
-      "</div>";
+      '<div class="daybar"><div class="day-nav"><button class="icon-btn" data-day-step="-1" type="button" aria-label="Previous day">' + icon("chevLeft") + '</button><label class="day-pick"><span id="day-label"></span><input type="date" id="day-date" aria-label="Day" max="' + today + '"></label><button class="icon-btn" data-day-step="1" type="button" aria-label="Next day">' + icon("chevRight") + "</button></div>" +
+        '<div class="seg" id="day-sort" role="group" aria-label="Order">' + BIRD_SORTS.map((s) => '<button data-sort="' + s[0] + '" type="button">' + s[1] + "</button>").join("") + "</div></div>" +
+      '<div class="chips" id="day-chips" role="group" aria-label="Species"></div><div id="day-grid"></div><div id="day-more"></div>';
+    $$("[data-day-step]", body).forEach((x) => x.addEventListener("click", () => {
+      const d = new Date(S.day.date + "T12:00:00");
+      d.setDate(d.getDate() + Number(x.dataset.dayStep));
+      pickDay(dayKey(d));
+    }));
+    $("#day-date").addEventListener("change", (e) => { if (e.target.value) pickDay(e.target.value); });
+    $$("[data-sort]", body).forEach((x) => x.addEventListener("click", () => { S.day.sort = x.dataset.sort; store.set("birdSort", S.day.sort); drawDay(); }));
+    $("#day-chips").addEventListener("click", (e) => { const x = e.target.closest("[data-day-species]"); if (x) { S.day.species = x.dataset.daySpecies; drawDay(); } });
+    await Promise.all([loadDay(), counts]);
+    if (showing("birds", "overview")) drawBoards();
   }
-  function kpi(ico, color, value, label, link) {
-    const tag = link ? "button" : "div";
-    return "<" + tag + ' class="kpi"' + (link ? ' data-go="' + link + '" type="button"' : "") + '><span class="k-ico ' + color + '">' + icon(ico) + '</span><span class="v">' + esc(value) + '</span><span class="k">' + esc(label) + "</span></" + tag + ">";
+
+  function pickDay(date) {
+    if (date > dayKey(new Date())) return;
+    S.day.date = date;
+    S.day.species = "";
+    loadDay();
   }
+
+  async function loadDay() {
+    const seq = ++daySeq, date = S.day.date;
+    $("#day-date").value = date;
+    $("#day-label").textContent = fmtDay(date + "T12:00:00");
+    $('[data-day-step="1"]').disabled = date >= dayKey(new Date());
+    $("#day-grid").innerHTML = skeletonGrid(4);
+    const [r, prefs] = await Promise.all([api("/api/birds/gallery?status=birds&limit=500&from=" + date + "&to=" + date), S.birdSort ? null : api("/api/birds/settings")]);
+    if (seq !== daySeq || !showing("birds", "overview") || !$("#day-grid")) return; // another day was picked meanwhile
+    if (!r.ok) { loadFailed($("#day-grid"), r); if (signInNeeded()) render(); return; }
+    if (prefs && prefs.ok) S.birdSort = (prefs.data.settings.find((x) => x.key === "bird_sort") || {}).value;
+    S.day.visits = asArray(r.data, ["visits"]);
+    S.day.counts = r.data.counts || {};
+    drawDay();
+  }
+
+  function drawDay() {
+    const d = S.day, sort = d.sort || S.birdSort || "new", c = d.counts, names = {};
+    d.visits.forEach((v) => { names[v.species] = (names[v.species] || 0) + 1; });
+    if (d.species && !names[d.species]) d.species = "";
+    $$("#day-sort [data-sort]").forEach((x) => { x.classList.toggle("on", x.dataset.sort === sort); x.setAttribute("aria-pressed", String(x.dataset.sort === sort)); });
+    const chip = (name, label, n) => '<button class="chip' + (d.species === name ? " on" : "") + '" data-day-species="' + esc(name) + '" aria-pressed="' + (d.species === name) + '" type="button">' + esc(label) + " <b>" + n + "</b></button>";
+    setHtml($("#day-chips"), d.visits.length ? chip("", "All birds", d.visits.length) + Object.keys(names).sort((x, y) => names[y] - names[x] || x.localeCompare(y)).map((n) => chip(n, n, names[n])).join("") : "");
+    const list = d.visits.filter((v) => !d.species || v.species === d.species); // comes newest first
+    if (sort === "old") list.reverse();
+    if (sort === "bird") list.sort((x, y) => names[y.species] - names[x.species] || x.species.localeCompare(y.species) || toMs(y.ts) - toMs(x.ts));
+    S.visits = list;
+    const isToday = d.date === dayKey(new Date());
+    $("#day-grid").innerHTML = list.length ? '<div class="visitor-grid">' + list.map(visitCard).join("") + "</div>"
+      : '<div class="card"><div class="empty">' + icon("birds") + "<strong>" + (isToday ? "No birds yet today" : "No birds that day") + "</strong><span>" + (isToday ? "They show up here as soon as one is recognised." : "Pick another day above.") + "</span></div></div>";
+    const more = [];
+    if (c.pending) more.push('<button class="linkish" data-go="birds/review" type="button">' + c.pending + (c.pending === 1 ? " visit" : " visits") + " to review</button>");
+    if (c.empty) more.push(c.empty + " empty " + (c.empty === 1 ? "visit" : "visits") + ' hidden <button class="linkish" data-action="show-empties" type="button">Show</button>');
+    setHtml($("#day-more"), more.length ? '<p class="muted small day-note">' + more.join(" · ") + "</p>" : "");
+  }
+
+  /* Who came most, below the day. */
+  function drawBoards() {
+    const s = S.summary || {}, week = s.week && Array.isArray(s.week.species) ? s.week.species : [], all = s.all_time || {}, allSpecies = Array.isArray(all.species) ? all.species : [];
+    if (!allSpecies.length || $("#day-boards")) return;
+    $("#birds-body").insertAdjacentHTML("beforeend", '<div class="two-col section-gap" id="day-boards">' +
+      '<div class="card pad"><div class="card-title"><h3>Last 7 days</h3><button class="btn sm" data-go="birds/patterns" type="button">Patterns</button></div>' + speciesBars(week, 8) + "</div>" +
+      '<div class="card pad"><div class="card-title"><h3>All time</h3><span class="muted small">' + allSpecies.length + " species</span></div>" + speciesBars(allSpecies, 8) + "</div></div>");
+  }
+
   function visitCard(v) {
     const conf = pct(v.confidence);
     return '<button class="media-card" data-visit="' + esc(v.id) + '" type="button">' +
@@ -1494,24 +1541,52 @@
   /* Review queue */
   async function renderReview(body) {
     body.innerHTML = '<div class="review-layout"><div class="skeleton sk-block" style="aspect-ratio:16/13" aria-busy="true"></div>' + skeletonCard(8) + "</div>";
-    const r = await api("/api/birds/review?limit=200");
-    if (!showing("birds", "review")) return;
+    const queue = S.review.queue;
+    const r = await api("/api/birds/review?limit=200&queue=" + queue);
+    if (!showing("birds", "review") || queue !== S.review.queue) return;
     if (!r.ok) return loadFailed(body, r);
     S.review.items = asArray(r.data, ["visits"]);
     S.review.index = 0;
+    S.review.counts = r.data.counts;
     S.pending = r.data.pending_count;
-    body.innerHTML = '<div id="rv-root"></div>';
+    body.innerHTML = '<div class="filterbar"><div class="seg" id="rv-queues" role="group" aria-label="Queue"></div><span class="grow"></span><span id="rv-all"></span></div><p class="muted small rv-hint" id="rv-hint"></p><div id="rv-root"></div>';
     drawReview();
+  }
+
+  const QUEUES = [
+    ["review", "To review", ""],
+    ["filed", "Filed Empty", "Nothing moved and no bird was recognised, so these skipped To review. Their clips are deleted after the days set under Settings."],
+    ["empty", "Empty", "Visits you marked as Empty or Person. They stay hidden everywhere else."],
+    ["labelled", "Labelled", "Birds that were confirmed, by you or automatically."],
+  ];
+  function pickQueue(q) { S.review.queue = q; renderReview($("#birds-body")); }
+
+  function drawQueues() {
+    const q = S.review.queue, c = S.review.counts;
+    c.review = S.pending;
+    setHtml($("#rv-queues"), QUEUES.map((x) => '<button data-queue="' + x[0] + '" class="' + (x[0] === q ? "on" : "") + '" aria-pressed="' + (x[0] === q) + '" type="button">' + x[1] + (c[x[0]] ? " <b>" + c[x[0]] + "</b>" : "") + "</button>").join(""));
+    $("#rv-hint").textContent = QUEUES.find((x) => x[0] === q)[2];
+    $("#rv-hint").hidden = !$("#rv-hint").textContent;
+    setHtml($("#rv-all"), q === "filed" && S.review.items.length > 1 ? '<button class="btn sm soft" data-rv="all-empty" type="button">' + icon("check") + "All " + S.review.items.length + " are empty</button>" : "");
+  }
+
+  /* Agree with everything filed as Empty that is on the list. */
+  async function confirmEmpties() {
+    const ids = S.review.items.map((v) => v.id);
+    const r = await api("/api/birds/review/bulk-empty", { method: "POST", json: { ids } });
+    toast(r.ok ? r.data.confirmed + " marked as empty" : "Not saved: " + r.error, !r.ok);
+    if (showing("birds", "review")) renderReview($("#birds-body"));
   }
 
   function drawReview() {
     if (!$("#rv-root")) return;
     const items = S.review.items;
+    drawQueues();
     S.review.index = Math.max(0, Math.min(S.review.index, items.length - 1));
     renderNav();
     paintBirdsNav();
     if (!items.length) {
-      $("#rv-root").innerHTML = '<div class="card"><div class="empty">' + icon("check") + "<strong>Review queue is clear</strong><span>Every visit has been confirmed, corrected, or marked empty.</span><button class=\"btn soft\" data-go=\"birds/gallery\" type=\"button\">Browse gallery</button></div></div>";
+      $("#rv-root").innerHTML = '<div class="card"><div class="empty">' + icon("check") + (S.review.queue === "review" ? "<strong>Review queue is clear</strong><span>Every visit has been confirmed, corrected, or marked empty.</span>" : "<strong>Nothing here</strong>") + "<button class=\"btn soft\" data-go=\"birds/gallery\" type=\"button\">Browse gallery</button></div></div>";
       return;
     }
     if (!$("#rv-main")) $("#rv-root").innerHTML = '<div class="review-layout"><div class="review-card"><div id="rv-main"></div><div class="review-pos" id="rv-pos"></div></div><div class="card pad" id="rv-queue"></div></div>';
@@ -1526,11 +1601,12 @@
     const items = S.review.items, i = S.review.index, list = $(".queue-list");
     const top = list ? list.scrollTop : 0;
     setHtml($("#rv-pos"), '<button class="btn sm" data-rv="prev" type="button"' + (i === 0 ? " disabled" : "") + ">" + icon("chevLeft") + 'Previous</button><span class="muted small">' + (i + 1) + " of " + items.length + '</span><button class="btn sm" data-rv="next" type="button"' + (i >= items.length - 1 ? " disabled" : "") + ">Skip" + icon("chevRight") + "</button>");
-    setHtml($("#rv-queue"), '<div class="card-title"><h3>Queue</h3><span class="pill warn">' + S.pending + " pending</span></div>" +
-      (items.some((q) => q.species && q.confidence != null) ? '<button class="btn sm soft bulk-open" data-rv="bulk" type="button">' + icon("check") + "Confirm several at once</button>" : "") +
+    drawQueues();
+    setHtml($("#rv-queue"), '<div class="card-title"><h3>' + QUEUES.find((x) => x[0] === S.review.queue)[1] + '</h3><span class="pill' + (S.review.queue === "review" ? " warn" : "") + '">' + (S.review.counts[S.review.queue] || items.length) + "</span></div>" +
+      (S.review.queue === "review" && items.some((q) => q.species && q.confidence != null) ? '<button class="btn sm soft bulk-open" data-rv="bulk" type="button">' + icon("check") + "Confirm several at once</button>" : "") +
       '<div class="queue-list">' + items.map((q, idx) => '<button class="queue-item' + (idx === i ? " on" : "") + '" data-rv-jump="' + idx + '" type="button">' +
         (q.snapshot_url ? imgHtml(q.snapshot_url, "thumb") : '<span class="thumb">' + icon("birds") + "</span>") +
-        '<span class="qi-main"><strong>' + esc(q.species || "Unidentified") + "</strong><span>" + esc(fmtTime(q.time || q.ts)) + "</span></span></button>").join("") + "</div>");
+        '<span class="qi-main"><strong>' + esc(visitLabel(q)) + "</strong><span>" + esc(fmtTime(q.time || q.ts)) + "</span></span></button>").join("") + "</div>");
     if (top) $(".queue-list").scrollTop = top;
   }
 
@@ -1544,6 +1620,19 @@
     }).join("") + "</div>";
   }
 
+  /* What can be done with a visit: action, label, look, icon, key and what the key does. */
+  function reviewButtons(v) {
+    const q = S.review.queue;
+    const empty = ["empty", q === "filed" ? "Yes, empty" : "Mark empty", q === "filed" ? " primary" : "", "x", "E", "empty"];
+    const person = ["person", "Person", "", "user", "P", "person"];
+    const correct = ["correct", v.empty ? "It is this bird" : "Save correction", " soft", "feedback"];
+    const back = ["reopen", "Back to review", "", "refresh", "R", "back to review"];
+    if (q === "filed") return [empty, correct, person, back];
+    if (q === "empty") return [correct, back];
+    if (q === "labelled") return [correct, empty, person, back];
+    return [["confirm", "Confirm", " primary", "check", "C", "confirm"], correct, empty, person];
+  }
+
   function reviewCardHtml(v) {
     const conf = pct(v.confidence);
     const media = v.clip_url
@@ -1551,18 +1640,14 @@
       : v.snapshot_url ? '<img src="' + esc(v.snapshot_url) + '" alt="Visit snapshot" decoding="async">' : icon("birds");
     return '<div class="review-media">' + media + "</div>" +
         '<div class="review-body">' +
-          '<div class="review-detect"><div class="grow"><div class="muted small">Detected species</div><h3>' + esc(v.species || "Unidentified") + "</h3></div>" +
+          '<div class="review-detect"><div class="grow"><div class="muted small">Detected species</div><h3>' + esc(visitLabel(v)) + "</h3></div>" +
             (conf != null ? '<span class="conf">Confidence<div class="bar-track"><i style="width:' + conf + '%"></i></div><b>' + conf + "%</b></span>" : "") + statusPill(v) + "</div>" +
           '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (v.camera ? " · " + esc(cameraLabel(v.camera)) : "") + "</div>" +
           guessesHtml(v) +
-          '<div class="form-grid"><label class="field">Correct species<input id="rv-species" list="species-list" placeholder="Start typing a species" value="' + esc(v.species || "") + '"></label>' +
+          '<div class="form-grid"><label class="field">Correct species<input id="rv-species" list="species-list" placeholder="Start typing a species" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
           '<label class="field">Notes<input id="rv-notes" placeholder="Optional notes" value="' + esc(v.notes || "") + '"></label></div>' +
-          '<div class="review-actions">' +
-            '<button class="btn primary" data-rv="confirm" type="button">' + icon("check") + "Confirm</button>" +
-            '<button class="btn soft" data-rv="correct" type="button">' + icon("feedback") + "Save correction</button>" +
-            '<button class="btn" data-rv="empty" type="button">' + icon("x") + "Mark empty</button>" +
-          "</div>" +
-          '<p class="muted small kbd-hint"><kbd>C</kbd> confirm · <kbd>E</kbd> empty · <kbd>←</kbd> <kbd>→</kbd> move through the queue</p>' +
+          '<div class="review-actions">' + reviewButtons(v).map((x) => '<button class="btn' + x[2] + '" data-rv="' + x[0] + '" type="button">' + icon(x[3]) + x[1] + "</button>").join("") + "</div>" +
+          '<p class="muted small kbd-hint">' + reviewButtons(v).filter((x) => x[4]).map((x) => "<kbd>" + x[4] + "</kbd> " + x[5]).join(" · ") + ' · <kbd>←</kbd> <kbd>→</kbd> move through the queue</p>' +
         "</div>";
   }
 
@@ -1624,22 +1709,30 @@
   /* Move on to the next visit at once; if saving fails, the visit returns to the queue. */
   async function reviewAction(action) {
     const { items, index } = S.review;
-    const v = items[index];
-    if (!v) return;
+    const v = items[index], queue = S.review.queue, pending = queue === "review";
+    if (!v || !reviewButtons(v).some((x) => x[0] === action)) return;
     const notes = $("#rv-notes").value;
     const species = $("#rv-species").value.trim();
     if (action === "correct" && !species) { toast("Enter the correct species first", true); $("#rv-species").focus(); return; }
     const json = {};
     if (notes !== (v.notes || "")) json.notes = notes;
-    if (action !== "empty" && species && species !== (v.species || "")) json.species = species;
+    if ((action === "confirm" || action === "correct") && species && (v.empty || species !== (v.species || ""))) json.species = species;
+    if (action === "person") json.person = true;
+    const call = action === "reopen" ? "/reopen" : action === "empty" || action === "person" ? "/empty" : "/confirm";
     items.splice(index, 1);
-    S.pending = Math.max(0, S.pending - 1);
+    if (pending) S.pending = Math.max(0, S.pending - 1);
+    else S.review.counts[queue]--;
     drawReview();
     reviewSaving++;
-    const r = await api("/api/birds/review/" + v.id + (action === "empty" ? "/empty" : "/confirm"), { method: "POST", json });
+    const r = await api("/api/birds/review/" + v.id + call, { method: "POST", json });
     reviewSaving--;
     if (r.ok) {
-      toast(action === "empty" ? "Marked as empty" : "Confirmed " + (species || "visit"));
+      S.pending = r.data.pending_count;
+      const to = action === "reopen" ? "" : call === "/empty" ? "empty" : "labelled"; // where it went
+      if (to) S.review.counts[to] = (S.review.counts[to] || 0) + 1;
+      if (S.review.items === items) drawQueues();
+      renderNav(); paintBirdsNav();
+      toast(action === "empty" ? "Marked as empty" : action === "person" ? "Marked as a person" : action === "reopen" ? "Back in To review" : "Confirmed " + (species || "visit"));
     } else {
       toast("Visit #" + v.id + " was not saved: " + r.error, true);
       if (S.review.items !== items) return; // the queue was reloaded meanwhile and has it again
@@ -1647,12 +1740,13 @@
       const at = Math.min(index, items.length);
       items.splice(at, 0, v);
       if (!wasEmpty && at <= S.review.index) S.review.index++; // stay on the visit being looked at
-      S.pending++;
+      if (pending) S.pending++;
+      else S.review.counts[queue]++;
       if (wasEmpty) drawReview();
       else if ($("#rv-main")) { drawReviewQueue(); renderNav(); paintBirdsNav(); }
     }
     // The queue loads 200 at a time; fetch the next batch once this one is done.
-    if (!S.review.items.length && S.pending > 0 && !reviewSaving && showing("birds", "review")) renderReview($("#birds-body"));
+    if (!S.review.items.length && (pending ? S.pending : S.review.counts[queue]) > 0 && !reviewSaving && showing("birds", "review")) renderReview($("#birds-body"));
   }
 
   /* Gallery */
@@ -1662,7 +1756,7 @@
       '<div class="filterbar">' +
         '<label class="search">' + icon("search") + '<input class="input" id="gal-q" type="search" aria-label="Search visits" placeholder="Search species or notes" value="' + esc(S.gallery.q) + '"></label>' +
         '<select class="input" id="gal-species" aria-label="Species">' + speciesOptions(S.species || []) + "</select>" +
-        '<div class="seg" id="gal-status">' + ["all", "verified", "pending", "empty"].map((s) => '<button data-gs="' + s + '" class="' + (S.gallery.status === s ? "on" : "") + '" aria-pressed="' + (S.gallery.status === s) + '" type="button">' + titleCase(s) + "</button>").join("") + "</div>" +
+        '<div class="seg" id="gal-status">' + [["birds", "Birds"], ["verified", "Verified"], ["pending", "To review"], ["empty", "Empty"]].map((s) => '<button data-gs="' + s[0] + '" class="' + (S.gallery.status === s[0] ? "on" : "") + '" aria-pressed="' + (S.gallery.status === s[0]) + '" type="button">' + s[1] + "</button>").join("") + "</div>" +
       "</div>" +
       '<div id="gal-grid"></div>';
     $("#gal-q").addEventListener("input", (e) => { S.gallery.q = e.target.value; reload(); });
@@ -1691,7 +1785,7 @@
     else { g.offset = 0; grid.innerHTML = skeletonGrid(8); }
     const params = new URLSearchParams({ limit: GALLERY_PAGE, offset: g.offset });
     if (g.species) params.set("species", g.species);
-    if (g.status !== "all") params.set("status", g.status);
+    params.set("status", g.status);
     if (g.q.trim()) params.set("q", g.q.trim());
     const r = await api("/api/birds/gallery?" + params);
     if (seq !== gallerySeq || !grid.isConnected) return; // a newer search replaced this one
@@ -1751,9 +1845,10 @@
       '<div class="lb-media">' + media + arrow(-1, "prev", "chevLeft", "Previous visit") + arrow(1, "next", "chevRight", "Next visit") + "</div>" +
       '<div class="lb-side"><div class="row"><h2 class="grow">' + esc(visitLabel(v)) + "</h2>" + statusPill(v) + '<button class="icon-btn" data-close type="button" aria-label="Close">' + icon("x") + "</button></div>" +
       '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (conf != null && !v.empty ? " · " + conf + "% confidence" : "") + "</div>" +
-      '<label class="field">Species<input id="lb-species" list="species-list" value="' + esc(v.species || "") + '"></label>' +
+      '<label class="field">Species<input id="lb-species" list="species-list" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
       '<label class="field">Notes<textarea id="lb-notes" rows="3">' + esc(v.notes || "") + "</textarea></label>" +
-      '<div class="review-actions"><button class="btn primary" data-lb="save" type="button">Save</button><button class="btn" data-lb="confirm" type="button">' + icon("check") + 'Confirm</button><button class="btn" data-lb="empty" type="button">Mark empty</button></div>' +
+      '<div class="review-actions"><button class="btn primary" data-lb="save" type="button">Save</button>' + (v.empty ? "" : '<button class="btn" data-lb="confirm" type="button">' + icon("check") + "Confirm</button>") + '' + (v.empty ? '<button class="btn" data-lb="reopen" type="button">Back to review</button>' : '<button class="btn" data-lb="empty" type="button">Mark empty</button>') + "</div>" +
+      (v.clip_removed ? '<p class="muted small">Its clip was deleted ' + esc(fmtTime(v.clip_removed)) + ", as set under Birds > Settings.</p>" : "") +
       (v.clip_url ? '<a class="btn sm" href="' + esc(v.clip_url) + '" download>' + icon("download") + "Download clip</a>" : "") +
       (v.snapshot_url ? '<a class="btn sm" href="' + esc(v.snapshot_url) + '" download>' + icon("download") + "Download snapshot</a>" : "") +
       "</div>");
@@ -1765,7 +1860,7 @@
     const notes = $("#lb-notes").value;
     const json = {};
     if (notes !== (v.notes || "")) json.notes = notes;
-    if (action !== "empty" && species && species !== (v.species || "")) json.species = species;
+    if (action !== "empty" && action !== "reopen" && species && (v.empty || species !== (v.species || ""))) json.species = species;
     if (action === "save" && !Object.keys(json).length) { closeOverlay(); return; }
     if (action === "save" && json.species) json.verified = true; // naming the bird settles the review; editing notes does not
     const buttons = $$("[data-lb]");
@@ -1846,10 +1941,7 @@
             '<label class="field">Backend<select name="backend">' + m.supports.map((b) => "<option" + (b === m.backend ? " selected" : "") + ">" + esc(b) + "</option>").join("") + "</select></label>" +
             '<label class="field">Model path<input name="model_path" value="' + esc(m.model_path) + '" placeholder="/data/models/birds.onnx"></label>' +
             '<label class="field">Vision endpoint URL<input name="vision_endpoint" value="' + esc(m.endpoint_url) + '" placeholder="http://vision-host:port/v1"></label>' +
-            '<label class="field">Confidence threshold<input name="confidence_threshold" type="number" min="0" max="1" step="0.01" value="' + esc(m.confidence_threshold) + '" placeholder="0.50"></label>' +
-            '<p class="muted small">Guesses below this stay Unidentified and show up as suggestions in the Review Queue.</p>' +
-            '<label class="check"><input name="auto_verify_enabled" type="checkbox"' + (m.auto_verify_enabled ? " checked" : "") + "> Confirm very confident birds automatically</label>" +
-            '<label class="field">Confirm automatically at<input name="auto_verify_threshold" type="number" min="0" max="1" step="0.01" value="' + esc(m.auto_verify_threshold) + '" placeholder="0.90"></label>' +
+            '<p class="muted small">How sure it has to be is set under <button class="linkish" data-go="birds/settings" type="button">Settings</button>.</p>' +
             '<div class="row"><button class="btn primary" type="submit">Save classifier settings</button><span class="muted small" id="model-msg"></span></div>' +
           "</form></div>" +
         '<div class="card pad"><div class="card-title"><h3>Test Bird ID</h3></div>' +
@@ -1863,15 +1955,68 @@
       e.preventDefault();
       const fd = new FormData(e.target);
       const payload = { backend: fd.get("backend"), model_path: fd.get("model_path"), endpoint_url: fd.get("vision_endpoint") };
-      if (fd.get("confidence_threshold") !== "") payload.confidence_threshold = Number(fd.get("confidence_threshold"));
-      if (fd.get("auto_verify_threshold") !== "") payload.auto_verify_threshold = Number(fd.get("auto_verify_threshold"));
-      payload.auto_verify_enabled = fd.get("auto_verify_enabled") != null;
       const r = await api("/api/birds/model", { method: "PUT", json: payload });
       const msg = $("#model-msg");
       toast(r.ok ? "Classifier settings saved" : r.error, !r.ok);
       if (msg) msg.textContent = r.ok ? "Saved" : "Not saved";
     });
     bindDropzone();
+  }
+
+  /* Settings of the Birds screens. The server says what there is; a value is saved for everybody. */
+  async function renderBirdSettings(body) {
+    body.innerHTML = skeletonCard(6) + '<div class="section-gap">' + skeletonCard(4) + "</div>";
+    const r = await api("/api/birds/settings");
+    if (!showing("birds", "settings")) return;
+    if (!r.ok) return loadFailed(body, r);
+    drawBirdSettings(body, r.data);
+  }
+
+  function drawBirdSettings(body, data) {
+    const groups = [...new Set(data.settings.map((s) => s.group))], st = data.stats, changed = {};
+    const days = data.settings.find((s) => s.key === "empty_clip_days").value;
+    const control = (s) => s.kind === "bool" ? switchHtml("bs-" + s.key, s.value)
+      : s.kind === "choice" ? selectHtml("bs-" + s.key, s.value, s.choices)
+      : '<span class="num-unit"><input class="input" id="bs-' + s.key + '" type="number" min="' + s.min + '" max="' + s.max + '" step="' + (s.kind === "int" ? 1 : "any") + '" value="' + esc(s.value) + '">' + (s.unit ? "<small>" + esc(s.unit) + "</small>" : "") + "</span>";
+    const shown = (s) => s.kind === "bool" ? (s.default ? "on" : "off") : s.kind === "choice" ? s.choices.find((c) => c[0] === s.default)[1] : s.default + (s.unit ? " " + s.unit : "");
+    body.innerHTML = '<form id="bird-settings" class="stack">' + groups.map((g) => '<div class="card pad stack"><h3>' + esc(g) + "</h3>" +
+        data.settings.filter((s) => s.group === g).map((s) => '<div class="bird-setting"><div class="setting-line"><div class="sl-text"><label for="bs-' + s.key + '"><strong>' + esc(s.label) + "</strong></label></div>" + control(s) + "</div>" +
+          '<small class="muted">' + esc(s.help) + ' <button class="linkish" data-default="' + s.key + '" type="button"' + (s.value === s.default ? " hidden" : "") + ">Back to " + esc(shown(s)) + "</button></small></div>").join("") +
+        (g === "Empty visits" ? '<p class="muted small" id="empty-stats">' + st.filed + " filed as Empty · " + st.clips_deleted + (st.clips_deleted === 1 ? " clip" : " clips") + " deleted so far" + (days ? " · " + st.due_now + " due now" : "") + "</p>" : "") +
+      "</div>").join("") +
+      '<p class="form-error" id="bs-error" role="alert" hidden></p><div class="row"><button class="btn primary" type="submit" disabled>Save changes</button><span class="muted small" id="bs-msg"></span></div></form>';
+    const form = $("#bird-settings"), save = $('[type="submit"]', form);
+    const value = (s) => { const el = $("#bs-" + s.key); return s.kind === "bool" ? el.checked : s.kind === "choice" ? el.value : el.value === "" ? NaN : Number(el.value); };
+    const look = () => {
+      data.settings.forEach((s) => {
+        const v = value(s);
+        if (v === s.value) delete changed[s.key]; else changed[s.key] = v;
+        $('[data-default="' + s.key + '"]', form).hidden = v === s.default;
+      });
+      save.disabled = !Object.keys(changed).length;
+      $("#bs-msg").textContent = "";
+    };
+    form.addEventListener("input", look);
+    $$("[data-default]", form).forEach((b) => b.addEventListener("click", () => {
+      const s = data.settings.find((x) => x.key === b.dataset.default), el = $("#bs-" + s.key);
+      if (s.kind === "bool") el.checked = s.default; else el.value = s.default;
+      look();
+    }));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const wrong = data.settings.find((s) => Number.isNaN(changed[s.key]));
+      const error = (text) => { $("#bs-error").textContent = text; $("#bs-error").hidden = !text; };
+      if (wrong) { error(wrong.label + ": enter a number"); return; }
+      error("");
+      save.disabled = true;
+      const r = await api("/api/birds/settings", { method: "PUT", json: changed });
+      if (!showing("birds", "settings")) return;
+      if (!r.ok) { error(r.error); save.disabled = false; return; }
+      S.birdSort = "";
+      drawBirdSettings(body, r.data);
+      $("#bs-msg").textContent = "Saved";
+      loadSummary().then(() => { renderNav(); paintBirdsNav(); });
+    });
   }
 
   async function exportDataset(format) {
@@ -1934,6 +2079,7 @@
     const clips = S.library.clips = asArray(clipsR.data, ["clips"]);
     const visits = asArray(visitsR.data, ["visits"]);
     const snaps = S.library.snaps = visits.filter((v) => v.snapshot_url);
+    S.library.hidden = new Set(visits.filter((v) => v.empty && v.clip_path).map((v) => v.clip_path.slice(6)));
     const partial = visits.length === LIBRARY_VISITS;
     const disk = clipsR.data.storage || {};
     const media = (disk.snapshots || 0) + (disk.clips || 0);
@@ -1943,14 +2089,15 @@
       '<div class="two-col"><div class="card pad"><div class="card-title"><h3>SD Card Video</h3><span class="pill accent">' + esc(sdMode === "eventual" ? "Event" : sdMode ? titleCase(sdMode) : "—") + "</span></div>" +
         '<p class="muted small">When motion wakes the camera, it records to its microSD card and Roost collects the recording. While it is awake, Roost records the motion itself. Older ones and everything else on the card are here:</p><button class="btn sm" data-go="library/card" type="button">' + icon("sd") + "Look at the SD card</button></div>" +
         '<div class="card pad"><div class="card-title"><h3>Local Storage</h3><span class="muted small">' + (disk.free != null ? bytes(disk.free) + " free" : "—") + "</span></div>" +
-        '<div class="storage-bar' + (diskPct >= 90 ? " full" : "") + '" title="' + (diskPct != null ? "Server disk " + diskPct + "% full" : "") + '"><i style="width:' + (diskPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " using " + bytes(media) + "</p>" + (diskPct >= 90 ? '<p class="small disk-low">The server disk is ' + diskPct + "% full. Roost never deletes media by itself, so free some space soon.</p>" : "") + "</div></div>" +
-      '<div class="filterbar section-gap"><div class="seg" id="lib-type"></div>' +
+        '<div class="storage-bar' + (diskPct >= 90 ? " full" : "") + '" title="' + (diskPct != null ? "Server disk " + diskPct + "% full" : "") + '"><i style="width:' + (diskPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " using " + bytes(media) + "</p>" + (diskPct >= 90 ? '<p class="small disk-low">The server disk is ' + diskPct + "% full. Roost only deletes the clips of empty visits by itself, as set under Birds > Settings, so free some space soon.</p>" : "") + "</div></div>" +
+      '<div class="filterbar section-gap"><div class="seg" id="lib-type"></div><button class="chip" id="lib-empties" type="button"></button>' +
         '<span class="grow"></span><button class="btn sm" id="clip-pick" type="button">' + icon("upload") + 'Upload clip (test)</button><input type="file" id="clip-upload" accept="video/mp4,video/*" hidden></div>' +
       '<div class="timeline" id="lib-list"></div><div class="more-row" id="lib-more"></div>';
     $("#lib-type").addEventListener("click", (e) => {
       const b = e.target.closest("[data-lt]");
       if (b) { S.library.type = b.dataset.lt; drawLibrary(); $('[data-lt="' + S.library.type + '"]').focus({ preventScroll: true }); }
     });
+    $("#lib-empties").addEventListener("click", () => { S.library.empties = !S.library.empties; drawLibrary(); });
     drawLibrary();
     $("#clip-pick").addEventListener("click", () => $("#clip-upload").click());
     $("#clip-upload").addEventListener("change", async (e) => {
@@ -1983,11 +2130,18 @@
     const lib = S.library;
     $("#lib-type").innerHTML = [["all", "All"], ["clips", "Clips"], ["snapshots", "Snapshots"]].map((x) => '<button data-lt="' + x[0] + '" class="' + (lib.type === x[0] ? "on" : "") + '" aria-pressed="' + (lib.type === x[0]) + '" type="button">' + x[1] + "</button>").join("");
     lib.items = [];
-    if (lib.type !== "snapshots") lib.clips.forEach((c) => lib.items.push({ kind: "clip", t: toMs(c.mtime), c }));
-    if (lib.type !== "clips") lib.snaps.forEach((v) => lib.items.push({ kind: "snapshot", t: toMs(v.ts || v.time), v }));
+    let hidden = 0; // recordings and pictures of empty visits are only shown on request
+    const add = (empty, item) => { if (empty) hidden++; if (!empty || lib.empties) lib.items.push(item); };
+    if (lib.type !== "snapshots") lib.clips.forEach((c) => add(lib.hidden.has(c.file), { kind: "clip", t: toMs(c.mtime), c }));
+    if (lib.type !== "clips") lib.snaps.forEach((v) => add(v.empty, { kind: "snapshot", t: toMs(v.ts || v.time), v }));
+    const chip = $("#lib-empties");
+    chip.hidden = !hidden;
+    chip.classList.toggle("on", lib.empties);
+    chip.setAttribute("aria-pressed", String(lib.empties));
+    chip.innerHTML = "Show empty <b>" + hidden + "</b>";
     lib.items.sort((a, b) => (b.t || 0) - (a.t || 0));
     lib.shown = 0;
-    S.visits = lib.snaps;
+    S.visits = lib.snaps.filter((v) => lib.empties || !v.empty);
     if (clipObserver) clipObserver.disconnect();
     $("#lib-list").innerHTML = lib.items.length ? ""
       : '<div class="card"><div class="empty">' + icon("library") + "<strong>Nothing recorded yet</strong><span>Clips and snapshots uploaded by the camera will show up here.</span></div></div>";
@@ -2465,6 +2619,10 @@
           '<p class="form-error" id="link-error" role="alert" hidden></p>' +
           '<div class="row"><button class="btn primary" type="submit">Save and download SD card files</button></div>' +
         "</form>" +
+        '<form id="direct-form" class="card pad stack"><h3>Wake it right away</h3>' +
+          '<label class="field">Direct address<input name="direct" value="' + esc(m.direct || "") + '" placeholder="' + esc(m.home || "192.168.1.50:8787") + '" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
+          '<p class="muted small">For a camera on another router than Roost. Forward ports 8787 and 8788 to Roost on the router in between, for the camera only, and enter that router\'s address on the camera\'s Wi-Fi. Then <strong>Connect</strong> wakes a sleeping camera within seconds, and clips arrive faster. While it does not answer, the camera uses the web address as before. Leave it empty to use the home address. No new SD card files are needed.</p>' +
+          '<div class="row"><button class="btn" type="submit">Save direct address</button><span class="muted small" id="direct-msg" role="status"></span></div></form>' +
         '<ol class="steps"><li>Format a microSD card as <strong>FAT32</strong>.</li><li>Unzip the download and copy what is inside to the top level of the card. <code>debug.sh</code> must not be in a folder.</li><li>Switch the camera off, put the card in and switch it on.</li></ol>' +
         '<p class="muted small">The download holds this camera\'s private key. Do not share it.</p>' +
         '<div class="row"><button class="btn" data-close data-goto-fw type="button">Firmware and updates</button></div>' +
@@ -2495,6 +2653,11 @@
             if (await send("setup", { new_key: true })) toast("New key made. Download the SD card files again");
           }
           if (e.target.closest("[data-goto-fw]")) go("firmware");
+        });
+        $("#direct-form", el).addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const done = await send("setup", { direct: e.target.direct.value });
+          if (done) { e.target.direct.value = done.direct; $("#direct-msg", el).textContent = "Saved. The camera tries it the next time it calls"; }
         });
         $("#link-form", el).addEventListener("submit", async (e) => {
           e.preventDefault();
@@ -3075,8 +3238,9 @@
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(pollTimer); else poll(); });
 
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-go],[data-cam],[data-card],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step]");
+    const t = e.target.closest("[data-go],[data-queue],[data-cam],[data-card],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step]");
     if (!t) return;
+    if (t.dataset.queue != null) { pickQueue(t.dataset.queue); return; }
     if (t.dataset.lb != null) { saveVisit(t.dataset.lb); return; }
     if (t.dataset.lbStep != null) { stepVisit(Number(t.dataset.lbStep)); return; }
     if (t.dataset.go != null) { go(t.dataset.go); return; }
@@ -3090,6 +3254,7 @@
       const a = t.dataset.rv;
       if (a === "prev" || a === "next") stepReview(a === "next" ? 1 : -1);
       else if (a === "bulk") openBulkConfirm();
+      else if (a === "all-empty") confirmEmpties();
       else if (a === "guess") $("#rv-species").value = t.dataset.guess;
       else reviewAction(a);
       return;
@@ -3123,6 +3288,7 @@
     else if (a === "magicpix") toggleImageSetting("nightVisionMode", "Color night");
     else if (a === "light") toggleLight();
     else if (a === "camera-link") openCameraLink();
+    else if (a === "show-empties") { S.gallery.status = "empty"; S.gallery.species = ""; S.gallery.q = ""; go("birds/gallery"); }
     else if (a === "gallery-more") loadGallery(true);
     else if (a === "library-more") showMoreLibrary();
     else if (a === "more") openMore();
@@ -3138,7 +3304,7 @@
   window.addEventListener("resize", fadeBirdsNav);
   window.addEventListener("unhandledrejection", (e) => { e.preventDefault(); });
 
-  // Arrow keys step through the lightbox and the review queue; C and E settle a review.
+  // Arrow keys step through the lightbox and the review queue; letters settle a review.
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest("input, select, textarea, video")) return;
     const by = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
@@ -3147,6 +3313,8 @@
     if (by) stepReview(by);
     else if (!e.repeat && e.key.toLowerCase() === "c") reviewAction("confirm");
     else if (!e.repeat && e.key.toLowerCase() === "e") reviewAction("empty");
+    else if (!e.repeat && e.key.toLowerCase() === "p") reviewAction("person");
+    else if (!e.repeat && e.key.toLowerCase() === "r") reviewAction("reopen");
   });
 
   darkQuery.addEventListener("change", applyTheme); // only matters while the choice is "auto"

@@ -42,6 +42,7 @@ import ota
 import wake
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
+from empties import Empties
 from birds_api import BirdsRouter, required_role as birds_required_role
 from ha_api import SERVER_VERSION, HomeAssistantBridge
 
@@ -346,7 +347,8 @@ class State:
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
         self.db = VisitDB(self.data / "roost.sqlite3", str(cfg.get("timezone") or "UTC"))
         self.birds = BirdIdentifier(cfg)
-        self.birds_api = BirdsRouter(self.db, self.birds, cfg, data_dir=self.data)
+        self.empties = Empties(self.db, self.data, self.classify_visit)
+        self.birds_api = BirdsRouter(self.db, self.birds, cfg, data_dir=self.data, empties=self.empties)
         self.ha = HomeAssistantBridge(self, self.db, cfg, self.data)
         self.shadow = None
         self.ha_commands = None
@@ -580,6 +582,8 @@ class State:
                 unit.recorder.made.pop(copy, None)
                 (self.data / "clips" / copy).unlink(missing_ok=True)
                 (self.data / "snapshots" / (Path(copy).stem + ".jpg")).unlink(missing_ok=True)
+        if at and time.time() - at < 180:
+            unit.link.recorded()
         return result
 
     def record_event(self, event: dict) -> dict:
@@ -708,6 +712,8 @@ class State:
             detections=result.get("detections") or [],
             status=result.get("status") or "pending",
             backend=result.get("backend") or "pending",
+            activity=result.get("activity"),
+            no_bird=result.get("no_bird"),
         )
         if updated and updated.get("species"):
             self.ha_notify("visit", updated)
@@ -752,7 +758,7 @@ class State:
                 ts=at,
             )
             created = True
-        if classify and visit and (visit.get("snapshot_path") or visit.get("clip_path")) and not visit.get("verified"):
+        if classify and visit and (visit.get("snapshot_path") or visit.get("clip_path")) and not (visit.get("verified") and visit.get("snapshot_path")):
             if created or snap_rel or clip_rel:
                 self.queue_classify(visit["id"])
         if created and visit:
@@ -2753,6 +2759,7 @@ def make_server(cfg: dict) -> tuple[ThreadingHTTPServer, State]:
 def main() -> None:
     cfg = load_config()
     httpd, _state = make_server(cfg)
+    STATE.empties.start()
     print(f"Roost on {cfg['http_host']}:{cfg['http_port']}", flush=True)
     httpd.serve_forever()
 

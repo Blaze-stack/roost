@@ -25,7 +25,7 @@
 #include <mbedtls/ssl.h>
 #include "certs.h"
 
-#define VERSION "3.4"
+#define VERSION "3.5"
 #define CARD "/tmp/sdcard"
 #define DCIM CARD "/DCIM"
 #define SEEN_FILE CARD "/roost/uploaded.txt"
@@ -135,12 +135,27 @@ static void run(const char *path) {
     if (sys_fork() == 0) { sys_execve("/bin/sh", a, e); sys_exit(127); }
 }
 
+/* Hands memory back that was only needed for a moment. The camera has very little, and its own program none to
+ * spare. The next use finds zeros. */
+static void give_back(void *p, u32 n) {
+    u32 a = ((u32)p + 4095) & ~4095u, e = ((u32)p + n) & ~4095u;
+    if (e > a) sys_madvise((void *)a, e - a, 4); /* MADV_DONTNEED */
+}
+
 /* ---- settings ------------------------------------------------------------ */
+/* Where Roost says it is at home, when that has changed since the files on the card were made. */
+#define HOME_FILE "/config/roost/home"
 struct conf {
     u32 server; int port, clips, block, backfill, sub, haskey, cport;
     u8 key[32]; char host[129], camera[49];
 };
-static struct conf C;
+static struct conf C; static char g_home[24]; /* the address in use from HOME_FILE */
+static u32 key_mark(const u8 *k) { u32 h = 2166136261u; for (int i = 0; i < 32; i++) h = (h ^ k[i]) * 16777619u; return h; }
+static int parse_home(char *s, u32 *ip, int *port) { /* address:port */
+    char *p = strchr(s, ':'); if (!p) return 0;
+    *p = 0; int ok = parse_ip(s, ip); *p = ':'; *port = parse_int(p + 1, 0);
+    return ok && *port > 0 && *port < 65535;
+}
 
 static int load_conf(int n, char **paths) {
     static char t[4096];
@@ -182,6 +197,12 @@ static int load_conf(int n, char **paths) {
             for (; *v && j < 48; v++) if (*v >= 32 && *v < 127 && *v != '"' && *v != '\\') c.camera[j++] = *v;
             c.camera[j] = 0;
         }
+    }
+    /* "<mark of the key> <address>:<port>", so another Roost's card is not led astray */
+    char h[40]; u32 ip; int port;
+    g_home[0] = 0;
+    if (slurp(HOME_FILE, h, sizeof h) > 9 && h[8] == ' ' && (h[8] = 0, parse_hex(h) == key_mark(c.key)) && len(h + 9) < (int)sizeof g_home && parse_home(h + 9, &ip, &port)) {
+        c.server = ip; c.port = port; memcpy(g_home, h + 9, len(h + 9) + 1);
     }
     C = c;
     return 1;
@@ -229,7 +250,11 @@ static void lan_shut(u32 net, u32 mask, char *dev, const u32 *keep, int n) {
     for (int i = 0; i < n; i++) if (keep[i] && (keep[i] & mask) == net) route_dev(1, keep[i], ALL, 0, RTF_UP | RTF_HOST, dev);
     if (shut_done) return;
     shut_net = net; shut_mask = half; shut_done = 1;
-    if (route(1, shut_net, half, 0, RTF_UP | RTF_REJECT) | route(1, upper_half(), half, 0, RTF_UP | RTF_REJECT)) { lan_open(); shut_retry = now() + 600; }
+    for (int again = 1; route(1, shut_net, half, 0, RTF_UP | RTF_REJECT) | route(1, upper_half(), half, 0, RTF_UP | RTF_REJECT); again--) {
+        lan_open(); /* they may still be there from the version before an update */
+        if (!again) { shut_retry = now() + 600; return; }
+        shut_done = 1;
+    }
 }
 
 static void guard(void) {
@@ -985,7 +1010,7 @@ static int save_self(void) {
         if (spit(part, (char *)me, n) == 0 && file_sha(part, b) == n && !memcmp(a, b, 32) && (sys_chmod(part, 0755), sys_rename(part, final)) == 0) saved++;
         else sys_unlink(part);
     }
-    sys_sync();
+    sys_sync(); give_back(me, sizeof me);
     return saved;
 }
 
@@ -1069,6 +1094,7 @@ static char g_system[33] = "stock";
 static char g_why[64]; /* how the last live video went */
 static char card_job[420], card_id[17], card_last[17]; /* what Roost wants to know about the SD card */
 
+static void learn_home(char *v);
 static void order(void) { /* act on a signed answer to a poll or to live video */
     char v[48];
     g_live = field("live", v, sizeof v) && v[0] == '1';
@@ -1082,6 +1108,7 @@ static void order(void) { /* act on a signed answer to a poll or to live video *
     g_sleep = field("sleep", v, sizeof v) ? parse_int(v, 0) : 0;
     g_alone = field("alone", v, sizeof v) && v[0] == '1';
     g_shut = field("lan", v, sizeof v) && v[0] == '0';
+    if (field("home", v, sizeof v)) learn_home(v);
     g_pir = field("pir", v, sizeof v) ? v[0] == '1' : -1;
     if (field("saver", v, sizeof v)) { /* 0, or 1 + the way of writing the address that works, or a: sleep without a connection */
         char old[8]; if (slurp(SAVER_FILE, old, sizeof old) <= 0) old[0] = '0';
@@ -1110,7 +1137,7 @@ static void trail(void) {
     if (g_trial || !exists(CARD "/roost") || (is == was && now() < at)) return;
     if (was < 0 && slurp(TRAIL_FILE, g_before, sizeof g_before) < 0) g_before[0] = 0;
     for (char *p = g_before; *p; p++) if (*p < 32 || *p > 126 || *p == '"' || *p == '\\') *p = 0;
-    was = is; at = now() + 60;
+    was = is; at = now() + (now() < 30 ? 6 : 60);
     put(&b, g_down ? "going to sleep" : g_live ? "sending live video" : "awake"); put(&b, " after "); putu(&b, now()); put(&b, " s, woken by "); puti(&b, g_wake);
     if (slurp("/proc/meminfo", m, sizeof m) > 0 && ((k = strstr(m, "MemAvailable:")) || (k = strstr(m, "MemFree:")))) {
         while (*k && *k != ' ') k++;
@@ -1118,6 +1145,18 @@ static void trail(void) {
         put(&b, ", "); putu(&b, (u32)parse_long(k)); put(&b, " kB free");
     }
     spit(TRAIL_FILE, l, b.n);
+}
+
+static long lan_at; /* when to look for the home network again */
+/* Roost's address at home has been changed: remember it, and see whether it answers. */
+static void learn_home(char *v) {
+    u32 ip; int port; char h[40]; struct buf b = {h, 0, sizeof h}; u32 k = key_mark(C.key);
+    if (len(v) >= (int)sizeof g_home || same(v, g_home) || !parse_home(v, &ip, &port) || (!g_home[0] && ip == C.server && port == C.port)) return;
+    for (int i = 28; i >= 0; i -= 4) { char c[2] = {"0123456789abcdef"[k >> i & 15], 0}; put(&b, c); }
+    put(&b, " "); put(&b, v);
+    sys_mkdir("/config/roost", 0755);
+    if (spit(HOME_FILE, h, b.n)) return;
+    memcpy(g_home, v, len(v) + 1); C.server = ip; C.port = port; lan_at = 0;
 }
 
 static int poll_roost(void) {
@@ -1180,7 +1219,6 @@ static int poll_roost(void) {
     return e;
 }
 
-static long lan_at; /* when to look for the home network again */
 /* Home network first. Away from home, look for it again now and then. */
 static int reach_roost(void) {
     static int misses;
@@ -1413,6 +1451,7 @@ static void live(void) {
 out:
     talk_close();
     sys_close(s);
+    give_back(v, sizeof v);
 }
 
 /* ---- uploading recordings ------------------------------------------------------ */
@@ -1621,7 +1660,7 @@ static int main_(int argc, char **argv) {
     for (;;) {
         long t = now();
         if (t >= reread) { load_conf(argc, argv); reread = t + 10; }
-        guard(); ipc_tend();
+        guard(); ipc_tend(); trail();
         { int m = g_moves; chip_events(); if (g_moves != m) g_now = 1; }
         if (!g_trial && g_http == 200 && !g_down) motion_on();
         if (!g_trial) firmware_state();
@@ -1649,7 +1688,7 @@ static int main_(int argc, char **argv) {
             g_alone = w[0] == 'a';
             if (g_alone || g_chip >= 0 || chip_link(w[0] - '1') == 0) let_sleep(LOST_ALARM);
         }
-        trail();
+        if (Rn > 16384) { Rn = 0; give_back(R, sizeof R); }
         if (g_down && g_alone && g_alarm && !g_now) hold_alarm(); else nap(1);
     }
 }

@@ -46,6 +46,8 @@ except Exception:  # pragma: no cover - db always ships with Roost
                 out.append(item)
         return out
 
+from empties import BY_KEY, PERSON, Empties
+
 JSON_TYPE = "application/json"
 MODEL_FILE = "birds_model.json"
 BACKENDS = ["auto", "onnx", "tflite", "huggingface", "speciesnet", "openai", "roost", "pending"]
@@ -89,7 +91,9 @@ def error_response(status: int, message: str) -> BirdsResponse:
 
 
 def required_role(method: str, path: str) -> str:
-    """Minimum share role a request needs: reads are ``viewer``, changes are ``operator``."""
+    """Minimum share role a request needs: reads are ``viewer``, changes are ``operator``, settings ``admin``."""
+    if path.rstrip("/") == "/api/birds/settings" and method.upper() not in ("GET", "HEAD"):
+        return "admin"
     return "viewer" if method.upper() in ("GET", "HEAD") else "operator"
 
 
@@ -228,7 +232,7 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 class BirdsRouter:
     """Handles every ``/api/birds/...`` request for Roost."""
 
-    def __init__(self, db, classifier=None, config: dict | None = None, data_dir=None):
+    def __init__(self, db, classifier=None, config: dict | None = None, data_dir=None, empties=None):
         self.db = db
         self.classifier = classifier
         self.config = config if isinstance(config, dict) else {}
@@ -238,6 +242,7 @@ class BirdsRouter:
             self.data_dir = Path(str(self.config["data_dir"]))
         else:
             self.data_dir = Path(getattr(db, "path", ".")).parent
+        self.empties = empties or Empties(db, self.data_dir)
         self.model_path_file = self.data_dir / MODEL_FILE
         self.lock = threading.RLock()
         self._saved = self._load_saved()
@@ -283,12 +288,14 @@ class BirdsRouter:
             "/api/birds/review/groups": {"GET": self.review_groups},
             "/api/birds/review/bulk-confirm": {"POST": self.bulk_confirm},
             "/api/birds/review/bulk-reopen": {"POST": self.bulk_reopen},
+            "/api/birds/review/bulk-empty": {"POST": self.bulk_empty},
             "/api/birds/gallery": {"GET": self.gallery},
             "/api/birds/patterns": {"GET": self.patterns},
             "/api/birds/dataset": {"GET": self.dataset},
             "/api/birds/dataset/export": {"GET": self.dataset_export},
             "/api/birds/model": {"GET": self.model_get, "PUT": self.model_put, "POST": self.model_put,
                                  "PATCH": self.model_put},
+            "/api/birds/settings": {"GET": self.settings_get, "PUT": self.settings_put, "PATCH": self.settings_put},
             "/api/birds/summary": {"GET": self.summary},
             "/api/birds/visits": {"GET": self.visits},
             "/api/birds/species": {"GET": self.species},
@@ -405,20 +412,33 @@ class BirdsRouter:
 
     # ---- review queue --------------------------------------------------------
 
+    # What each queue on the Review screen holds.
+    QUEUES = {
+        "review": "verified = 0 AND empty = 0",
+        "filed": "verified = 0 AND empty = 1",
+        "empty": "verified = 1 AND empty = 1",
+        "labelled": "verified = 1 AND empty = 0",
+    }
+
     def review(self, q: dict) -> BirdsResponse:
         limit = _int_param(q, "limit", 50, 1, MAX_LIMIT)
         offset = _int_param(q, "offset", 0, 0, 10_000_000)
+        queue = str(_q1(q, "queue", "review"))
+        if queue not in self.QUEUES:
+            raise ValueError("queue must be one of " + ", ".join(self.QUEUES))
         rows = self._rows(
-            """SELECT * FROM visits WHERE verified = 0 AND empty = 0
-               ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?""",
+            "SELECT * FROM visits WHERE " + self.QUEUES[queue] + " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
             (limit, offset),
         )
+        counts = self._one("SELECT " + ", ".join(f"SUM({where}) AS {name}" for name, where in self.QUEUES.items()) + " FROM visits")
         visits = self._visits_from_rows(rows)
         for visit in visits:
             visit["suggested"] = self._visit_suggestions(visit)
         return json_response(200, {
             "visits": visits,
             "pending_count": self._pending_count(),
+            "queue": queue,
+            "counts": {name: int(counts.get(name) or 0) for name in self.QUEUES},
             "suggested_species": self.suggested_species(),
             "limit": limit,
             "offset": offset,
@@ -486,11 +506,23 @@ class BirdsRouter:
         return json_response(200, {
             "ok": True, "confirmed": len(ids), "ids": ids, "pending_count": self._pending_count()})
 
-    def bulk_reopen(self, body) -> BirdsResponse:
-        """Undo a bulk confirm: send those visits back to the review queue."""
+    @staticmethod
+    def _ids(body) -> list[int]:
         ids = _parse_json_body(body).get("ids")
         if not isinstance(ids, list) or not ids or len(ids) > MAX_BULK or not all(type(i) is int for i in ids):
             raise ValueError("ids must be a list of 1 to %d visit ids" % MAX_BULK)
+        return ids
+
+    def bulk_empty(self, body) -> BirdsResponse:
+        """Agree that these visits, which Roost has filed as Empty, are that."""
+        ids, now = self._ids(body), time.time()
+        with self.db.lock, self.db._connect() as conn:
+            done = conn.executemany("UPDATE visits SET verified = 1, updated = ? WHERE id = ? AND empty = 1 AND verified = 0", [(now, i) for i in ids]).rowcount
+        return json_response(200, {"ok": True, "confirmed": done, "pending_count": self._pending_count()})
+
+    def bulk_reopen(self, body) -> BirdsResponse:
+        """Undo a bulk confirm: send those visits back to the review queue."""
+        ids = self._ids(body)
         with self.db.lock, self.db._connect() as conn:
             now = time.time()
             reopened = conn.executemany(
@@ -508,11 +540,11 @@ class BirdsRouter:
             patch["notes"] = str(data.get("notes") or "")
         if self.db.update_visit(visit_id, patch) is None:
             return error_response(404, "visit not found")
-        # Spec: species is the empty string (db.update_visit stores NULL).
+        # Spec: species is the empty string (db.update_visit stores NULL). A person counts as no bird.
         with self.db.lock, self.db._connect() as conn:
             conn.execute(
-                "UPDATE visits SET species = '', verified = 1, empty = 1, status = 'empty', updated = ? WHERE id = ?",
-                (time.time(), visit_id),
+                "UPDATE visits SET species = ?, verified = 1, empty = 1, status = 'empty', updated = ? WHERE id = ?",
+                (PERSON if data.get("person") is True else "", time.time(), visit_id),
             )
             row = conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone()
         visit = self.db._row(row)
@@ -524,12 +556,15 @@ class BirdsRouter:
         current = self.db.get(visit_id)
         if current is None:
             return error_response(404, "visit not found")
-        status = "identified" if current.get("species") else "pending"
+        species = None if current.get("empty") else current.get("species")
+        status = "identified" if species else "pending"
+        now = time.time()
         notes = str(data.get("notes") or "") if "notes" in data else (current.get("notes") or "")
         with self.db.lock, self.db._connect() as conn:
             conn.execute(
-                "UPDATE visits SET verified = 0, empty = 0, status = ?, notes = ?, updated = ? WHERE id = ?",
-                (status, notes, time.time(), visit_id),
+                """UPDATE visits SET verified = 0, empty = 0, species = ?, status = ?, notes = ?, updated = ?, triage = 'kept', triaged = ?
+                   WHERE id = ?""",
+                (species, status, notes, now, now, visit_id),
             )
         return json_response(200, {"ok": True, "visit": self.db.get(visit_id), "pending_count": self._pending_count()})
 
@@ -545,6 +580,8 @@ class BirdsRouter:
         status = str(_q1(q, "status", "all")).strip().lower()
         if status in ("", "all"):
             pass
+        elif status == "birds":
+            clauses.append("empty = 0 AND COALESCE(species, '') != ''")
         elif status == "verified":
             clauses.append("verified = 1 AND empty = 0")
         elif status in ("pending", "unverified"):
@@ -555,7 +592,7 @@ class BirdsRouter:
             clauses.append("status = ?")
             values.append(status)
         else:
-            raise ValueError("status must be one of all, verified, pending, empty")
+            raise ValueError("status must be one of all, birds, verified, pending, empty")
         start = _q1(q, "from")
         if start is not None:
             clauses.append("ts >= ?")
@@ -584,6 +621,9 @@ class BirdsRouter:
         offset = _int_param(q, "offset", 0, 0, 10_000_000)
         where, values = self._gallery_filters(q)
         total = int(self._one("SELECT COUNT(*) AS n FROM visits" + where, values).get("n") or 0)
+        around, near = self._gallery_filters({**q, "status": ["all"]})
+        counts = self._one("""SELECT SUM(empty = 0 AND COALESCE(species, '') != '') AS birds, SUM(empty = 0 AND verified = 0) AS pending,
+                                     SUM(empty = 1) AS empty FROM visits""" + around, near)
         rows = self._rows(
             "SELECT * FROM visits" + where + " ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
             values + [limit, offset],
@@ -594,6 +634,7 @@ class BirdsRouter:
             "limit": limit,
             "offset": offset,
             "species": self._species_names(),
+            "counts": {k: int(v or 0) for k, v in counts.items()},  # the same filters, for every status
             "filters": {
                 "species": _q1(q, "species"),
                 "status": str(_q1(q, "status", "all")).lower(),
@@ -933,6 +974,48 @@ class BirdsRouter:
             info = self.model_info()
         info["ok"] = True
         return json_response(200, info)
+
+    # ---- settings of the Birds screens ---------------------------------------
+
+    def settings_get(self, q: dict | None = None) -> BirdsResponse:
+        """The settings for empty visits, and those of the classifier that people change."""
+        with self.lock:
+            model = self.model_info()
+        group = "Recognition"
+        return json_response(200, {"settings": self.empties.describe() + [
+            {"key": "confidence_threshold", "group": group, "label": "Trust the classifier from",
+             "help": "Guesses below this stay Unidentified and show up as suggestions under Review.",
+             "kind": "float", "min": 0, "max": 1, "unit": "", "choices": [], "value": model["confidence_threshold"], "default": DEFAULT_CONFIDENCE_THRESHOLD},
+            {"key": "auto_verify_enabled", "group": group, "label": "Confirm very confident birds automatically",
+             "help": "They skip To review.", "kind": "bool", "min": None, "max": None, "unit": "", "choices": [],
+             "value": model["auto_verify_enabled"], "default": False},
+            {"key": "auto_verify_threshold", "group": group, "label": "Confirm automatically at",
+             "help": "How sure the classifier has to be for that.", "kind": "float", "min": 0, "max": 1, "unit": "", "choices": [],
+             "value": model["auto_verify_threshold"], "default": DEFAULT_AUTO_VERIFY_THRESHOLD},
+        ], "stats": self.empties.stats()})
+
+    _RECOGNITION = {"confidence_threshold": DEFAULT_CONFIDENCE_THRESHOLD, "auto_verify_enabled": False,
+                    "auto_verify_threshold": DEFAULT_AUTO_VERIFY_THRESHOLD}
+
+    def settings_put(self, body) -> BirdsResponse:
+        """Save some of them. All or nothing; null goes back to the default."""
+        data = _parse_json_body(body)
+        unknown = set(data) - set(BY_KEY) - set(self._RECOGNITION)
+        if unknown:
+            raise ValueError("unknown setting: " + ", ".join(sorted(unknown)))
+        ours = {k: v for k, v in data.items() if k in BY_KEY}
+        for key, value in ours.items():
+            if value is not None:
+                BY_KEY[key].clean(value)  # before anything is saved
+        model = {k: self._RECOGNITION[k] if v is None else v for k, v in data.items() if k in self._RECOGNITION}
+        if model:
+            done = self.model_put(model)
+            if done.status != 200:
+                return done
+        if ours:
+            self.empties.save(ours, _atomic_write_json)
+            self.empties.tick()
+        return self.settings_get()
 
     # ---- existing endpoints (kept compatible with server.py) -----------------
 

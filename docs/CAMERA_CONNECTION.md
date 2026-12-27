@@ -133,7 +133,8 @@ IP addresses, the agent takes the lowest and the chip the highest; when it has o
 
 - **What wakes it:** motion, its button, **Connect**, or a button in Roost. Roost says `WAKE_UP` to the chip,
   the camera starts, calls in and does what was asked. Expect several seconds.
-- **When it sleeps:** 45 seconds after the last thing it was needed for, once new recordings are uploaded.
+- **When it sleeps:** 45 seconds after the last thing it was needed for, once new recordings are uploaded. After motion
+  it sleeps about 5 seconds after its recording has arrived.
 - **The first time is a test.** Roost lets it sleep, wakes it after 15 seconds, and only carries on if that
   worked. If it did not, the camera stays awake from then on and Power Settings says why.
 - **It cannot get lost.** The switch is flipped in memory only, so after every start the camera is awake and
@@ -148,6 +149,11 @@ IP addresses, the agent takes the lowest and the chip the highest; when it has o
   as before, and a timer wakes it every 15 minutes (two minutes the first time, as a test) to see whether
   something is waiting. **Connect** starts at the next of these. At home, or through a tunnel with short
   answers, waking works as described above.
+- **A camera on another router than Roost** can be given a direct way. Forward ports 8787 and 8788 to Roost on the
+  router in between, limited to the camera's address, and enter that router's address on the camera's Wi-Fi under
+  **Camera Connection > Direct address**. The camera learns it with its next call, keeps it in
+  `/config/roost/home`, and uses the web address as before whenever it does not answer. Recordings and live
+  video then take the short way too.
 
 **Camera Settings > Power Settings** has the choice: always, only in certain hours, or never.
 

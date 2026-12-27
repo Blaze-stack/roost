@@ -184,7 +184,7 @@ class BirdIdentifier:
         if not image_bytes:
             return self._pending(backend, "no image")
         if backend == "roost":
-            return self._look(lambda: self._own.picture(image_bytes))
+            return self._look(lambda: (self._own.picture(image_bytes), {}))
         try:
             if backend == "onnx":
                 return self._identify_onnx(image_bytes)
@@ -205,14 +205,14 @@ class BirdIdentifier:
 
     def identify_recording(self, path: Path, still: Path) -> dict:
         """Look at a whole recording, and save the frame that shows the visitor best."""
-        return self._look(lambda: self._own.recording(path, still))
+        return self._look(lambda: self._own.study(path, still))
 
     def _look(self, look) -> dict:
         try:
-            ranked = look()
+            ranked, seen = look()
         except Exception as exc:
             return self._pending("roost", "%s: %s" % (type(exc).__name__, exc))
-        return self._result("roost", ranked) if ranked else self._pending("roost", "no bird found")
+        return {**(self._result("roost", ranked) if ranked else self._pending("roost", "no bird found")), **seen}
 
     def _pending(self, backend: str, reason: str) -> dict:
         return {

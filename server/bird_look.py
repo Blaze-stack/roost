@@ -128,8 +128,8 @@ class Looker:
 
     # ---- naming ------------------------------------------------------------------------
 
-    def _name(self, frames, crops: list[tuple[int, tuple]]) -> tuple[list[dict], int]:
-        """crops: (frame, square). Returns the best guesses and the frame that shows it best."""
+    def _name(self, frames, crops: list[tuple[int, tuple]]) -> tuple[list[dict], int, float]:
+        """crops: (frame, square). Returns the best guesses, the frame that shows it best, and how sure it is that no part shows a bird."""
         import numpy as np
         self._load()
         p = np.concatenate([self.net.scores(np.stack([self._cut(frames[i], *sq) for i, sq in crops[k:k + 6]])) for k in range(0, len(crops), 6)])
@@ -142,14 +142,21 @@ class Looker:
         score = clear.mean(0) if len(clear) == 3 and len({i for i, _ in crops}) > 2 else clear[0]
         order = np.argsort(-score)[:3]
         ranked = [{"species": self.names[i], "confidence": round(float(score[i]), 4)} for i in order if score[i] >= 0.03]
-        return ranked, crops[int(np.argmax(birds[:, order[0]]))][0]
+        return ranked, crops[int(np.argmax(birds[:, order[0]]))][0], round(float(p[:, self.nothing].min()), 4)
 
     def picture(self, data: bytes) -> list[dict]:
         frames = self._decode(["-i", "pipe:0", "-frames:v", "1", "-vf", f"scale={W}:{H}"], data)
         return self._name(frames, [(0, sq) for sq in self._tiles()])[0] if len(frames) else []
 
     def recording(self, path: Path, still: Path | None = None) -> list[dict]:
-        """Look at a recording. Saves the frame that shows the visitor best as a picture."""
+        return self.study(path, still)[0]
+
+    def study(self, path: Path, still: Path | None = None) -> tuple[list[dict], dict]:
+        """Look at a recording. Saves the frame that shows the visitor best as a picture.
+
+        Returns the best guesses, and what speaks for an empty feeder: how much of the picture the largest
+        moving part covered (activity), and how sure the classifier is that there is no bird (no_bird).
+        """
         try:
             length = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
                                           capture_output=True, timeout=60).stdout)
@@ -158,15 +165,18 @@ class Looker:
         rate = min(4.0, FRAMES / max(length, 1.0))
         frames = self._decode(["-i", str(path), "-vf", f"fps={rate:.4f},scale={W}:{H}", "-frames:v", str(FRAMES)])
         if not len(frames):
-            return []
+            return [], {}
         found = self.moving(frames) if len(frames) > 2 else []
         busy = sorted((i for i, (_, box) in enumerate(found) if box), key=lambda i: -found[i][0])[:8]
         if busy:
             crops = [(i, self._square(*found[i][1])) for i in busy] + [(i, self._square(*found[i][1], grow=2.2, least=320)) for i in busy[:4]]
         else:
             crops = [(i, sq) for i in {0, len(frames) // 2, len(frames) - 1} for sq in self._tiles()]
-        ranked, best = self._name(frames, crops)
+        ranked, best, nothing = self._name(frames, crops)
+        seen = {"no_bird": nothing}
+        if found:
+            seen["activity"] = round(float(max(((b[2] - b[0]) * (b[3] - b[1]) for _, b in found if b), default=0)) / (W * H), 4)
         if still is not None:
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{min(best / rate, max(0.0, length - 0.3)):.2f}", "-i", str(path), "-frames:v", "1",
                             "-q:v", "3", str(still)], timeout=60, stdin=subprocess.DEVNULL)
-        return ranked
+        return ranked, seen

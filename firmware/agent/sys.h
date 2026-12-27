@@ -67,6 +67,7 @@ static inline long sys_read(int f, void *b, long n) { return S(3, f, b, n, 0); }
 static inline long sys_fork(void) { return S(2, 0, 0, 0, 0); }
 static inline long sys_unlink(const char *p) { return S(10, p, 0, 0, 0); }
 static inline long sys_execve(const char *p, char **a, char **e) { return S(11, p, a, e, 0); }
+static inline long sys_madvise(void *p, long n, int what) { return S(218, p, n, what, 0); }
 static inline long sys_alarm(int s) { return S(27, s, 0, 0, 0); }
 static inline long sys_sync(void) { return S(36, 0, 0, 0, 0); }
 static inline long sys_rename(const char *a, const char *b) { return S(38, a, b, 0, 0); }

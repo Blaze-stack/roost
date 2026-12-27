@@ -71,6 +71,7 @@ AT_ONCE = {"nightVisionMode", "audioAlarmvol"}  # all others count from the next
 
 # ---- sleeping: see SleepKeeper
 SETTLE = 45  # seconds the camera stays awake after a start, a viewer or a button
+RECORDED = 5  # and after the recording it woke up for has arrived
 HOME_WAYS, WEB_WAYS = range(0, 5), range(5, 9)  # ways the agent can write Roost's address for the Wi-Fi chip
 GONE_AFTER = 12  # allowed to sleep and silent for this long: it is asleep
 SILENT_AFTER = 60
@@ -116,6 +117,7 @@ class CameraLink:
         self.card = None  # questions about the SD card, see card.py
         self.stopped = False
         self.busy = time.time()  # the last start, viewer or button
+        self.roused = 0.0  # when motion woke it
         self.told = False  # the last answer allowed it to sleep
         self.nap = False  # "Sleep Now"
         self.chip: tuple[int, float] | None = None  # the way of writing the address being tried, and since when
@@ -183,13 +185,15 @@ class CameraLink:
 
     def setup(self, data: dict) -> None:
         """Save how the camera finds Roost. The key stays the same unless new_key is set."""
-        if not isinstance(data, dict) or set(data) - {"home", "url", "install", "live_quality", "auto_update", "lan_feed", "new_key"}:
+        if not isinstance(data, dict) or set(data) - {"home", "url", "direct", "install", "live_quality", "auto_update", "lan_feed", "new_key"}:
             raise ValueError("unknown setting")
         saved = dict(self.saved)
         if "home" in data:
             saved["home"] = self.clean_home(data["home"])
         if "url" in data:
             saved["url"] = self.clean_url(data["url"])
+        if "direct" in data:
+            saved["direct"] = self.clean_home(data["direct"])
         for name, allowed in (("install", ("no", "yes")), ("live_quality", ("normal", "high")), ("auto_update", ("no", "yes")), ("lan_feed", ("no", "yes"))):
             if name in data:
                 if data[name] not in allowed:
@@ -298,7 +302,10 @@ class CameraLink:
             if type(v) is kind:
                 clean[k] = v[:120] if kind is str else v
         with self.lock:
-            self.seen, self.via = time.time(), "tunnel" if tunnelled else "home"
+            via = "tunnel" if tunnelled else "home"
+            if via != self.via:
+                self.chip_given_up = False  # what did not work from the other network may work from this one
+            self.seen, self.via = time.time(), via
             self.long_answers = long_answers
             if "agent" in clean:  # a full report, not just an update note
                 self._back(clean)
@@ -403,6 +410,7 @@ class CameraLink:
         if not started and not (was_down and clean.get("sleeping") is False):
             return
         self.busy, self.nap, self.asleep_since = time.time(), False, 0.0
+        self.roused = self.busy if started and clean.get("wake") == 0 else 0.0
         if not started:
             return
         waking, self.waking, self.proving, self.chip_given_up = self.waking, None, False, False
@@ -544,7 +552,8 @@ class CameraLink:
                        if self.via == "tunnel" and str(self.info.get("agent", "")) < "3.1" else "This camera program does not let Roost control its sleep.")
             elif alone:
                 why = (f"It sleeps when nobody needs it. Motion or a button wakes it, and it looks in every {REST // 60} minutes. "
-                       "Connect cannot wake it, because its Wi-Fi chip cannot reach Roost from this network.")
+                       "Connect cannot wake it, because its Wi-Fi chip cannot get through to Roost's web address. "
+                       "A direct address under Camera Connection solves that.")
             elif self.chip_given_up:
                 why = "The camera's Wi-Fi chip did not connect to Roost, so nothing could wake it."
             elif not self.wake.connected():
@@ -579,6 +588,12 @@ class CameraLink:
             self.buttons.append({"id": secrets.token_hex(4), "what": what, "until": time.time() + wait})
             self.busy = time.time()
         return True
+
+    def recorded(self) -> None:
+        """What moved has been recorded. If that is all the camera woke up for, it can sleep again. Every second counts for the battery."""
+        with self.lock:
+            if self.roused and self.busy == self.roused:
+                self.busy = min(self.busy, time.time() - SETTLE + RECORDED)
 
     def want(self, update: dict) -> bool:
         """Pass on settings that were just saved. The camera gets them now or when it is back."""
@@ -663,6 +678,9 @@ class CameraLink:
             lines.append(f"quality={'high' if self.big_picture() else 'normal'}")
             lines.append(f"lan={int(self.saved.get('lan_feed') == 'yes' or bool(self.lan_needed()))}")
             lines.append(f"pir={int(bool(self.motion()))}")
+            home = self.saved.get("direct") or self.saved.get("home")
+            if home:  # it may have changed since the files on the card were made
+                lines.append(f"home={home}")
             lines += self._sleep_orders(live, bool(up or command or control or card))
             lines.append(f"next={2 if up or live or card or self.chip else 5}")
         return ("\n".join(lines) + "\n").encode()
@@ -739,7 +757,7 @@ class CameraLink:
             self._tidy()
             build = self.info.get("build") or ""
             return {
-                "paired": self.paired(), "home": self.saved.get("home") or "", "url": self.saved.get("url") or "",
+                "paired": self.paired(), "home": self.saved.get("home") or "", "direct": self.saved.get("direct") or "", "url": self.saved.get("url") or "",
                 "install": self.saved.get("install") or "yes", "live_quality": self.saved.get("live_quality") or "normal",
                 "auto_update": self.saved.get("auto_update") or "yes", "lan_feed": self.saved.get("lan_feed") or "no",
                 "online": self.online() or self.asleep(), "last_seen": int(self.seen) or None, "via": self.via if self.seen else "",

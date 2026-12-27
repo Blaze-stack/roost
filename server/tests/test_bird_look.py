@@ -45,14 +45,18 @@ class TestLook(unittest.TestCase):
     def test_small_bird_in_a_recording(self):
         garden(self.dir / "a.mp4", True)
         still = self.dir / "a.jpg"
-        best = self.look.recording(self.dir / "a.mp4", still)[0]
+        guesses, seen = self.look.study(self.dir / "a.mp4", still)
+        best = guesses[0]
+        self.assertGreater(seen["activity"], 0.025)  # more than the quiet clip threshold
         self.assertIn(best["species"], TWINS)
         self.assertGreater(best["confidence"], 0.5)
         self.assertIn(self.look.picture(still.read_bytes())[0]["species"], TWINS)  # the bird is in the picture
 
     def test_nobody_there(self):
         garden(self.dir / "b.mp4", False)
-        self.assertTrue(all(g["confidence"] < 0.5 for g in self.look.recording(self.dir / "b.mp4")))
+        guesses, seen = self.look.study(self.dir / "b.mp4")
+        self.assertTrue(all(g["confidence"] < 0.5 for g in guesses))
+        self.assertLess(seen["activity"], 0.025)
 
     def test_rubbish(self):
         (self.dir / "c.mp4").write_bytes(b"\0\0\0\x18ftypmp42" + b"\0" * 5000)

@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS species (
 );
 """
 
+# Columns that came later. empties.py explains the first three; the others are what bird_look.py saw in the recording.
+ADDED = (("triage", "TEXT"), ("triaged", "REAL"), ("clip_removed", "REAL"), ("activity", "REAL"), ("no_bird", "REAL"))
+
 # Common feeder visitors, offered as correction suggestions. Not a classifier.
 SUGGESTED_SPECIES = [
     "Northern Cardinal",
@@ -137,6 +140,10 @@ class VisitDB:
         self._conn: sqlite3.Connection | None = None
         with self.lock, self._connect() as conn:
             conn.executescript(SCHEMA)
+            have = {r["name"] for r in conn.execute("PRAGMA table_info(visits)")}
+            for name, kind in ADDED:
+                if name not in have:
+                    conn.execute(f"ALTER TABLE visits ADD COLUMN {name} {kind}")
 
     def _open(self) -> sqlite3.Connection:
         # Sharing across threads is safe because every caller holds self.lock.
@@ -310,11 +317,14 @@ class VisitDB:
         detections: list | None,
         status: str,
         backend: str,
+        activity: float | None = None,
+        no_bird: float | None = None,
     ) -> dict | None:
         with self.lock, self._connect() as conn:
             changed = conn.execute(
                 """UPDATE visits
-                   SET species = ?, confidence = ?, detections = ?, status = ?, verified = ?, backend = ?, updated = ?
+                   SET species = ?, confidence = ?, detections = ?, status = ?, verified = ?, backend = ?, updated = ?,
+                       activity = ?, no_bird = ?, empty = 0, triage = CASE WHEN triage = 'filed' THEN NULL ELSE triage END
                    WHERE id = ? AND verified = 0""",
                 (
                     species,
@@ -324,6 +334,8 @@ class VisitDB:
                     1 if status == "verified" else 0,
                     backend or "",
                     time.time(),
+                    activity,
+                    no_bird,
                     int(visit_id),
                 ),
             ).rowcount
@@ -478,12 +490,12 @@ class VisitDB:
                    GROUP BY species""",
                 (week, today),
             ).fetchall()
-            total = conn.execute("SELECT COUNT(*) AS n FROM visits").fetchone()["n"]
+            total = conn.execute("SELECT COUNT(*) AS n FROM visits WHERE empty = 0").fetchone()["n"]
             pending = conn.execute(
                 "SELECT COUNT(*) AS n FROM visits WHERE verified = 0 AND empty = 0"
             ).fetchone()["n"]
             today_visits = conn.execute(
-                "SELECT COUNT(*) AS n FROM visits WHERE ts >= ?", (today,)
+                "SELECT COUNT(*) AS n FROM visits WHERE ts >= ? AND empty = 0", (today,)
             ).fetchone()["n"]
 
         def leaderboard(period: str) -> list[dict]:

@@ -45,6 +45,7 @@ static void sc(void){uint32_t n=R[2]-4000,a=R[4],b=R[5],c=R[6],d=R[7];long r=-1;
  case 85:{const char*q=getenv("ROOT");char t[600];r=readlink(path(a),t,sizeof t);if(r>0){int k=strlen(q);if(!strncmp(t,q,k)){memmove(t,t+k,r-=k);}if(r>(long)c)r=c;memcpy(P(b),t,r);}break;}
  case 117:{if(a!=21||c!=010000||rd4(R[29]+16))abort();r=(long)shmat(b,P(0x50000000),SHM_RDONLY|SHM_REMAP);if(r!=-1){uint32_t v=0x50000000;memcpy(P(d),&v,4);r=0;}break;}
  case 179:{struct msghdr m;memset(&m,0,sizeof m);struct iovec v={P(rd4(rd4(b+8))),rd4(rd4(b+8)+4)};char z[64]={0};uint32_t q=rd4(b+16);m.msg_iov=&v;m.msg_iovlen=1;m.msg_control=z;m.msg_controllen=CMSG_SPACE(4);struct cmsghdr*h=(void*)z;h->cmsg_len=CMSG_LEN(4);if(rd4(q)!=16||rd4(q+4)!=0xffff||rd4(q+8)!=1||rd4(b+20)!=16)abort();h->cmsg_level=SOL_SOCKET;h->cmsg_type=SCM_RIGHTS;memcpy(CMSG_DATA(h),P(q+12),4);r=sendmsg(a,&m,MSG_NOSIGNAL);break;}
+ case 218: if(a&4095||b&4095||c!=4)abort();memset(P(a),0,b);r=0;break;
  case 325: if(b!=0x80)abort();r=eventfd(a,EFD_NONBLOCK);break;
  case 78:{struct timeval t;r=gettimeofday(&t,0);uint32_t x[2]={t.tv_sec+skew,t.tv_usec};memcpy(P(a),x,8);break;}
  case 79:{struct timeval t;gettimeofday(&t,0);skew=(long)rd4(a)-t.tv_sec;fprintf(stderr,"SETTIME %u skew now %ld\n",rd4(a),skew);r=0;break;}

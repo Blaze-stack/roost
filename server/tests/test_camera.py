@@ -200,6 +200,10 @@ class TestCalls(Base):
         self.assertEqual(self.call("clip", b"not a movie at all")[0], 400)
         files = list((Path(self.tmp.name) / "clips").glob("*.mp4"))
         self.assertEqual([f.read_bytes() for f in files], [clip])
+        self.call("poll", json.dumps({"agent": "3.5", "wake": 0, "started": True}).encode())
+        self.state.camera.busy = self.state.camera.roused = time.time() - 9
+        self.assertEqual(self.call(time.strftime("clip/%Y-%m-%dT%H-%M-%S+00-00.mp4", time.gmtime(time.time() - 9)), clip + b"\0")[0], 200)
+        self.assertGreater(time.time() - self.state.camera.busy, 35)  # it can sleep soon
 
     def test_odd_reports_do_no_harm(self):
         for body in (b"", b"[]", b"\xff", b"nope"):

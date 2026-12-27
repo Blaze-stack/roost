@@ -357,6 +357,35 @@ class TestSleep(WakeBase):
         self.assertIn(f"chip={camera.HOME_WAYS[0]}\n".encode(), self.cam.orders(False))
         self.assertFalse(self.cam.alone())
 
+    def test_it_sleeps_soon_after_its_recording_has_arrived(self):
+        def seconds():
+            return camera.SETTLE - (time.time() - self.cam.busy)
+        self.rest(started=True, wake=0)
+        self.assertGreater(seconds(), 40)
+        self.cam.recorded()
+        self.assertAlmostEqual(seconds(), camera.RECORDED, delta=2)
+        self.rest(started=True, wake=0)
+        self.cam.press("light 1")  # somebody is using it
+        self.cam.recorded()
+        self.assertGreater(seconds(), 40)
+        self.rest(started=True, wake=5)  # a button on the camera
+        self.cam.recorded()
+        self.assertGreater(seconds(), 40)
+
+    def test_coming_home_after_giving_up_starts_over(self):
+        self.cam.called({**self.READY, "can_rest": False}, True, False)
+        self.cam.orders(False)
+        for _ in camera.WEB_WAYS:
+            self.cam.chip = (self.cam.chip[0], time.time() - 60)
+            self.cam.called({**self.READY, "can_rest": False}, True, False)
+            self.cam.orders(False)
+            if self.cam.chip_given_up:
+                break
+        self.assertTrue(self.cam.chip_given_up)
+        self.assertNotIn(b"chip=", self.cam.orders(False))
+        self.cam.called({**self.READY, "can_rest": False}, False, False)
+        self.assertIn(f"chip={camera.HOME_WAYS[0]}\n".encode(), self.cam.orders(False))
+
     def test_an_older_agent_away_is_not_asked_to_sleep_alone(self):
         self.rest(can_rest=False)
         self.settle()
@@ -370,6 +399,16 @@ class TestSleep(WakeBase):
         self.cam.setup({"lan_feed": "no"})
         self.state.live.update({"url": "rtsp://192.168.7.5/MainStream", "enabled": True})  # Roost fetches it itself
         self.assertEqual(self.report()["lan"], "1")
+
+    def test_a_new_address_reaches_the_camera(self):
+        home = self.cam.saved["home"]
+        self.assertEqual(self.report()["home"], home)
+        self.cam.setup({"direct": "192.168.7.9"})
+        self.assertEqual((self.report()["home"], self.cam.describe()["direct"], self.cam.describe()["home"]), ("192.168.7.9:8787", "192.168.7.9:8787", home))
+        self.assertIn(f"server={home.split(':')[0]}", self.cam.conf("x", home, "").replace("\r", ""))
+        self.assertRaises(ValueError, self.cam.setup, {"direct": "roost.example.com"})
+        self.cam.setup({"direct": ""})
+        self.assertEqual(self.report()["home"], home)
 
     def test_the_motion_sensor_follows_its_switch(self):
         self.assertEqual(self.report()["pir"], "1")

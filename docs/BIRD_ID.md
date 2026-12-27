@@ -27,6 +27,27 @@ A snapshot and a clip that arrive within `bird_visit_window` seconds (default 12
 for the same camera are attached to the same visit when the earlier visit is
 still missing that media.
 
+## Empty visits
+
+Most of what wakes a feeder camera is wind, light, or a bird that has just left. Those visits are hidden from
+**By Day**, the Gallery, the Library, the Home screen and all counts. The rules and settings follow those of
+[un-subscribird](https://github.com/jbuck2005/unsubscribird) (MIT), so they mean the same here.
+
+- **Filed Empty.** A visit nobody has looked at yet skips **Review > To review** when it is surely empty: nothing
+  was recorded within ten minutes, or the classifier's best guess is below 40% and either no moving part covers
+  more than the *quiet clip threshold* of the picture, or the classifier is 90% sure that no part of it shows a
+  bird. Everything else waits in **To review**.
+- **Samples.** Each day a few of yesterday's filed visits come back to **To review**, spread over the day.
+- **Deleting.** The clip of a visit that was marked Empty or Person, or filed as Empty, is deleted a number of days
+  after the visit, at the earliest one day after it was marked, and at most 150 in 24 hours. The picture and the
+  entry stay. Clips of birds are never deleted.
+- **Person** marks somebody at the feeder. It is treated like an Empty visit.
+
+**Birds > Settings** has these, with their defaults: delete Empty clips after 14 days (0 keeps them), file sure
+Empty visits (on), Empty visits to review per day (2), quiet clip threshold (0.025). They are kept in
+`birds_settings.json` in the data directory. `GET`/`PUT /api/birds/settings` reads and changes them; changing
+them takes the admin role. The rules are in `server/empties.py`.
+
 ## Classifier backends
 
 `bird_backend: auto` selects the first backend that is both configured and
