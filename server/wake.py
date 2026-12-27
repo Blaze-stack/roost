@@ -13,6 +13,7 @@ Nothing secret goes over this connection and nothing but "wake up" can be done w
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import hmac
 import json
@@ -28,6 +29,14 @@ from pathlib import Path
 PATH = "/roost-wake"
 SILENCE = 200  # seconds without a word before the connection counts as dead (the chip speaks every 60)
 MAX_FRAME = 64 * 1024
+LIKED = 10  # seconds a connection has to last for the answer to count as the right one
+PATIENCE = 8  # how many short connections in a row it takes to doubt an answer that has worked
+
+LOG: collections.deque = collections.deque(maxlen=160)  # what the chip did lately, for /api/camera/wake-log
+
+
+def note(what: str) -> None:
+    LOG.append({"at": round(time.time(), 1), "what": what})
 
 
 def _answers(method: str, stamp: int, uid: str) -> list[dict]:
@@ -49,9 +58,11 @@ class WakeLink:
         self.lock = threading.Lock()
         self.sock = None
         self.uid = ""
-        self.status = ""
+        self.status, self.told = "", 0.0  # what the chip said about the camera last, and when
         self.since = self.heard = 0.0
         self.shape = 0
+        self.good = None  # the shape that has worked
+        self.short = 0  # connections in a row that ended right away
         self.secure = False
         self.last = ""  # what went wrong last, for the connection page
         self.changed = lambda: None
@@ -59,7 +70,20 @@ class WakeLink:
     # ---- the connection ------------------------------------------------------
 
     def connected(self) -> bool:
+        if self.sock is not None and time.monotonic() - self.since > LIKED:
+            self.good, self.short = self.shape, 0
         return self.sock is not None and time.monotonic() - self.heard < SILENCE
+
+    def _hung_up(self, lasted: float) -> None:
+        """Called with the lock held. The chip also hangs up when the camera goes to sleep or starts, so an answer that
+        has worked is not given up for that."""
+        if lasted >= LIKED:
+            self.good, self.short = self.shape, 0
+            return
+        self.short += 1
+        self.last = "the camera's Wi-Fi chip connected but hung up"
+        if self.good is None or self.short >= PATIENCE:
+            self.good, self.short, self.shape = None, 0, (self.shape + 1) % 5
 
     def serve(self, handler) -> None:
         serve(handler, [self])
@@ -126,6 +150,7 @@ class WakeLink:
             return False
         stamp = int(time.time() * 1000)
         try:
+            note(f"Roost says WAKE_UP (try {attempt + 1})")
             self._send(sock, {"method": "WAKE_UP", "id": self.uid, "messageId": f"wake{stamp}", "timestamp": stamp})
             if attempt % 4 == 2:
                 self._send(sock, {"messageType": "SDP_OFFER", "method": "SDP_OFFER", "id": self.uid, "sessionId": f"roost{stamp}",
@@ -174,6 +199,8 @@ def serve(handler, links: list[WakeLink]) -> None:
             if not isinstance(data, dict):
                 continue
             method = str(data.get("method") or "")
+            if link:
+                note(f"chip says {method[:40]} {str(data.get('status') or '')[:20]}".strip())
             if method == "AUTH":
                 said = str(data.get("accessToken") or "").encode()
                 link = next((k for k in links if k.token() and hmac.compare_digest(said, k.token().encode())), None)
@@ -189,6 +216,7 @@ def serve(handler, links: list[WakeLink]) -> None:
                     link.since = link.heard = time.monotonic()
                     link.status = str(data.get("status") or "")[:20]
                     link.secure, link.last = isinstance(sock, ssl.SSLSocket), ""
+                note(f"chip connected {'encrypted' if link.secure else 'plain'}, status {link.status!r}, answer {link.shape}{', instead of the one before' if old else ''}")
                 if old is not None and old is not sock:
                     link._drop(old)
                 sock.settimeout(SILENCE)
@@ -196,7 +224,7 @@ def serve(handler, links: list[WakeLink]) -> None:
             elif not link:
                 break
             elif method == "STATUS_CHANGE":
-                link.status = str(data.get("status") or "")[:20]
+                link.status, link.told = str(data.get("status") or "")[:20], time.time()
                 link._send(sock, _answers("STATUS_CHANGE_RESPONSE", now(), link.uid)[link.shape])
             elif data.get("reply") not in (None, 0, "0", False):
                 link._send(sock, _answers(method + "_RESPONSE", now(), link.uid)[link.shape])
@@ -207,9 +235,8 @@ def serve(handler, links: list[WakeLink]) -> None:
             with link.lock:
                 if link.sock is sock:
                     link.sock = None
-                    if time.monotonic() - answered < 10:  # it did not like the answer
-                        link.shape = (link.shape + 1) % 5
-                        link.last = "the camera's Wi-Fi chip connected but hung up"
+                    link._hung_up(time.monotonic() - answered)
+                    note(f"chip hung up after {time.monotonic() - answered:.1f} s")
             link.changed()
         WakeLink._drop(sock)
 

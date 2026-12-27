@@ -203,9 +203,17 @@ class BirdIdentifier:
     def looks_at_recordings(self) -> bool:
         return self.active_backend() == "roost"
 
-    def identify_recording(self, path: Path, still: Path) -> dict:
+    def identify_recording(self, path: Path, still: Path | None, known: set | None = None) -> dict:
         """Look at a whole recording, and save the frame that shows the visitor best."""
-        return self._look(lambda: self._own.study(path, still))
+        return self._look(lambda: self._own.study(path, still, known))
+
+    def sight(self, path: Path):
+        """What the network sees in a recording, for learning from it. None when it cannot be looked at."""
+        try:
+            return self._own.sight(path)
+        except Exception as exc:
+            print(f"roost: learning from {path.name}: {exc!r}", flush=True)
+            return None
 
     def _look(self, look) -> dict:
         try:

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import importlib.util
 import json
 import socket
 import struct
@@ -142,9 +143,9 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(body["status"]["charging"], True)
         kinds = [e["event"] for e in body["events"]]
         self.assertIn("pir", kinds)
-        # A new visit also logs a bird_visit alert for the notifications drawer.
+        # A new visit is logged too. The alert comes when the bird has its name, unless there is no classifier.
         self.assertEqual(kinds[-1], "bird_visit")
-        self.assertEqual(body["events"][-1]["alert"], "birds")
+        self.assertEqual(body["events"][-1]["alert"], None if Path(server.__file__).with_name("models").joinpath("birds.tflite").is_file() and importlib.util.find_spec("numpy") else "birds")
 
     def test_snapshot_upload_and_fetch(self):
         jpeg = b"\xff\xd8\xff\xd9"

@@ -77,14 +77,21 @@ SETTINGS = (
     Setting("quiet_activity", "Empty visits", "Quiet clip threshold",
             "A clip counts as quiet when no moving part covers more of the picture than this. 0.025 is about the size of a small bird "
             "at the feeder. Higher files more visits as Empty.", "float", 0.025, 0, 1),
+    Setting("recap_on", "Films", "Daily recap", "A short video of the day's best moments, every evening. It shows up under By Day.", "bool", True),
+    Setting("recap_hour", "Films", "Make it at", "Only on days with at least three visits.", "choice", "19",
+            choices=tuple((str(h), f"{h - 12} PM") for h in range(16, 23))),
+    Setting("recap_clips", "Films", "Moments in a recap", "Every kind of bird comes first, then the best of the rest.", "int", 8, 2, 20),
+    Setting("recap_days", "Films", "Delete recaps after", "0 = keep forever.", "int", 90, 0, 3650, "days"),
+    Setting("timelapse_hour", "Films", "Timelapse picture at", "For timelapses with one picture a day: the hour it should be from.", "int", 12, 0, 23, "h"),
 )
 BY_KEY = {s.key: s for s in SETTINGS}
 
 
 class Empties:
-    def __init__(self, db, data_dir, classify=None):
+    def __init__(self, db, data_dir, classify=None, company=None):
         self.db, self.data = db, Path(data_dir)
         self.classify = classify  # looks at a visit's recording again
+        self.company = company  # looks for more birds in it
         self.path = self.data / "birds_settings.json"
         self.lock = threading.Lock()
         self.stopping = threading.Event()
@@ -217,6 +224,16 @@ class Empties:
                 return
             self.classify(i)
 
+    def look_for_company(self) -> None:
+        """Visits from before Roost looked for more than one bird. In no hurry, so that the server stays quick."""
+        with self.db.lock, self.db._connect() as conn:
+            ids = [r["id"] for r in conn.execute("""SELECT id FROM visits WHERE empty = 0 AND also IS NULL AND COALESCE(species, '') != ''
+                                                    AND clip_path IS NOT NULL AND backend = 'roost' ORDER BY ts DESC LIMIT 1000""")]
+        for i in ids:
+            if self.stopping.wait(1):
+                return
+            self.company(i)
+
     def tick(self, now: float | None = None) -> None:
         now = now or time.time()
         if self.values["empty_auto_file"]:
@@ -228,12 +245,20 @@ class Empties:
             self.clean(now)
 
     def start(self) -> None:
+        def older():
+            try:
+                self.look_for_company()
+            except Exception as exc:
+                print(f"roost: looking for more birds failed: {exc!r}", flush=True)
+
         def loop():
             if self.classify:
                 try:
                     self.look_again()
                 except Exception as exc:
                     print(f"roost: looking at older visits failed: {exc!r}", flush=True)
+            if self.company:
+                threading.Thread(target=older, daemon=True, name="roost-company").start()
             while not self.stopping.wait(5):
                 try:
                     self.tick()

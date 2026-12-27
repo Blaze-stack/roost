@@ -59,7 +59,7 @@ class TestFiling(EmptiesBase):
         self.assertEqual(set(self.queue("filed")), {quiet, sure, nothing})
         self.assertEqual(set(self.queue()), {windy, idea, bird, fresh, unseen})
         counts = decode(self.call("GET", "/api/birds/review"))["counts"]
-        self.assertEqual(counts, {"review": 5, "filed": 3, "empty": 0, "labelled": 0})
+        self.assertEqual(counts, {"review": 5, "imported": 0, "filed": 3, "empty": 0, "labelled": 0})
         self.assertEqual(self.db.summary()["pending_review"], 5)
 
     def test_hidden_from_the_birds(self):

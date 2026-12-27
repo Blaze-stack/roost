@@ -103,6 +103,11 @@ class BirdNet:
 
     def scores(self, images: np.ndarray) -> np.ndarray:
         """images: N x 224 x 224 x 3, RGB, 0-255. Returns N x 965 probabilities."""
+        return self.look(images)[0]
+
+    def look(self, images: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The probabilities, and what the network saw before it put a name to it: N x 1280 numbers."""
+        saw = None
         scale, zero = self.input
         have = {self.first: (images.astype(np.float32) - zero) * scale}
         with self.lock:
@@ -111,7 +116,7 @@ class BirdNet:
                 if kind == ADD:
                     y = x + have[ins[1]]
                 elif kind == POOL:
-                    y = x.mean((1, 2), keepdims=True)
+                    y = saw = x.mean((1, 2), keepdims=True)
                 elif kind == DENSE:
                     y = x.reshape(len(x), -1) @ more["w"].T + more["b"]
                 elif kind == SOFTMAX:
@@ -138,4 +143,4 @@ class BirdNet:
                     y += more["b"]
                 # The limits of the 8-bit numbers are part of the network: they are its activation functions.
                 have[out] = (np.clip(np.rint(y / scale + zero), 0, 255) - zero) * scale
-        return have[self.last]
+        return have[self.last], saw.reshape(len(images), -1)

@@ -13,6 +13,7 @@ Configuration: environment variables override config.yaml.
 from __future__ import annotations
 
 import base64
+import collections
 import gzip
 import hashlib
 import hmac
@@ -29,10 +30,19 @@ import threading
 import time
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from native_features import FEATURE_CATALOG, merge_settings
+from alerts import Alerts
+from animals import Animals, is_animal
+from garden import Garden
+from updates import STAYED_UP, Updates
+from public_page import PublicPage
+from movies import Movies, parse_day
+from power import Power, sun
+from importer import Importer, when
 from db import VisitDB
 from live import CAMERA, mask_url
 from camera import BadSignature, WrongClock
@@ -43,7 +53,7 @@ import wake
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
 from empties import Empties
-from birds_api import BirdsRouter, required_role as birds_required_role
+from birds_api import BirdsRouter, _atomic_write_json as write_json, required_role as birds_required_role
 from ha_api import SERVER_VERSION, HomeAssistantBridge
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -206,9 +216,11 @@ def mqtt_str(s: str) -> bytes:
 
 
 # What the camera's Wi-Fi chip says about why it switched the camera on.
+CAMERA_GONE = 1800  # seconds without a word before a camera counts as gone
 START_REASONS = {0: "motion", 1: "Connect", 2: "its reset button", 3: "its bell button", 4: "a tamper alarm", 5: "charger plugged in", 6: "its timer",
                  7: "low battery", 8: "switched on", 9: "it had stopped responding", 10: "its software crashed", 11: "Wi-Fi trouble",
-                 12: "its Wi-Fi chip started over", 14: "motion", 15: "Wi-Fi trouble", 16: "charged enough", 17: "a firmware update", 18: "it restarted itself", 24: "it restarted without a reason"}
+                 12: "its Wi-Fi chip started over", 14: "motion", 15: "Wi-Fi trouble", 16: "charged enough", 17: "a firmware update", 18: "it restarted itself",
+                 23: "Roost woke it", 24: "it restarted without a reason"}
 
 
 def has_index(mp4: bytes) -> bool:
@@ -309,6 +321,7 @@ DISCOVERY_ENTITIES = [
     ("sensor", "charging_mode", {"name": "Charging mode"}),
     ("binary_sensor", "solar", {"name": "Solar charging"}),
     ("sensor", "solar_state", {"name": "Solar state"}),
+    ("sensor", "solar_voltage", {"name": "Solar voltage", "device_class": "voltage", "unit_of_measurement": "V"}),
     ("sensor", "sd_free", {"unit_of_measurement": "MB", "name": "SD free"}),
     ("sensor", "sd_used", {"unit_of_measurement": "MB", "name": "SD used"}),
     ("binary_sensor", "charge_auto_power_on", {"name": "Auto power on at charge threshold"}),
@@ -341,15 +354,26 @@ class State:
         self.here = threading.local()  # which camera the request in this thread is about
         self.units = Units(self)
         self.recordings_lock = threading.Lock()
+        self.small_lock = threading.BoundedSemaphore(2)
         self.classify_lock = threading.Lock()
         self.ota = ota.OtaHub(self)
         self.mqtt = MqttPublisher(cfg)
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
         self.db = VisitDB(self.data / "roost.sqlite3", str(cfg.get("timezone") or "UTC"))
         self.birds = BirdIdentifier(cfg)
-        self.empties = Empties(self.db, self.data, self.classify_visit)
+        self.empties = Empties(self.db, self.data, self.classify_visit, self.study_company)
         self.birds_api = BirdsRouter(self.db, self.birds, cfg, data_dir=self.data, empties=self.empties)
         self.ha = HomeAssistantBridge(self, self.db, cfg, self.data)
+        self.alerts = Alerts(self.data, self.db, self.web_address, self.camera_label)
+        self.importer = Importer(self)
+        self.power = Power(self)
+        self.movies = Movies(self)
+        self.garden = Garden(self)
+        self.animals = Animals(self)
+        self.updates = Updates(self, SERVER_VERSION)
+        self.public = PublicPage(self)
+        self.told: collections.deque = collections.deque(maxlen=500)  # visits that had their alert
+        self.gone: set[str] = set()  # cameras that have not called for a long time
         self.shadow = None
         self.ha_commands = None
         self.shares_path = self.data / "shares.json"
@@ -369,6 +393,54 @@ class State:
         self.sessions_path = self.data / "sessions.json"
         self.sessions: dict[str, dict] = self._load_sessions()
         self._latest_snapshot: dict[str, tuple[int, Path | None]] = {}
+
+    # ---- alerts ----------------------------------------------------------------
+
+    def web_address(self) -> str:
+        """Where Roost can be opened from anywhere, if there is such an address."""
+        remote = self.remote if self.remote.get("enabled") else {}
+        return str(remote.get("url") or self.units.all[MAIN].link.saved.get("url") or "")
+
+    def camera_label(self, key: str) -> str:
+        unit = next((u for u in self.units.all.values() if u.key == key), None)
+        return self.units.name(unit) if unit else "the feeder"
+
+    def camera_there(self, now: float) -> bool:
+        """Whether a camera has been in touch the whole day, so that no visits means no birds."""
+        return any(u.link.paired() and (u.link.online() or u.link.asleep()) for u in list(self.units.all.values())) and not self.gone
+
+    def watch_cameras(self) -> None:
+        """Once a minute: say when a camera has gone, and when it is back."""
+        for unit in list(self.units.all.values()):
+            link = unit.link
+            if not link.paired() or not link.seen:
+                continue
+            there = link.online() or link.asleep()
+            quiet = time.time() - link.seen
+            if there == (unit.id in self.gone) and (there or quiet > CAMERA_GONE):
+                (self.gone.discard if there else self.gone.add)(unit.id)
+                name, now = self.units.name(unit), datetime.fromtimestamp(link.seen, self.db.tz).strftime("%H:%M")
+                self.alerts.send("camera", {"title": f"{name} is back" if there else f"{name} is gone",
+                                            "message": "" if there else f"It last called at {now}. Its battery may be empty, or it lost the Wi-Fi.", "camera": unit.key, "online": there})
+
+    def watch(self) -> None:
+        def loop(name, every, what):
+            while True:
+                time.sleep(every)
+                try:
+                    what()
+                except Exception as exc:
+                    print(f"roost: {name} failed: {exc!r}", flush=True)
+        threading.Thread(target=self.shrink_all, daemon=True, name="roost-small").start()
+        for job in (("watching the cameras", 60, self.watch_cameras), ("the evening's recap", 300, self.movies.tick), ("the weather", 600, self.garden.tick), ("learning from confirmed visits", 120, self.learn), ("checking for an update", 900, self.updates.tick)):
+            threading.Thread(target=loop, args=job, daemon=True, name="roost-watch").start()
+        proven = threading.Timer(STAYED_UP, self.updates.started)
+        proven.daemon = True
+        proven.start()
+
+    def in_use(self) -> bool:
+        """Whether a restart would be in somebody's way."""
+        return bool(self.importer.todo) or any(u.live.seen_by_people() for u in list(self.units.all.values()))
 
     # ---- cameras ---------------------------------------------------------------
     # Everything below works on "the camera of this request", or the first one.
@@ -448,6 +520,7 @@ class State:
             "charging_mode": st.get("charging_mode"),
             "solar": None if st.get("solar") is None else ("ON" if st.get("solar") in (True, 1, "1", "on", "ON") else "OFF"),
             "solar_state": st.get("solar_state"),
+            "solar_voltage": st.get("solar_voltage"),
             "sd_free": st.get("sd_free"),
             "sd_used": st.get("sd_used"),
             "rssi": st.get("rssi"),
@@ -499,20 +572,28 @@ class State:
             if "card_mb" in report:
                 total, free = report["card_mb"], report.get("card_free_mb", 0)
                 unit.status.update(sd_total=total, sd_free=free, sd_used=max(0, total - free))  # in MB
+            if -110 < report.get("rssi", 0) < 0:
+                unit.status["rssi"] = report["rssi"]
+            if "charge_mv" in report:
+                state = sun(report["charge_mv"], report.get("charging"))
+                unit.status.update(solar_voltage=round(report["charge_mv"] / 1000, 2), solar_state=state, solar=state == "charging")
             low = None
             if 0 < report.get("battery", 0) <= 100:
                 unit.status["battery"] = report["battery"]
                 low = self._low_battery_transition(report["battery"], "status") if unit.main else None
             if unit.status["motion"] and time.time() - unit.moved > MOTION_SHOWN:
                 unit.status["motion"] = False
+        self.power.note(unit, report)
         if low:
             self.ha_notify("event", low)
+            self.alerts.send("battery", {"message": f"{self.units.name(unit)} is at {low['battery']}%.", "battery": low["battery"], "camera": unit.key})
         moves, unit.moves = unit.moves, report.get("moves", 0)
         if report.get("started"):
             if report.get("wake") == 0:
                 self.motion(unit, woke=True, report=report)
             else:
-                self.record_event({"event": "camera_started", "source": "camera", "why": START_REASONS.get(report.get("wake"), "unknown"),
+                new = (unit.link.last_update or {}).get("result") == "finished" and time.time() - unit.link.last_update["ended"] < 180
+                self.record_event({"event": "camera_started", "source": "camera", "why": "its software was updated" if new else START_REASONS.get(report.get("wake"), "unknown"),
                                    **({"before": report["before"]} if report.get("before") else {}),
                                    **({"millivolts": report["millivolts"]} if "millivolts" in report else {})})
         elif "moves" in report and report["moves"] > moves:
@@ -527,7 +608,7 @@ class State:
     def motion(self, unit: Unit, woke: bool, report: dict) -> None:
         """The camera's motion sensor saw something."""
         now = time.time()
-        if not woke and (not unit.settings["pir"].get("pirSensor", True) or now - unit.moved < unit.seconds("pir", "pirCooldown", 60)):
+        if not woke and (not unit.settings["pir"].get("pirSensor", True) or now - unit.moved < self.power.pause(unit)):
             return
         unit.moved = now
         self.record_event({"event": "pir_wake" if woke else "motion", "source": "camera"})
@@ -592,7 +673,7 @@ class State:
         kind = str(event.get("event") or event.get("type") or "status")
         unit = self.unit
         event.setdefault("cam", unit.id)
-        event["alert"] = _alert_category(kind)
+        event.setdefault("alert", _alert_category(kind))
         low_battery_event = None
         with self.lock:
             self.events.append(event)
@@ -646,6 +727,8 @@ class State:
         if unit.main:
             self.publish_state()
         self.ha_notify("event", event)
+        if kind in ("pir", "motion", "pir_wake"):
+            self.alerts.send("motion", {"message": f"At {self.units.name(unit)}", "camera": unit.key})
         return snapshot
 
 
@@ -664,6 +747,33 @@ class State:
         if target.is_file():
             return target.read_bytes()
         return None
+
+    def small(self, name: str) -> Path | None:
+        """A small copy of a picture, for lists. Made the first time somebody wants it."""
+        big, to = self.data / "snapshots" / name, self.data / "small" / name
+        if "/" in name or name.startswith(".") or not name.endswith(".jpg") or not big.is_file():
+            return None
+        try:
+            if to.is_file() and to.stat().st_mtime >= big.stat().st_mtime:
+                return to
+            with self.small_lock:
+                if not to.is_file() or to.stat().st_mtime < big.stat().st_mtime:
+                    to.parent.mkdir(exist_ok=True)
+                    tmp = to.with_name(f".{threading.get_ident()}-{name}")
+                    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(big), "-vf", "scale='min(560,iw)':-2:flags=area", "-q:v", "4", str(tmp)],
+                                   check=True, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    os.replace(tmp, to)
+            return to
+        except (OSError, subprocess.SubprocessError):
+            return big
+
+    def shrink_all(self) -> None:
+        """Make the small copies that are missing, the latest first, without getting in anybody's way."""
+        have = {p.name for p in (self.data / "small").glob("*.jpg")}
+        for big in sorted((self.data / "snapshots").glob("*.jpg"), reverse=True)[:3000]:
+            if big.name not in have and not big.name.startswith("."):
+                self.small(big.name)
+                time.sleep(0.2)
 
     def _frame_from_clip(self, clip: Path, still: Path) -> None:
         """A picture from about a third into the recording, when the visitor has arrived."""
@@ -692,7 +802,7 @@ class State:
             still = self.data / "snapshots" / (clip.stem + ".jpg")
             tmp = self.data / f"still-{int(visit_id)}.jpg"
             if self.birds.looks_at_recordings():
-                result = self.birds.identify_recording(clip, tmp)
+                result = self.birds.identify_recording(clip, tmp, self.db.regulars())
             if not visit.get("snapshot_path"):
                 if not tmp.is_file():
                     self._frame_from_clip(clip, tmp)
@@ -701,10 +811,17 @@ class State:
                     os.utime(tmp, (taken, taken))
                     os.replace(tmp, still)
                     visit = self.db.attach_media(visit_id, snapshot_path=self._media_rel("snapshots", still.name)) or visit
+                    self.small(still.name)
             tmp.unlink(missing_ok=True)
         if result is None:
             result = self.birds.identify(self._read_media(visit.get("snapshot_path")))
+        sight = result.pop("sight", None)
         result = self.birds_api.apply_thresholds(result)
+        if sight is not None:
+            result = self.animals.recognize(sight, result)
+            self.animals.keep(visit_id, sight)
+        if visit.get("source") == "import" and self.importer.check and result.get("status") == "verified":
+            result = {**result, "status": "identified"}  # somebody wants to see every label
         updated = self.db.set_identification(
             visit_id,
             species=result.get("species"),
@@ -714,12 +831,72 @@ class State:
             backend=result.get("backend") or "pending",
             activity=result.get("activity"),
             no_bird=result.get("no_bird"),
+            count=result.get("count"),
+            also=result.get("also"),
+            shot=result.get("shot"),
         )
         if updated and updated.get("species"):
             self.ha_notify("visit", updated)
+            if visit_id not in self.told:
+                self.told.append(visit_id)
+                if is_animal(updated["species"]):
+                    self.animal_seen(updated)
+                    return updated
+                if time.time() - float(updated["ts"]) > 6 * 3600:
+                    return updated  # an old recording is no news
+                worth = self.alerts.bird(updated)
+                self.record_event({"event": "bird_seen", "visit_id": visit_id, "species": updated["species"],
+                                   "also": [b["species"] for b in updated["also"]], "alert": "birds" if worth else None})
         else:
             self.ha_notify("state")
         return updated
+
+    def animal_seen(self, visit: dict) -> None:
+        if time.time() - float(visit["ts"]) > 6 * 3600:
+            return
+        did = self.animals.seen(visit)
+        self.record_event({"event": "animal_seen", "visit_id": visit["id"], "species": visit["species"], "did": did, "alert": "birds"})
+        self.alerts.send("squirrel", self.alerts._about(visit, f"{visit['species']} at the feeder!"))
+
+    def learn(self) -> None:
+        """Learn from what was confirmed before Roost could, then name what came in without a name. One at a time, with pauses."""
+        if not self.birds.looks_at_recordings():
+            return
+        for visit_id in self.animals.to_study():
+            clip = self.data / str((self.db.get(visit_id) or {}).get("clip_path") or "-")
+            with self.classify_lock:
+                sight = self.birds.sight(clip) if clip.is_file() else None
+            self.animals.forget(visit_id) if sight is None else self.animals.keep(visit_id, sight)
+            time.sleep(0.5)
+        if self.importer.todo:
+            return  # that names what it brings in
+        with self.db.lock, self.db._connect() as conn:
+            nameless = [r["id"] for r in conn.execute("""SELECT id FROM visits WHERE verified = 0 AND empty = 0 AND COALESCE(species, '') = '' AND COALESCE(backend, '') = ''
+                                                         AND clip_path IS NOT NULL AND ts < ? ORDER BY ts DESC LIMIT 2000""", (time.time() - 600,))]
+        for visit_id in nameless:
+            self.classify_visit(visit_id)
+            time.sleep(0.5)
+
+    def study_company(self, visit_id: int) -> None:
+        """Look for more birds in a visit from before Roost did that. Its name stays."""
+        visit = self.db.get(visit_id)
+        clip = self.data / str((visit or {}).get("clip_path") or "-")
+        if not visit or not clip.is_file() or not self.birds.looks_at_recordings():
+            return
+        with self.classify_lock:
+            result = self.birds.identify_recording(clip, None, self.db.regulars())
+        if result.get("sight") is not None:
+            self.animals.keep(visit_id, result["sight"])
+        self.db.set_company(visit_id, result.get("count") or 1, result.get("also") or [], result.get("shot"))
+
+    def playable(self, path: Path) -> bool:
+        """Whether there is a picture in a recording, so that it was not cut off."""
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+                                 capture_output=True, timeout=60, stdin=subprocess.DEVNULL).stdout
+        except (OSError, subprocess.SubprocessError):
+            return True  # without ffprobe there is no telling
+        return b"video" in out
 
     def queue_classify(self, visit_id: int) -> None:
         threading.Thread(target=self.classify_visit, args=(visit_id,), daemon=True).start()
@@ -733,6 +910,7 @@ class State:
         camera: str | None = None,
         classify: bool = True,
         at: float | None = None,
+        quiet: bool = False,
     ) -> dict:
         camera = camera or self.unit.key
         window = float(self.cfg.get("bird_visit_window") or 120)
@@ -761,10 +939,12 @@ class State:
         if classify and visit and (visit.get("snapshot_path") or visit.get("clip_path")) and not (visit.get("verified") and visit.get("snapshot_path")):
             if created or snap_rel or clip_rel:
                 self.queue_classify(visit["id"])
-        if created and visit:
+        if created and visit and not quiet:
             self.ha_notify("visit", visit)
-            self.record_event({"event": "bird_visit", "visit_id": visit.get("id"),
-                               "species": visit.get("species"), "source": source})
+            event = {"event": "bird_visit", "visit_id": visit.get("id"), "species": visit.get("species"), "source": source}
+            if self.birds.looks_at_recordings():
+                event["alert"] = None  # once it is clear who it was; see _classify_visit
+            self.record_event(event)
         return visit
 
     def ha_notify(self, kind: str, payload: dict | None = None) -> None:
@@ -1463,6 +1643,56 @@ class HaCommandListener(threading.Thread):
 STATE: State | None = None
 
 
+def _save_alerts(state: State, query: dict, data: dict) -> dict:
+    state.alerts.save(data, write_json)
+    return state.alerts.describe()
+
+
+def _make_recap(state: State, query: dict, data: dict) -> dict:
+    day = parse_day(data.get("date"))
+    if not state.movies.pick(day, 1):
+        raise ValueError("there are no recordings of birds from that day")
+    state.movies.start(f"recap {day}", lambda: state.movies.make_recap(day))
+    return state.movies.describe_recap(day)
+
+
+def _import_card(state: State, query: dict, data: dict) -> dict:
+    days = data.get("days")
+    if days is not None and (type(days) is not int or not 1 <= days <= 3650):
+        raise ValueError("days must be a number from 1 to 3650")
+    return state.importer.start_card(state.unit, days, data.get("check", True) is True)
+
+
+# (method, path) -> (who may, what answers it). See Handler._extras.
+EXTRAS = {
+    ("GET", "/api/alerts"): ("admin", lambda state, query, data: state.alerts.describe()),
+    ("POST", "/api/alerts"): ("admin", _save_alerts),
+    ("GET", "/api/recap"): ("viewer", lambda state, query, data: state.movies.describe_recap(parse_day(query.get("date")))),
+    ("POST", "/api/recap"): ("operator", _make_recap),
+    ("GET", "/api/timelapse"): ("viewer", lambda state, query, data: state.movies.describe_lapses()),
+    ("POST", "/api/timelapse"): ("operator", lambda state, query, data: state.movies.lapse(str(data.get("id") or ""))),
+    ("GET", "/api/power/raw"): ("admin", lambda state, query, data: state.camera.ask_about_power()),
+    ("GET", "/api/updates"): ("admin", lambda state, query, data: state.updates.describe()),
+    ("POST", "/api/updates"): ("admin", lambda state, query, data: state.updates.save(data)),
+    ("POST", "/api/updates/check"): ("admin", lambda state, query, data: state.updates.ask()),
+    ("POST", "/api/updates/install"): ("admin", lambda state, query, data: state.updates.install()),
+    ("GET", "/api/animals"): ("viewer", lambda state, query, data: state.animals.describe()),
+    ("POST", "/api/animals"): ("admin", lambda state, query, data: state.animals.save(data, write_json)),
+    ("GET", "/api/garden"): ("viewer", lambda state, query, data: state.garden.describe()),
+    ("GET", "/api/garden/places"): ("admin", lambda state, query, data: state.garden.find(query.get("q", ""))),
+    ("POST", "/api/garden"): ("admin", lambda state, query, data: state.garden.save(data, write_json)),
+    ("POST", "/api/garden/log"): ("operator", lambda state, query, data: state.garden.log(data, state.unit.key)),
+    ("POST", "/api/garden/unlog"): ("operator", lambda state, query, data: state.garden.unlog(int(data.get("id") or 0))),
+    ("GET", "/api/public-page"): ("admin", lambda state, query, data: state.public.describe()),
+    ("POST", "/api/public-page"): ("admin", lambda state, query, data: state.public.save(data, write_json)),
+    ("GET", "/api/power"): ("viewer", lambda state, query, data: state.power.describe(state.unit)),
+    ("GET", "/api/import"): ("viewer", lambda state, query, data: state.importer.describe()),
+    ("POST", "/api/import/card"): ("operator", _import_card),
+    ("POST", "/api/import/stop"): ("operator", lambda state, query, data: state.importer.stop()),
+    ("POST", "/api/alerts/test"): ("admin", lambda state, query, data: state.alerts.test(str(data.get("id") or ""))),
+}
+
+
 PARTIAL_SUFFIX = ".part"
 MOTION_SHOWN = 60  # seconds "motion" stays on after the sensor saw something
 
@@ -1983,6 +2213,57 @@ class Handler(BaseHTTPRequestHandler):
                 live.disconnect(viewer)
         self._json(200, {"ok": True, "live": live.state, "error": live.error, "sleep": STATE.camera.sleep_state()})
 
+    def _public(self, token: str, what: str | None) -> None:
+        """The page with the day's birds. The only thing here that asks for no password."""
+        assert STATE is not None
+        page = STATE.public
+        if not page.allowed(token):
+            self._json(404, {"error": "not found"})
+            return
+        if what is None:
+            self._send(200, page.page(), "text/html; charset=utf-8", {"Cache-Control": "public, max-age=60", "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer",
+                                                                      "Content-Security-Policy": "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'"})
+            return
+        path = page.film() if what == "recap.mp4" else page.picture(int(what[:-4]))
+        if path is None:
+            self._json(404, {"error": "not found"})
+            return
+        self._send_file(path, CACHE_REVALIDATE if what == "recap.mp4" else CACHE_MEDIA)
+
+    def _import_file(self) -> None:
+        """A recording or picture from somebody's computer. It is written to disk as it comes in."""
+        assert STATE is not None
+        self.close_connection = True  # when it is refused halfway, the rest of it must not be taken for a request
+        if self._require("operator") is None:
+            return
+        q = {k: v[-1] for k, v in parse_qs(urlparse(self.path).query).items()}
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            self._json(200, STATE.importer.upload(STATE.unit, q.get("name") or "", when(q.get("modified")), self.rfile, length, q.get("check") != "0"))
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+
+    def _extras(self, method: str, path: str, body: bytes) -> bool:
+        """Smaller parts of Roost with an address of their own. Returns whether it was one of them."""
+        assert STATE is not None
+        entry = EXTRAS.get((method, path))
+        if entry is None:
+            return False
+        role, answer = entry
+        if self._require(role) is None:
+            return True
+        try:
+            data = json.loads(body.decode("utf-8") or "{}") if body else {}
+            if not isinstance(data, dict):
+                raise ValueError("an object is expected")
+            query = {k: v[-1] for k, v in parse_qs(urlparse(self.path).query).items()}
+            self._json(200, answer(STATE, query, data))
+        except LookupError as exc:
+            self._json(404, {"error": str(exc.args[0]) if exc.args else "not found"})
+        except ValueError as exc:
+            self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
+        return True
+
     def _camera_admin(self, method: str, path: str) -> None:
         """The camera page in Roost: connection, SD card files, restart and updates."""
         assert STATE is not None
@@ -1993,6 +2274,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if method == "GET" and what == "":
                 pass
+            elif method == "GET" and what == "wake-log":
+                self._json(200, {"now": round(time.time(), 1), "log": list(wake.LOG)})
+                return
             elif method == "GET" and what == "card.zip":
                 self._send(200, cam.card_zip(STATE.unit.key), "application/zip",
                            {"Content-Disposition": f'attachment; filename="roost-sd-card{"" if STATE.unit.main else "-" + STATE.unit.id}.zip"'})
@@ -2002,6 +2286,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             else:
                 data = json.loads(self._read_body().decode("utf-8") or "{}")
+                if what == "card.zip":  # with a Wi-Fi for the camera, which is not kept here
+                    self._send(200, cam.card_zip(STATE.unit.key, cam.clean_wifi(data.get("wifi_name"), data.get("wifi_password"))), "application/zip")
+                    return
                 if what == "setup":
                     cam.setup(data)
                     if not STATE.live.url():
@@ -2012,6 +2299,8 @@ class Handler(BaseHTTPRequestHandler):
                     cam.update_agent()
                 elif what == "cancel":
                     cam.cancel_update()
+                elif what == "probe":
+                    cam.probing = time.time() + 120
                 elif what == "retry-sleep":
                     cam.retry_sleep()
                 else:
@@ -2061,7 +2350,11 @@ class Handler(BaseHTTPRequestHandler):
                     if first.get("home") or first.get("url"):
                         new.link.setup({"home": first.get("home") or "", "url": first.get("url") or "", "install": first.get("install") or "yes"})
                 elif method in ("POST", "PATCH", "PUT") and uid:
-                    STATE.units.rename(uid, data.get("name"))
+                    emblem = STATE.units.clean_emblem(data["emblem"]) if "emblem" in data else None
+                    if "name" in data or emblem is None:
+                        STATE.units.rename(uid, data.get("name"))
+                    if emblem:
+                        STATE.units.set_emblem(uid, emblem)
                 elif method == "DELETE" and uid:
                     STATE.units.remove(uid)
                 else:
@@ -2203,6 +2496,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, share_html(STATE, token, role).encode("utf-8"), "text/html; charset=utf-8",
                        {"Set-Cookie": f"{SHARE_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax"})
             return
+        m = re.fullmatch(r"/p/([A-Za-z0-9_-]{10,64})(?:/(\d{1,12}\.jpg|recap\.mp4))?", path)
+        if m:
+            self._public(m[1], m[2])
+            return
         if path in ("/", "/dashboard"):
             body = index_page()
             if body is not None:
@@ -2228,6 +2525,8 @@ class Handler(BaseHTTPRequestHandler):
                 wake.serve(self, links)
             else:
                 self._json(404, {"error": "not found"})
+            return
+        if self._extras("GET", path, b""):
             return
         if path == "/api/cameras":
             self._cameras("GET", path, b"")
@@ -2326,6 +2625,15 @@ class Handler(BaseHTTPRequestHandler):
             # ffmpeg reuses segment names after a restart, so they are not immutable.
             self._send_media("hls", rel, CACHE_REVALIDATE)
             return
+        if path.startswith("/media/small/"):
+            if self._require("viewer") is None:
+                return
+            to = STATE.small(path[len("/media/small/"):])
+            if to is None:
+                self._json(404, {"error": "not found"})
+            else:
+                self._send_file(to, CACHE_MEDIA)
+            return
         if path.startswith("/media/"):
             if self._require("viewer") is None:
                 return
@@ -2336,7 +2644,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = rel.split("/")
             # Only camera media is public through /media. Never expose the database,
             # settings, shares, or Home Assistant config (which holds secrets).
-            if len(parts) != 2 or parts[0] not in ("snapshots", "clips") or not parts[1]:
+            if len(parts) != 2 or parts[0] not in ("snapshots", "clips", "recaps", "timelapses") or parts[1].startswith(".") or not parts[1]:
                 self._json(404, {"error": "not found"})
                 return
             self._send_media(parts[0], parts[1])
@@ -2465,6 +2773,9 @@ class Handler(BaseHTTPRequestHandler):
         if ota.ota_path(path):
             ota.handle(self, STATE.ota, "POST", path)
             return
+        if path == "/api/import/file":
+            self._import_file()
+            return
         if path.startswith("/api/camera/"):
             if self.headers.get("X-Roost-Sign"):
                 self._camera_call(path)
@@ -2478,6 +2789,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/session":
             self._login(body)
+            return
+        if self._extras("POST", path, body):
             return
         if path == "/api/cameras" or re.fullmatch(r"/api/cameras/[a-z0-9]+", path):
             self._cameras("POST", path, body)
@@ -2691,7 +3004,8 @@ class Server(ThreadingHTTPServer):
     def finish_request(self, request, client_address):
         try:
             secure = self.sniffer.wrap(request)
-        except OSError:
+        except OSError as exc:
+            wake.note(f"an encrypted connection did not work out: {str(exc)[:80]}")
             return
         try:
             self.RequestHandlerClass(secure, client_address, self)
@@ -2760,6 +3074,8 @@ def main() -> None:
     cfg = load_config()
     httpd, _state = make_server(cfg)
     STATE.empties.start()
+    STATE.watch()
+    STATE.importer.run()  # what was left when Roost was stopped
     print(f"Roost on {cfg['http_host']}:{cfg['http_port']}", flush=True)
     httpd.serve_forever()
 

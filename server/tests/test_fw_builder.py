@@ -54,7 +54,7 @@ class TestBuilder(Base):
                 continue
             seen.add(name)
             path = next(p for p in (REPO / "server" / f"{name}.py", REPO / "tools" / f"{name}.py") if p.is_file())
-            self.assertIn(f"{path.parent.name}/{name}.py", docker)
+            self.assertTrue(f"{path.parent.name}/{name}.py" in docker or f"{path.parent.name}/*.py" in docker, name)
             todo += [m for m in re.findall(r"^\s*(?:from|import) (\w+)", path.read_text(encoding="utf-8"), re.M) if m in local]
 
     @unittest.skipUnless(STOCK, "ROOST_TEST_STOCK_FW is not set")

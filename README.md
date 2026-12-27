@@ -8,6 +8,24 @@ firmware overlay toolkit and a zero-flash microSD guide.
 Roost does not replace or modify an existing bird-visit add-on. Its visit log
 is independent and starts empty.
 
+## What it looks like
+
+![The home screen, with the feeder, the latest visitors and the camera's health](docs/screenshots/home.jpg)
+
+| Birds by day | Life list (dark theme) |
+| --- | --- |
+| ![Today's visits, with the birds named](docs/screenshots/birds-day.jpg) | ![Every kind of bird that has been here](docs/screenshots/life-list-dark.jpg) |
+| **Review** | **Garden: feeder log and weather** |
+| ![A visit to confirm or correct](docs/screenshots/review.jpg) | ![Which seed brings which birds](docs/screenshots/garden.jpg) |
+| **Patterns** | **The page you can share** |
+| ![Visits by hour and by day](docs/screenshots/patterns.jpg) | ![Today's birds, without the camera](docs/screenshots/public.jpg) |
+
+On a phone:
+
+![Four screens on a phone, light and dark](docs/screenshots/phones.jpg)
+
+The birds in these pictures are drawn (`tools/demo_art.py`). Your own feeder looks better.
+
 ## Features
 
 - **Local camera hub.** Accepts event, snapshot, and clip uploads, serves the
@@ -34,6 +52,20 @@ is independent and starts empty.
   bird filed and hidden, and their clips deleted after a while, by the rules of
   [un-subscribird](https://github.com/jbuck2005/unsubscribird). See
   [docs/BIRD_ID.md](docs/BIRD_ID.md#empty-visits).
+- **Every bird in a video.** Two cardinals and a junco in one recording are counted as that. A life list keeps
+  the first and last day, the best picture and the months and hours of every kind.
+- **Alerts that are worth it.** All birds, the first of each kind each day, only rare ones, only new ones or a list of
+  your own, with quiet hours, and webhooks for Discord, Slack, ntfy or anything that takes JSON.
+- **Recap and timelapse.** A short film of the day's best moments every evening, and a timelapse of the garden.
+- **Garden.** Note refills and see which seed brings which birds, how many come in which weather, and get a hint when
+  the feeder may be empty.
+- **Squirrel alarm.** Label a squirrel once or twice, and Roost recognizes the next ones. It can switch on the camera's
+  light or sound its alarm. See [docs/EXTRAS.md](docs/EXTRAS.md#squirrel-alarm).
+- **Battery planner and solar panel.** How full the battery really is, how long it lasts, what the panel brings in, and
+  less recording while it is low.
+- **Import.** Recordings from the camera's SD card or from your computer, named and ready to label.
+- **A page to share.** Today's birds for anyone with the link, without the camera, the videos or a way in.
+- **Updates.** Roost looks for a new version once a day, installs it if you want, and takes it back if it does not work.
 - **Zero-flash microSD RTSP.** A `hardware_test.conf` file on the camera's
   microSD card can start the stock RTSP server without flashing.
 - **Home Assistant integration.** A HACS-ready custom integration in

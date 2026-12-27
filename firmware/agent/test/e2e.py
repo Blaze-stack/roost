@@ -365,6 +365,7 @@ class WifiChip:
         self.root, self.cam = root, cam
         self.messages, self.woken, self.deaf, self.only = [], 0, False, "ws://"
         self.info, self.sock, self.on_wake, self.auths = None, None, lambda: None, 0
+        self.restless, self.likes, self.wifi = 0, None, 1
         self.seen, self.listeners = [], set()  # what the sensors saw, and who has asked for it by name
         s = self.service = socket.socket(socket.AF_UNIX); s.bind(str(root/"tmp/dbus-addx.mcu.daemon")); s.listen(5)
         threading.Thread(target=self.listen, daemon=True).start()
@@ -373,6 +374,13 @@ class WifiChip:
     def moved(self, kind=0):
         """The motion sensor sees something, or (1) somebody presses the button. Only those who have asked before get it."""
         if self.listeners: self.seen.append(bytes(8) + bytes([1, kind]) + bytes(6) + struct.pack("<I", 4) + b"\1\2\3\4")
+
+    def power(self):
+        """When the camera goes to sleep or starts, the real one connects anew, more than once."""
+        self.restless = 2
+        if self.sock:
+            try: self.sock.shutdown(2)
+            except OSError: pass
 
     def listen(self):
         while True:
@@ -384,9 +392,11 @@ class WifiChip:
                 if len(m) < 0x20f4: return
                 assert len(m) == 0x20f4 and m[:4] == b"\xa5\x5a\xa5\x5a" and m[0x48:0x57] == b"addx.mcu.daemon"
                 if m[0x88]:  # a question
-                    assert m[0x8c:0xcc].split(b"\0")[0] == b"method.addx.mcu.get.event.info"
-                    self.listeners.add(m[8:0x48].split(b"\0")[0])
-                    e = self.seen.pop(0) if self.seen else b""
+                    q = m[0x8c:0xcc].split(b"\0")[0].decode().removeprefix("method.addx.mcu.get.")
+                    if q == "event.info":
+                        self.listeners.add(m[8:0x48].split(b"\0")[0])
+                        e = self.seen.pop(0) if self.seen else b""
+                    else: e = {"wifi.status": bytes([self.wifi]) + b"Garden".ljust(65, b"\0") + struct.pack("<i", -61), "usb.pin.vol": struct.pack("<I", 5120), "charge.info": struct.pack("<BHH", 57, 3700, 4489) + bytes(68)}.get(q, b"")
                     a = m[:8] + m[0x48:0x88] + m[8:0x48] + struct.pack("<I", 1) + m[0x8c:0xcc] + struct.pack("<iI", len(e) or -1, len(e)) + e
                     c.sendall(a + bytes(0x20f4 - len(a))); continue
                 what, n = m[0x8c:0xd0].split(b"\0")[0].decode(), struct.unpack_from("<I", m, 0xd0)[0]
@@ -425,10 +435,14 @@ class WifiChip:
                     n = h[1] & 127
                     if n == 126: n = struct.unpack(">H", f.read(2))[0]
                     d = json.loads(f.read(n))
-                    if d["method"] == "AUTH_RESPONSE": self.auths += 1; say({"method": "KEEP_ALIVE", "reply": 0, "timestamp": 2})
+                    if d["method"] == "AUTH_RESPONSE":
+                        self.likes = self.likes or sorted(d)
+                        if self.restless > 0 or sorted(d) != self.likes: self.restless -= 1; break
+                        self.auths += 1; say({"method": "KEEP_ALIVE", "reply": 0, "timestamp": 2})
                     if d["method"] == "WAKE_UP":
                         self.woken += 1
                         if not self.deaf: self.on_wake()
+                f.close(); s.close()
             except (OSError, AssertionError, ValueError):
                 pass
             time.sleep(0.5)
@@ -454,7 +468,7 @@ def main():
     runner = W/"mipsrun"
     sh("gcc", "-O2", "-w", "-o", str(runner), str(HERE/"mipsrun.c"))
     v1 = build_agent(W/"agent-1", [good, rsa])
-    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "3.5"', 'VERSION "3.6"'))
+    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "3.7"', 'VERSION "3.8"'))
     dead = build_agent(W/"agent-dead", [good, rsa], ('"/api/camera/poll"', '"/api/camera/pole"'))
     h264 = W/"cam.h264"
     sh("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=15", "-t", "8", "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", "-b:v", "900k", "-f", "h264", str(h264))
@@ -534,7 +548,7 @@ def main():
     # ---- at home
     power_on(card/"debug.sh")
     i = until(lambda: (d := info())["online"] and d, 40) or info()
-    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "3.5", (i, clog and (W/"camera.log").read_text()[-600:]))
+    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "3.7", (i, clog and (W/"camera.log").read_text()[-600:]))
     with InNet(cam):
         check("internet is blocked", reach(OTHER, 443) != "reachable" and i["info"].get("internet_blocked"))
     ev = [e["event"] for e in api("/api/events")["events"]]
@@ -638,7 +652,7 @@ def main():
     swap(v2)
     api("/api/camera/update", "POST", {})
     i = until(lambda: (d := info())["last_update"] and d, 120)
-    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "3.6" and not i["new_version"], i)
+    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "3.8" and not i["new_version"], i)
     check("and is kept for the next start", all((p/"roost/roost-agent").read_bytes() == v2.read_bytes() for p in (card, R/"config")))
     power_off(); (R/"tmp/roost-agent.lock").unlink()
     (card/"roost/roost-agent").write_bytes(v1.read_bytes())  # an old card is put back in
@@ -732,7 +746,7 @@ def main():
                 if stockapp.awake: continue
                 try: sleeps.append(json.loads((R/"config/websocket_info.json").read_text()))
                 except FileNotFoundError: sleeps.append(None)  # nothing to connect to
-                sleeps_off[0] = True; power_off()
+                sleeps_off[0] = True; power_off(); chip.power()
     sleeps_off = [False]
     boot = threading.Lock()
 
@@ -741,7 +755,7 @@ def main():
             if not sleeps_off[0]: return
             for f in ("roost-agent.lock", "roost-wake.json"): (R/"tmp"/f).unlink(missing_ok=True)
             (R/"tmp/wakeup_type").write_text(kind + "\n"); stockapp.byte(0x9211ec, 0)
-            time.sleep(2); power_on(card/"debug.sh"); sleeps_off[0] = False
+            time.sleep(2); power_on(card/"debug.sh"); sleeps_off[0] = False; chip.power()
     chip.on_wake = lambda: threading.Thread(target=wake_up, daemon=True).start()
     threading.Thread(target=stock_sleep, daemon=True).start()
 
@@ -770,6 +784,18 @@ def main():
     check("and becomes a recording with picture and sound", len(new) == 1 and sorted(x["codec_type"] for x in rec) == ["audio", "video"] and all(9 <= float(x["duration"]) <= 16 for x in rec), (new, rec))
     top = api("/api/birds/visits?limit=1")["visits"][0]
     check("which is a visit in the library", top["clip_path"] == "clips/" + new[0] and abs(top["ts"] - time.time()) < 90, top)
+
+    # ---- Wi-Fi: how good it is, and a network from the card when the camera has none
+    check("the signal is reported", until(lambda: info()["info"].get("rssi") == -61, 40), info())
+    check("and what the solar panel brings in", until(lambda: info()["info"].get("charge_mv") == 4489, 40) and st()["solar_state"] in ("charging", "ready"), info())
+    confs = [p for p in (card/"roost/roost.conf", R/"config/roost/roost.conf") if p.is_file()]; before = {p: p.read_bytes() for p in confs}
+    for p in confs: p.write_bytes(before[p] + b"\r\nwifi_name=" + "Bird=Netz ü".encode().hex().encode() + b"\r\nwifi_password=" + b"p#ss; wort".hex().encode() + b"\r\n")
+    joins = lambda: [b for w, b in chip.messages if w.endswith("set.wifi.connect")]
+    time.sleep(12); check("a camera that is connected keeps its network", not joins())
+    chip.wifi = 0
+    check("without a network it joins the one from the card", until(joins, 60) and len(joins()[0]) == 134 and (joins()[0][:65].rstrip(b"\0").decode(), joins()[0][65:130].rstrip(b"\0"), joins()[0][130]) == ("Bird=Netz ü", b"p#ss; wort", 4), joins())
+    chip.wifi = 1; time.sleep(4)
+    for p in confs: p.write_bytes(before[p])
 
     # ---- the SD card, looked at from Roost
     day = card/"DCIM/20261226"; day.mkdir()
@@ -881,7 +907,7 @@ def main():
     api("/api/settings", "POST", {"power": {"batterySaver": "never"}})
     check("the chip never took the camera's own connection to Roost", cf.cut == 0, cf.cut)
     check("the battery saver can be switched off", not until(lambda: len(sleeps) > 4, 75) and stockapp.awake and not (R/"config/websocket_info.json").is_symlink(), st()["sleep"])
-    chip.deaf = True; (W/"data/camera.json").write_text(json.dumps({k: v for k, v in json.loads((W/"data/camera.json").read_text()).items() if k != "wake"}))
+    chip.deaf = True; (W/"data/camera.json").write_text(json.dumps({k: v for k, v in json.loads((W/"data/camera.json").read_text()).items() if k not in ("wake", "proofs")}))
     srv.kill(); srv.wait(); srv = roost(); api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
     ok = until(lambda: len(sleeps) == 5, 200)
     check("a chip that never wakes the camera is noticed", ok and until(lambda: st()["sleep"]["failed"], 150), st()["sleep"])

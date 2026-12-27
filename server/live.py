@@ -277,6 +277,11 @@ class LiveStream:
             self.viewers.pop(name, None)
             self.changed.notify_all()
 
+    def seen_by_people(self) -> bool:
+        """Whether somebody other than Roost's own recorder is watching."""
+        now = time.monotonic()
+        return any(now - v < VIEWER_SECONDS for k, v in list(self.viewers.items()) if k != RECORDER)
+
     def watched(self) -> bool:
         now = time.monotonic()
         return any(now - v < VIEWER_SECONDS for v in list(self.viewers.values()))

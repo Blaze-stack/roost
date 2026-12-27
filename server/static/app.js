@@ -52,6 +52,7 @@
     faq: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v9a1.5 1.5 0 0 1-1.5 1.5H9l-5 4z"/>',
     about: '<path d="M6 3.5h9l4 4v13H6z"/><path d="M14.5 3.5v4.5H19"/><path d="M9 12h6M9 15.5h6"/>',
     ha: '<path d="M12 3 3.5 10v10.5h17V10z"/><path d="M9 20.5V14h6v6.5"/><circle cx="12" cy="10" r="1.5"/>',
+    star: '<path d="m12 3.6 2.6 5.4 5.9.8-4.3 4.1 1.1 5.9L12 17l-5.3 2.8 1.1-5.9-4.3-4.1 5.9-.8z"/>',
     check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
     x: '<path d="M6 6l12 12M18 6 6 18"/>',
     refresh: '<path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4v5h-5"/>',
@@ -84,29 +85,34 @@
 
   const LOGO = '<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16" fill="#2fc4b2"/><path d="M14 30 32 15l18 15v18a3 3 0 0 1-3 3H17a3 3 0 0 1-3-3z" fill="#fff"/><path d="M32 15 12 31M32 15l20 16" stroke="#fff" stroke-width="4" stroke-linecap="round" fill="none"/><circle cx="32" cy="36" r="6" fill="#2fc4b2"/><path d="M24 46h16" stroke="#2fc4b2" stroke-width="3" stroke-linecap="round"/></svg>';
 
-  // Bird-feeder camera illustration (feeder house with solar roof + camera).
-  const FEEDER = '<svg viewBox="0 0 120 120" aria-hidden="true">' +
-    '<ellipse cx="60" cy="108" rx="40" ry="5" fill="rgba(0,0,0,.06)"/>' +
-    '<path d="M60 14 20 44h80z" fill="#3b4652"/>' +
-    '<path d="M60 14 20 44h80z" fill="url(#sol)"/>' +
-    '<path d="M36 33h48M30 39h60M60 18v26M46 22 40 42M74 22l6 20" stroke="#6b7a8a" stroke-width="1.2" opacity=".8"/>' +
-    '<defs><linearGradient id="sol" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2d3a4a"/><stop offset="1" stop-color="#4a5a6c"/></linearGradient>' +
-    '<linearGradient id="wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fbfbfb"/><stop offset="1" stop-color="#e6eaee"/></linearGradient></defs>' +
-    '<rect x="34" y="44" width="52" height="50" rx="4" fill="url(#wall)" stroke="#cfd6dc"/>' +
-    '<rect x="48" y="52" width="24" height="26" rx="3" fill="#2b3440"/>' +
-    '<circle cx="60" cy="65" r="8" fill="#111820"/><circle cx="60" cy="65" r="4.5" fill="#3d7fd6"/><circle cx="62" cy="63" r="1.5" fill="#cfe3ff"/>' +
-    '<rect x="22" y="92" width="76" height="8" rx="3" fill="#d8b98a" stroke="#c2a272"/>' +
-    '<rect x="56" y="84" width="8" height="9" fill="#c9ced4"/>' +
-    '<circle cx="30" cy="88" r="4" fill="#e8c27a"/><circle cx="90" cy="88" r="4" fill="#e8c27a"/>' +
-    '</svg>';
-
-  const FEEDER_SMALL = '<svg viewBox="0 0 48 48" aria-hidden="true">' +
-    '<path d="M24 5 7 18h34z" fill="#3a4654"/>' +
-    '<path d="M13 14h22M11 17h26M24 7v11" stroke="#6b7a8a" stroke-width=".8"/>' +
-    '<rect x="13" y="18" width="22" height="20" rx="2" fill="#f3f5f7" stroke="#c9d0d6"/>' +
-    '<rect x="19" y="21" width="10" height="10" rx="1.5" fill="#2b3440"/><circle cx="24" cy="26" r="3" fill="#3d7fd6"/>' +
-    '<rect x="8" y="37" width="32" height="4" rx="1.5" fill="#d8b98a"/>' +
-    '</svg>';
+  /* What stands for a camera: its kind and the color of its roof, bowl or bottle. All drawn here, in one 120 x 120 square. */
+  const EMBLEM_KINDS = [["feeder", "Bird feeder"], ["house", "Bird house"], ["bath", "Bird bath"], ["hummingbird", "Hummingbird feeder"]];
+  const EMBLEM_COLORS = { slate: ["#3b4a5a", "#26313d", "#6b7a8a"], teal: ["#2fae9f", "#17776c", "#7fdccf"], red: ["#d9534f", "#a8322f", "#f3a5a2"], blue: ["#3f7fd8", "#28549a", "#9cc1f3"], gold: ["#e0a33a", "#a8741c", "#f6d592"] };
+  function emblem(kind, color) {
+    const [c, dark, light] = EMBLEM_COLORS[color] || EMBLEM_COLORS.slate;
+    const lens = (x, y, r) => '<circle cx="' + x + '" cy="' + y + '" r="' + r + '" fill="#111820"/><circle cx="' + x + '" cy="' + y + '" r="' + r * 0.56 + '" fill="#3d7fd6"/><circle cx="' + (x + r * 0.25) + '" cy="' + (y - r * 0.25) + '" r="' + r * 0.2 + '" fill="#cfe3ff"/>';
+    const bird = (x, y, flip) => '<g transform="translate(' + x + " " + y + ")" + (flip ? " scale(-1 1)" : "") + '"><path d="M0 9c0-6 5-10 11-10 5 0 8 3 8 7 0 6-6 10-12 10L-6 20z" fill="#5a6b7c"/><path d="M4 12c2-4 7-5 11-4-1 4-5 7-10 7z" fill="#43525f"/><circle cx="14" cy="4" r="1.3" fill="#fff"/><path d="m19 4 6 2-6 2z" fill="#e8a33a"/></g>';
+    const shapes = {
+      feeder: '<path d="M60 14 20 44h80z" fill="' + c + '"/><path d="M60 14 100 44H60z" fill="' + dark + '" opacity=".45"/><path d="M36 33h48M28 39h64M60 16v28M46 25 40 43M74 25l6 18" stroke="' + light + '" stroke-width="1.2" opacity=".8"/>' +
+        '<rect x="34" y="44" width="52" height="50" rx="4" fill="#f4f6f8" stroke="#cfd6dc"/><rect x="48" y="52" width="24" height="26" rx="3" fill="#2b3440"/>' + lens(60, 65, 8) +
+        '<rect x="56" y="84" width="8" height="9" fill="#c9ced4"/><rect x="22" y="92" width="76" height="8" rx="3" fill="#d8b98a" stroke="#c2a272"/><circle cx="30" cy="88" r="4" fill="#e8c27a"/><circle cx="90" cy="88" r="4" fill="#e8c27a"/>',
+      house: '<rect x="55" y="88" width="10" height="20" fill="#b58f5f"/><path d="M34 42h52v48H34z" fill="#e3c69a"/><path d="M60 42h26v48H60z" fill="#cfae7d" opacity=".55"/><path d="M34 58h52M34 74h52" stroke="#b8935f" stroke-width="1.4" opacity=".7"/>' +
+        '<path d="M60 12 24 42l7 7 29-24 29 24 7-7z" fill="' + c + '"/><path d="m60 12 36 30-7 7-29-24z" fill="' + dark + '" opacity=".5"/><circle cx="60" cy="58" r="12" fill="' + light + '"/>' + lens(60, 58, 9) +
+        '<rect x="58" y="76" width="4" height="10" rx="2" fill="#8a6a3f"/><rect x="46" y="84" width="28" height="4" rx="2" fill="#8a6a3f"/>',
+      bath: '<path d="M54 62h12l5 36H49z" fill="#c3cad1"/><path d="M60 62h6l5 36H60z" fill="#a4adb6"/><rect x="38" y="98" width="44" height="8" rx="4" fill="#a4adb6"/>' +
+        '<path d="M16 44h88c-3 15-20 24-44 24S19 59 16 44z" fill="' + c + '"/><path d="M60 44h44c-3 15-20 24-44 24z" fill="' + dark + '" opacity=".4"/><ellipse cx="60" cy="44" rx="44" ry="9" fill="' + light + '"/><ellipse cx="60" cy="45" rx="37" ry="6" fill="#7cc4ee"/>' +
+        '<path d="M34 45c5-2 9 2 14 0M70 46c5-2 9 2 14 0" stroke="#fff" stroke-width="1.6" fill="none" opacity=".8" stroke-linecap="round"/>' + bird(48, 24) + '<path d="M36 28c-3 4-3 7 0 7s3-3 0-7zM88 26c-3 4-3 7 0 7s3-3 0-7z" fill="#7cc4ee"/>',
+      hummingbird: '<path d="M60 6v12" stroke="#8b97a3" stroke-width="3" stroke-linecap="round"/><path d="M54 8a6 6 0 1 1 12 0" stroke="#8b97a3" stroke-width="3" fill="none"/><rect x="50" y="16" width="20" height="8" rx="3" fill="' + dark + '"/>' +
+        '<path d="M48 24h24c6 6 9 14 9 24 0 12-7 18-9 28H48c-2-10-9-16-9-28 0-10 3-18 9-24z" fill="' + light + '" opacity=".55"/><path d="M40 42h40c2 14-6 21-8 34H48c-2-13-10-20-8-34z" fill="' + c + '" opacity=".85"/><path d="M48 32c-3 5-4 9-4 14" stroke="#fff" stroke-width="3" fill="none" opacity=".7" stroke-linecap="round"/>' +
+        '<path d="M28 78h64l-7 14H35z" fill="' + dark + '"/><rect x="24" y="75" width="72" height="6" rx="3" fill="' + c + '"/>' + [38, 60, 82].map((x) => '<g fill="#ffd45e"><circle cx="' + x + '" cy="82" r="3"/><circle cx="' + x + '" cy="90" r="3"/><circle cx="' + (x - 4) + '" cy="86" r="3"/><circle cx="' + (x + 4) + '" cy="86" r="3"/></g><circle cx="' + x + '" cy="86" r="2.2" fill="#a8322f"/>').join("") +
+        '<g transform="translate(94 60)"><path d="M-6 10c4-6 10-7 14-3l-4 9c-3 2-7 1-10-6z" fill="#2f9e6e"/><path d="M4 8C6-4 14-8 20-8 18 2 12 8 4 8z" fill="#7fd1aa"/><path d="m-5 9-16 6" stroke="#43525f" stroke-width="1.8" stroke-linecap="round"/><circle cx="-2" cy="9" r="1.1" fill="#111"/><path d="m4 15 6 8 1-9z" fill="#24795a"/></g>',
+    };
+    return '<svg viewBox="0 0 120 120" aria-hidden="true"><ellipse cx="60" cy="109" rx="40" ry="4" fill="rgba(0,0,0,.07)"/>' + (shapes[kind] || shapes.feeder) + "</svg>";
+  }
+  function emblemOf(id) {
+    const c = S.cams.find((x) => x.id === (id || S.camId)) || {};
+    return emblem((c.emblem || {}).kind, (c.emblem || {}).color);
+  }
 
   /* ------------------------------------------------------------------ */
   /* Utilities                                                           */
@@ -166,6 +172,8 @@
   function skeletonCard(lines) { return '<div class="card pad" aria-busy="true">' + skeletonLines(lines) + "</div>"; }
   function skeletonGrid(n) { return '<div class="visitor-grid" aria-busy="true">' + '<div class="skeleton sk-tile"></div>'.repeat(n) + "</div>"; }
 
+  /* A small copy of a picture, for lists. */
+  const small = (url) => String(url || "").replace("/media/snapshots/", "/media/small/");
   function imgHtml(src, cls) {
     return '<img' + (cls ? ' class="' + cls + '"' : "") + ' src="' + esc(src) + '" alt="" loading="lazy" decoding="async" data-fallback>';
   }
@@ -336,7 +344,9 @@
     { id: "overview", label: "By Day" },
     { id: "review", label: "Review" },
     { id: "gallery", label: "Gallery" },
+    { id: "life", label: "Life List" },
     { id: "patterns", label: "Patterns" },
+    { id: "garden", label: "Garden" },
     { id: "dataset", label: "Dataset & Model" },
     { id: "settings", label: "Settings" },
   ];
@@ -477,14 +487,146 @@
     const c = alertCategory(e);
     return !!c && notifyPrefs()[c] !== false;
   }
+  /* ------------------------------------------------------------------ */
+  /* Picking a bird: a list that narrows down while you type             */
+  /* ------------------------------------------------------------------ */
+  const foldName = (n) => String(n || "").toLowerCase().replace(/['\u2019]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+  /* How many letters have to change to make b start like a. Stops counting past 3. */
+  function typos(a, b) {
+    let row = Array.from({ length: b.length + 1 }, (x, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      const next = [i];
+      for (let j = 1; j <= b.length; j++) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (Math.min(...next) > 3) return 9;
+      row = next;
+    }
+    return Math.min(...row.slice(Math.max(0, a.length - 2)));
+  }
+  function findBirds(text, limit) {
+    const q = foldName(text), all = S.birdNames || [], seen = S.birdSeen || {};
+    if (!q) return all.slice(0, limit).map((x) => x[0]);
+    const words = q.split(" "), found = [];
+    all.forEach(([name, f], i) => {
+      const parts = f.split(" ");
+      let rank = f === q ? 0 : f.startsWith(q) ? 1 : words.every((w) => parts.some((p) => p.startsWith(w))) ? 2 : f.includes(q) ? 3 : 9;
+      if (rank === 9 && q.length > 3) { // spelled almost like it
+        const off = Math.min(typos(q, f), ...parts.map((p) => typos(q, p) + 0.5));
+        if (off <= (q.length > 6 ? 2.5 : 1.5)) rank = 4 + off;
+      }
+      if (rank === 1 && i >= (S.species || []).length) rank = 2.5; // birds that come to feeders before a Wood Sandpiper
+      if (rank < 9) found.push([rank, seen[name] ? 0 : 1, i, name]);
+    });
+    const good = found.some((x) => x[0] < 4);
+    return found.filter((x) => !good || x[0] < 4).sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).slice(0, limit).map((x) => x[3]);
+  }
+  const birdPick = { input: null, box: null, at: -1, names: [] };
+  /* The part of the field that is being typed: all of it, or what is between two commas. */
+  function birdPart(input) {
+    if (input.dataset.birds !== "many") return [0, input.value.length];
+    const at = input.selectionStart == null ? input.value.length : input.selectionStart;
+    const end = input.value.indexOf(",", at);
+    return [input.value.lastIndexOf(",", at - 1) + 1, end < 0 ? input.value.length : end];
+  }
+  function closeBirds() {
+    if (birdPick.box) birdPick.box.remove();
+    if (birdPick.input) { birdPick.input.setAttribute("aria-expanded", "false"); birdPick.input.removeAttribute("aria-activedescendant"); }
+    Object.assign(birdPick, { input: null, box: null, at: -1, names: [] });
+  }
+  function showBirds(input, everything) {
+    const [from, to] = birdPart(input), text = input.value.slice(from, to).trim();
+    const names = findBirds(everything ? "" : text, 40);
+    if (birdPick.input !== input) closeBirds();
+    if (!names.length) { closeBirds(); return; }
+    if (!birdPick.box) {
+      birdPick.box = document.createElement("div");
+      birdPick.box.className = "bird-pick"; birdPick.box.id = "bird-pick"; birdPick.box.setAttribute("role", "listbox"); birdPick.box.setAttribute("aria-label", "Birds");
+      birdPick.box.addEventListener("pointerdown", (e) => e.preventDefault()); // the field keeps the cursor
+      birdPick.box.addEventListener("click", (e) => { const o = e.target.closest("[data-pick]"); if (o) takeBird(o.dataset.pick); });
+      document.body.appendChild(birdPick.box);
+    }
+    const q = foldName(text);
+    birdPick.input = input; birdPick.names = names; birdPick.at = !everything && q ? 0 : -1;
+    birdPick.box.innerHTML = names.map((n, i) => {
+      const start = q && !everything ? n.toLowerCase().indexOf(text.toLowerCase()) : -1;
+      return '<div class="bp-row" role="option" id="bp-' + i + '" data-pick="' + esc(n) + '" aria-selected="' + (i === birdPick.at) + '"><span>' + (start < 0 ? esc(n) : esc(n.slice(0, start)) + "<b>" + esc(n.slice(start, start + text.length)) + "</b>" + esc(n.slice(start + text.length))) + "</span>" +
+        (S.birdSeen && S.birdSeen[n] ? "<small>" + S.birdSeen[n] + (S.birdSeen[n] === 1 ? " visit" : " visits") + "</small>" : "") + "</div>";
+    }).join("");
+    input.setAttribute("aria-expanded", "true");
+    placeBirds(); markBird(birdPick.at);
+  }
+  function placeBirds() {
+    if (!birdPick.box) return;
+    const r = birdPick.input.getBoundingClientRect(), view = window.visualViewport ? window.visualViewport.height : innerHeight, below = view - r.bottom - 12, above = r.top - 12, up = below < 180 && above > below;
+    if (!birdPick.input.isConnected || r.bottom < 0 || r.top > innerHeight) { closeBirds(); return; }
+    const s = birdPick.box.style;
+    const tall = Math.min(300, up ? above : below);
+    s.maxHeight = tall + "px"; s.width = r.width + "px"; s.left = r.left + "px";
+    s.top = (up ? r.top - 6 - Math.min(tall, birdPick.box.scrollHeight + 2) : r.bottom + 6) + "px";
+  }
+  function markBird(i) {
+    birdPick.at = i;
+    $$(".bp-row", birdPick.box).forEach((o, k) => { o.setAttribute("aria-selected", k === i); if (k === i) o.scrollIntoView({ block: "nearest" }); });
+    if (i < 0) birdPick.input.removeAttribute("aria-activedescendant"); else birdPick.input.setAttribute("aria-activedescendant", "bp-" + i);
+  }
+  function takeBird(name) {
+    const input = birdPick.input, [from, to] = birdPart(input), many = input.dataset.birds === "many";
+    const before = input.value.slice(0, from), after = input.value.slice(to), lead = before ? " " : "";
+    input.value = before + lead + name + after;
+    const end = (before + lead + name).length;
+    input.setSelectionRange(end, end);
+    closeBirds(); birdHint(input);
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    if (many) input.focus();
+  }
+  /* Tidy the spelling when the field is left, and say so when a name is not on the list. */
+  function tidyBirds(input) {
+    const names = new Map((S.birdNames || []).map((x) => [foldName(x[0].replace(/['\u2019]s\b/g, "")), x[0]]).concat((S.birdNames || []).map((x) => [x[1], x[0]])));
+    if (!names.size) return;
+    const parts = input.dataset.birds === "many" ? input.value.split(",") : [input.value];
+    const tidy = parts.map((p) => names.get(foldName(p)) || p.trim()).filter(Boolean).join(", ");
+    if (tidy !== input.value) input.value = tidy;
+    birdHint(input, parts.map((p) => p.trim()).find((p) => p && !names.has(foldName(p))));
+  }
+  function birdHint(input, unknown) {
+    let hint = input.parentElement.querySelector(".bird-hint");
+    if (!unknown) { if (hint) hint.remove(); return; }
+    if (!hint) { hint = document.createElement("small"); hint.className = "bird-hint"; hint.setAttribute("role", "status"); input.after(hint); }
+    const near = findBirds(unknown, 1)[0];
+    hint.innerHTML = near ? 'Did you mean <button class="linkish" type="button">' + esc(near) + "</button>?" : "Not a bird Roost knows. You can still use the name.";
+    if (near) $("button", hint).addEventListener("click", (e) => { e.preventDefault(); input.value = input.value.replace(unknown, near); hint.remove(); input.dispatchEvent(new Event("change", { bubbles: true })); });
+  }
+  const birdField = (e) => (e.target.matches && e.target.matches("input[data-birds]") ? e.target : null);
+  document.addEventListener("focusin", (e) => {
+    const input = birdField(e);
+    if (!input) return;
+    for (const [k, v] of [["role", "combobox"], ["aria-autocomplete", "list"], ["aria-controls", "bird-pick"], ["aria-expanded", "false"], ["autocomplete", "off"], ["autocapitalize", "words"], ["spellcheck", "false"]]) input.setAttribute(k, v);
+    if (!S.birdNames) loadSpecies();
+  });
+  document.addEventListener("input", (e) => { const input = birdField(e); if (input) { birdHint(input); showBirds(input); } });
+  document.addEventListener("click", (e) => { const input = birdField(e); if (input && birdPick.input !== input) showBirds(input, input.dataset.birds !== "many"); });
+  document.addEventListener("focusout", (e) => { const input = birdField(e); if (input) { if (birdPick.input === input) closeBirds(); tidyBirds(input); } });
+  document.addEventListener("keydown", (e) => {
+    const input = birdField(e);
+    if (!input || e.isComposing) return;
+    const open = birdPick.input === input, n = birdPick.names.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") { if (!open) showBirds(input, !input.value || input.dataset.birds !== "many"); else markBird((birdPick.at + (e.key === "ArrowDown" ? 1 : birdPick.at < 0 ? n : n - 1)) % n); }
+    else if (open && e.key === "Enter" && birdPick.at >= 0) takeBird(birdPick.names[birdPick.at]);
+    else if (open && e.key === "Escape") closeBirds();
+    else if (open && e.key === "Tab" && birdPick.at >= 0) { takeBird(birdPick.names[birdPick.at]); return; }
+    else return;
+    e.preventDefault(); e.stopPropagation();
+  }, true);
+  window.addEventListener("scroll", (e) => { if (birdPick.box && e.target !== birdPick.box) placeBirds(); }, true);
+  window.addEventListener("resize", placeBirds);
+
   async function loadSpecies() {
     const r = await api("/api/birds/species");
     if (r.ok && r.data) {
       const d = r.data;
       const list = Array.isArray(d) ? d : (d.suggestions || d.species || d.observed || []);
       S.species = list.map((x) => (typeof x === "string" ? x : x.species || x.name)).filter(Boolean);
-      const dl = $("#species-list");
-      if (dl) dl.innerHTML = S.species.map((n) => '<option value="' + esc(n) + '"></option>').join("");
+      S.birdNames = [...new Set(S.species.concat(d.known || []))].map((n) => [n, foldName(n)]);
+      S.birdSeen = Object.fromEntries((d.observed || []).map((x) => [x.species, x.count]));
     }
     return r;
   }
@@ -558,6 +700,13 @@
   function isCharging() {
     const c = cam().charging;
     return c === true || c === 1 || c === "1" || c === "true" || c === "charging";
+  }
+  const SUN = { charging: "Charging", ready: "Ready, not needed now", weak: "Too little light", dark: "No light" };
+  /* What the solar panel does, or null when the camera has not said. */
+  function solarText() {
+    const st = cam(), v = Number(st.solar_voltage);
+    if (!SUN[st.solar_state]) return null;
+    return SUN[st.solar_state] + (st.solar_voltage != null && !isNaN(v) ? " · " + v.toFixed(2) + " V" : "");
   }
   function wifiLabel() {
     const r = cam().rssi;
@@ -699,9 +848,9 @@
     const body = events.length ? events.map((e) => {
       const kind = e.event || e.type || e.kind || "event";
       const t = e.ts || e.time || e.timestamp || e.received;
-      const detail = e.file || e.species || (e.battery != null ? "Battery " + e.battery + "%" : "");
+      const detail = e.file || (e.species ? [e.species].concat(e.also || []).join(" + ") : "") || (e.battery != null ? "Battery " + e.battery + "%" : "") + (e.did ? " · turned on the " + e.did : "");
       const ico = /pir|motion|bird|visit/.test(kind) ? "motion" : /clip/.test(kind) ? "videoSet" : /snapshot/.test(kind) ? "camera" : /batt|charg|solar/.test(kind) ? "battery" : "bell";
-      return '<div class="event-item"><div class="event-ico">' + icon(ico) + '</div><div><strong>' + esc(titleCase(kind)) + "</strong><span>" + esc(fmtTime(t)) + (detail ? " · " + esc(detail) : "") + "</span></div></div>";
+      return '<div class="event-item"><div class="event-ico">' + icon(ico) + '</div><div><strong>' + esc(kind === "bird_seen" ? "Bird at the feeder" : kind === "animal_seen" ? "Not a bird" : kind === "feeder_quiet" ? "Is the feeder empty?" : titleCase(kind)) + "</strong><span>" + esc(fmtTime(t)) + (detail ? " · " + esc(detail) : "") + "</span></div></div>";
     }).join("") : '<div class="empty">' + icon("bell") + "<strong>No alerts yet</strong><span>Motion, snapshot, and clip events from the camera will appear here.</span></div>";
     openSheet({ title: "Notifications", drawer: true, body });
     store.set("alertsSeen", Date.now());
@@ -780,18 +929,39 @@
     });
   }
 
+  /* Name and emblem. */
   function renameCamera() {
+    const now = (S.cams.find((x) => x.id === S.camId) || {}).emblem || {};
+    let kind = now.kind || "feeder", color = now.color || "slate";
     openSheet({
-      title: "Rename Camera",
+      title: "Name and emblem",
       body: '<form id="name-cam" class="stack" style="gap:14px"><label class="field">Name<input name="name" maxlength="40" autocomplete="off" required value="' + esc(cameraName()) + '"></label>' +
+        '<div class="field">Emblem<div class="emblems" id="em-kinds" role="group" aria-label="Emblem"></div></div>' +
+        '<div class="field">Color<div class="swatches" id="em-colors" role="group" aria-label="Color"></div></div>' +
         '<p class="form-error" id="name-error" role="alert" hidden></p><div class="row"><button class="btn primary" type="submit">Save</button></div></form>',
-      onMount: (el) => $("#name-cam", el).addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const r = await api("/api/cameras/" + S.camId, { method: "POST", json: { name: e.target.elements.name.value } });
-        if (!r.ok) { const out = $("#name-error", el); out.hidden = false; out.textContent = r.error; return; }
-        closeOverlay();
-        render();
-      }),
+      onMount: (el) => {
+        const draw = () => {
+          $("#em-kinds", el).innerHTML = EMBLEM_KINDS.map(([k, label]) => '<button type="button" class="emblem' + (k === kind ? " on" : "") + '" data-kind="' + k + '" aria-pressed="' + (k === kind) + '">' + emblem(k, color) + "<span>" + label + "</span></button>").join("");
+          $("#em-colors", el).innerHTML = Object.entries(EMBLEM_COLORS).map(([k, v]) => '<button type="button" class="swatch' + (k === color ? " on" : "") + '" data-color="' + k + '" aria-pressed="' + (k === color) + '" aria-label="' + titleCase(k) + '" style="background:' + v[0] + '"></button>').join("");
+        };
+        draw();
+        el.addEventListener("click", (e) => {
+          const b = e.target.closest("[data-kind], [data-color]");
+          if (!b) return;
+          kind = b.dataset.kind || kind; color = b.dataset.color || color;
+          draw();
+          const again = $(b.dataset.kind ? '[data-kind="' + kind + '"]' : '[data-color="' + color + '"]', el);
+          if (again) again.focus();
+        });
+        $("#name-cam", el).addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const r = await api("/api/cameras/" + S.camId, { method: "POST", json: { name: e.target.elements.name.value, emblem: { kind, color } } });
+          if (!r.ok) { const out = $("#name-error", el); out.hidden = false; out.textContent = r.error; return; }
+          S.cams = asArray(r.data.cameras);
+          closeOverlay();
+          render();
+        });
+      },
     });
   }
 
@@ -826,7 +996,7 @@
   function camHeadHtml() {
     const st = cam();
     const pirOn = setting("pir", "pirSensor", true) !== false;
-    return '<div class="cam-avatar">' + FEEDER_SMALL + "</div>" +
+    return '<div class="cam-avatar">' + emblemOf() + "</div>" +
       '<div class="cam-id"><div class="cam-title"><span class="cam-name">' + esc(cameraName()) + "</span>" + (S.status ? cameraPill() : "") + "</div>" +
         '<div class="cam-meta">' +
           '<span class="' + (!pirOn ? "off" : st.motion ? "active" : "") + '" title="Motion detection ' + (!pirOn ? "off" : st.motion ? "on, motion detected" : "on") + '">' + icon("pir") + "</span>" +
@@ -933,7 +1103,7 @@
   function recentVisitorsHtml(visits) {
     if (!visits.length) return '<div class="empty" style="padding:18px">' + icon("image") + "<span>No visits recorded yet.</span></div>";
     return visits.map((v) => {
-      const img = v.snapshot_url ? imgHtml(v.snapshot_url, "thumb") : '<span class="thumb">' + icon("birds") + "</span>";
+      const img = v.snapshot_url ? imgHtml(small(v.snapshot_url), "thumb") : '<span class="thumb">' + icon("birds") + "</span>";
       return '<button class="mini-visit" data-visit="' + esc(v.id) + '" type="button">' + img + '<span class="mv-main"><strong>' + esc(visitLabel(v)) + "</strong><span>" + esc(fmtTime(v.time || v.ts)) + "</span></span>" + statusPill(v) + "</button>";
     }).join("");
   }
@@ -985,6 +1155,7 @@
     const rows = [
       ["Status", S.status && S.status.recording ? "Recording" : asleepNow() ? "Asleep, saving battery" : cameraState() === "online" ? "Online" : titleCase(cameraState())],
       ["Battery", batteryText() + (voltageText() ? " · " + voltageText() : "") + (isCharging() ? " · charging" : "")],
+      ...(solarText() ? [["Solar panel", solarText()]] : []),
       ["Wi-Fi", wifiLabel() + (st.rssi != null ? " (" + st.rssi + ")" : "")],
       ["SD card", sd.used != null && sd.total != null ? sd.used.toFixed(1) + " / " + sd.total.toFixed(1) + " GB" : sd.free != null ? sd.free.toFixed(1) + " GB free" : "—"],
       ["Last update", st.updated ? fmtTime(st.updated) : "—"],
@@ -1041,7 +1212,7 @@
       if (r.ok) {
         if (S.status) { S.status.live = r.data.live; if (S.status.status) S.status.status.sleep = r.data.sleep; }
         const sleep = r.data.sleep.state;
-        w.note = sleep === "asleep" && sleepState().alone ? "The camera is asleep. This starts when it next looks in, within 15 minutes, or at the next motion." : sleep === "asleep" || sleep === "waking" ? "Waking the camera…" : sleep === "falling_asleep" ? "The camera was just falling asleep. One moment…"
+        w.note = sleep === "asleep" && sleepState().alone ? "The camera is asleep. This starts at the next motion, or when it next looks in." : sleep === "asleep" || sleep === "waking" ? "Waking the camera…" : sleep === "falling_asleep" ? "The camera was just falling asleep. One moment…"
           : sleep === "offline" && r.data.live !== "live" ? "Looking for the camera…" : "Starting the video…";
         if (r.data.live === "offline" && r.data.error) w.note = "Trying again: " + r.data.error;
       }
@@ -1380,7 +1551,20 @@
   function visitLabel(v) {
     if (!v) return "Unknown";
     if (v.empty || v.status === "empty") return v.species === "Person" ? "Person" : "Empty / no bird";
-    return v.species || "Unidentified";
+    if (!v.species) return "Unidentified";
+    return [v].concat(v.also || []).map((b) => b.species + (b.count > 1 ? " ×" + b.count : "")).join(" + ");
+  }
+  /* Every species in a visit, the main one first. */
+  function speciesOf(v) { return v.species ? [v.species].concat((v.also || []).map((b) => b.species)) : []; }
+  /* "Blue Jay, House Finch" and back. */
+  const alsoText = (v) => (v.empty ? "" : (v.also || []).map((b) => b.species).join(", "));
+  function alsoField(v, id) {
+    return '<label class="field">Other birds in it<input id="' + id + '" data-birds="many" placeholder="None" value="' + esc(alsoText(v)) + '"></label>';
+  }
+  function alsoFrom(v, id) { // undefined when it was not changed
+    const names = $("#" + id).value.split(",").map((x) => x.trim()).filter(Boolean);
+    if (names.join(", ") === alsoText(v)) return undefined;
+    return names.map((n) => (v.also || []).find((b) => b.species === n) || n);
   }
   function visitStatus(v) {
     if (!v) return "pending";
@@ -1449,7 +1633,9 @@
     const counts = loadSummary().then(() => { renderNav(); paintBirdsNav(); });
     if (sub === "review") await renderReview(body);
     else if (sub === "gallery") await renderGallery(body);
+    else if (sub === "life") await renderLife(body);
     else if (sub === "patterns") await renderPatterns(body);
+    else if (sub === "garden") await renderGarden(body);
     else if (sub === "dataset") await renderDataset(body);
     else if (sub === "settings") await renderBirdSettings(body);
     else await renderBirdsDay(body, counts);
@@ -1466,7 +1652,7 @@
     body.innerHTML =
       '<div class="daybar"><div class="day-nav"><button class="icon-btn" data-day-step="-1" type="button" aria-label="Previous day">' + icon("chevLeft") + '</button><label class="day-pick"><span id="day-label"></span><input type="date" id="day-date" aria-label="Day" max="' + today + '"></label><button class="icon-btn" data-day-step="1" type="button" aria-label="Next day">' + icon("chevRight") + "</button></div>" +
         '<div class="seg" id="day-sort" role="group" aria-label="Order">' + BIRD_SORTS.map((s) => '<button data-sort="' + s[0] + '" type="button">' + s[1] + "</button>").join("") + "</div></div>" +
-      '<div class="chips" id="day-chips" role="group" aria-label="Species"></div><div id="day-grid"></div><div id="day-more"></div>';
+      '<div id="day-recap"></div><div class="chips" id="day-chips" role="group" aria-label="Species"></div><div id="day-grid"></div><div id="day-more"></div>';
     $$("[data-day-step]", body).forEach((x) => x.addEventListener("click", () => {
       const d = new Date(S.day.date + "T12:00:00");
       d.setDate(d.getDate() + Number(x.dataset.dayStep));
@@ -1499,16 +1685,58 @@
     S.day.visits = asArray(r.data, ["visits"]);
     S.day.counts = r.data.counts || {};
     drawDay();
+    loadRecap(date);
+  }
+  /* The day's film, above the visits. */
+  async function loadRecap(date, again) {
+    const r = await api("/api/recap?date=" + date), box = $("#day-recap");
+    if (!box || S.day.date !== date) return;
+    const d = r.ok ? r.data : {};
+    if (!d.ready && !d.making && !(d.possible && S.day.visits.length > 1)) { setHtml(box, ""); return; }
+    setHtml(box, d.ready
+      ? '<button class="recap" data-action="recap-play" type="button"><img src="' + esc(d.poster) + '" alt=""><span class="recap-play">' + icon("play") + "</span><span><strong>Recap of the day</strong><small>The best moments in one video</small></span></button>"
+      : '<div class="recap plain"><span class="grow"><strong>' + (d.making ? "Making the recap…" : "Recap of the day") + "</strong><small>" + (d.making ? "This takes a minute or two" : d.error ? esc(d.error) : "A short video of the best moments") + "</small></span>" +
+        (d.making ? '<div class="spinner" aria-hidden="true"></div>' : '<button class="btn sm" data-action="recap-make" type="button">Make it now</button>') + "</div>");
+    S.day.recap = d;
+    if (d.making) setTimeout(() => { if (S.day.date === date) loadRecap(date, true); }, 4000);
+    else if (again && d.ready) toast("The recap is ready");
+  }
+  async function makeRecap() {
+    const r = await api("/api/recap", { method: "POST", json: { date: S.day.date } });
+    if (!r.ok) { toast(r.error, true); return; }
+    loadRecap(S.day.date, true);
+  }
+  function playFilm(title, url) {
+    openSheet({ title, body: '<video class="film" src="' + esc(url) + '" controls autoplay playsinline></video><div class="row"><a class="btn sm" href="' + esc(url) + '" download="' + esc(title.toLowerCase().replace(/[^a-z0-9]+/g, "-")) + '.mp4">' + icon("download") + "Download</a></div>" });
+  }
+
+  /* Timelapses, in the Library */
+  const LAPSES = { day: "Last 24 hours", week: "Last 7 days", month: "Last month", year: "The last year" };
+  async function openLapses() {
+    const r = await api("/api/timelapse");
+    if (!r.ok) { toast(r.error, true); return; }
+    openSheet({ title: "Timelapse", body: '<p class="muted small">One picture for every hour, or every day for the longer ones, turned into a film. Pictures without a bird in them come first, so you see the garden change.</p><div id="lapses"></div>' });
+    drawLapses(r.data);
+  }
+  function drawLapses(d) {
+    const box = $("#lapses");
+    if (!box) return;
+    setHtml(box, '<div class="list">' + d.timelapses.map((t) => '<div class="list-row static"><span class="li-label">' + LAPSES[t.id] + "<small>" + (t.making ? "Making it… " + Math.round((t.part || 0) * 100) + "%" : t.error ? esc(t.error) : t.pictures + (t.pictures === 1 ? " picture" : " pictures") + (t.made ? " · made " + ago(t.made) : "")) + "</small></span>" +
+      (t.url ? '<button class="btn sm primary" data-lapse-play="' + t.id + '" type="button">' + icon("play") + "Play</button>" : "") +
+      '<button class="btn sm" data-lapse="' + t.id + '" type="button"' + (t.making || t.pictures < 2 ? " disabled" : "") + ">" + (t.url ? "Again" : "Make") + "</button></div>").join("") + "</div>");
+    $$("[data-lapse]", box).forEach((b) => b.addEventListener("click", async () => { const r = await api("/api/timelapse", { method: "POST", json: { id: b.dataset.lapse } }); if (r.ok) drawLapses(r.data); else toast(r.error, true); }));
+    $$("[data-lapse-play]", box).forEach((b) => b.addEventListener("click", () => playFilm("Timelapse " + LAPSES[b.dataset.lapsePlay].toLowerCase(), d.timelapses.find((t) => t.id === b.dataset.lapsePlay).url)));
+    if (d.timelapses.some((t) => t.making)) setTimeout(async () => { if (!$("#lapses")) return; const r = await api("/api/timelapse"); if (r.ok) drawLapses(r.data); }, 2000);
   }
 
   function drawDay() {
     const d = S.day, sort = d.sort || S.birdSort || "new", c = d.counts, names = {};
-    d.visits.forEach((v) => { names[v.species] = (names[v.species] || 0) + 1; });
+    d.visits.forEach((v) => speciesOf(v).forEach((n) => { names[n] = (names[n] || 0) + 1; }));
     if (d.species && !names[d.species]) d.species = "";
     $$("#day-sort [data-sort]").forEach((x) => { x.classList.toggle("on", x.dataset.sort === sort); x.setAttribute("aria-pressed", String(x.dataset.sort === sort)); });
     const chip = (name, label, n) => '<button class="chip' + (d.species === name ? " on" : "") + '" data-day-species="' + esc(name) + '" aria-pressed="' + (d.species === name) + '" type="button">' + esc(label) + " <b>" + n + "</b></button>";
     setHtml($("#day-chips"), d.visits.length ? chip("", "All birds", d.visits.length) + Object.keys(names).sort((x, y) => names[y] - names[x] || x.localeCompare(y)).map((n) => chip(n, n, names[n])).join("") : "");
-    const list = d.visits.filter((v) => !d.species || v.species === d.species); // comes newest first
+    const list = d.visits.filter((v) => !d.species || speciesOf(v).includes(d.species)); // comes newest first
     if (sort === "old") list.reverse();
     if (sort === "bird") list.sort((x, y) => names[y.species] - names[x.species] || x.species.localeCompare(y.species) || toMs(y.ts) - toMs(x.ts));
     S.visits = list;
@@ -1533,7 +1761,7 @@
   function visitCard(v) {
     const conf = pct(v.confidence);
     return '<button class="media-card" data-visit="' + esc(v.id) + '" type="button">' +
-      '<div class="mc-img">' + (v.snapshot_url ? imgHtml(v.snapshot_url) : icon(v.clip_url ? "videoSet" : "birds")) +
+      '<div class="mc-img">' + (v.snapshot_url ? imgHtml(small(v.snapshot_url)) : icon(v.clip_url ? "videoSet" : "birds")) +
       statusPill(v) + (v.clip_url ? '<span class="clip-flag">' + icon("play") + "Clip</span>" : "") + "</div>" +
       '<div class="mc-body"><strong>' + esc(visitLabel(v)) + "</strong><span>" + esc(fmtTime(v.time || v.ts)) + (conf != null && !v.empty ? " · " + conf + "%" : "") + "</span></div></button>";
   }
@@ -1555,6 +1783,7 @@
 
   const QUEUES = [
     ["review", "To review", ""],
+    ["imported", "Imported", "Recordings you imported. Confirm the bird, or correct it, and the next one comes up."],
     ["filed", "Filed Empty", "Nothing moved and no bird was recognised, so these skipped To review. Their clips are deleted after the days set under Settings."],
     ["empty", "Empty", "Visits you marked as Empty or Person. They stay hidden everywhere else."],
     ["labelled", "Labelled", "Birds that were confirmed, by you or automatically."],
@@ -1564,7 +1793,7 @@
   function drawQueues() {
     const q = S.review.queue, c = S.review.counts;
     c.review = S.pending;
-    setHtml($("#rv-queues"), QUEUES.map((x) => '<button data-queue="' + x[0] + '" class="' + (x[0] === q ? "on" : "") + '" aria-pressed="' + (x[0] === q) + '" type="button">' + x[1] + (c[x[0]] ? " <b>" + c[x[0]] + "</b>" : "") + "</button>").join(""));
+    setHtml($("#rv-queues"), QUEUES.filter((x) => x[0] !== "imported" || c.imported || q === "imported").map((x) => '<button data-queue="' + x[0] + '" class="' + (x[0] === q ? "on" : "") + '" aria-pressed="' + (x[0] === q) + '" type="button">' + x[1] + (c[x[0]] ? " <b>" + c[x[0]] + "</b>" : "") + "</button>").join(""));
     $("#rv-hint").textContent = QUEUES.find((x) => x[0] === q)[2];
     $("#rv-hint").hidden = !$("#rv-hint").textContent;
     setHtml($("#rv-all"), q === "filed" && S.review.items.length > 1 ? '<button class="btn sm soft" data-rv="all-empty" type="button">' + icon("check") + "All " + S.review.items.length + " are empty</button>" : "");
@@ -1605,7 +1834,7 @@
     setHtml($("#rv-queue"), '<div class="card-title"><h3>' + QUEUES.find((x) => x[0] === S.review.queue)[1] + '</h3><span class="pill' + (S.review.queue === "review" ? " warn" : "") + '">' + (S.review.counts[S.review.queue] || items.length) + "</span></div>" +
       (S.review.queue === "review" && items.some((q) => q.species && q.confidence != null) ? '<button class="btn sm soft bulk-open" data-rv="bulk" type="button">' + icon("check") + "Confirm several at once</button>" : "") +
       '<div class="queue-list">' + items.map((q, idx) => '<button class="queue-item' + (idx === i ? " on" : "") + '" data-rv-jump="' + idx + '" type="button">' +
-        (q.snapshot_url ? imgHtml(q.snapshot_url, "thumb") : '<span class="thumb">' + icon("birds") + "</span>") +
+        (q.snapshot_url ? imgHtml(small(q.snapshot_url), "thumb") : '<span class="thumb">' + icon("birds") + "</span>") +
         '<span class="qi-main"><strong>' + esc(visitLabel(q)) + "</strong><span>" + esc(fmtTime(q.time || q.ts)) + "</span></span></button>").join("") + "</div>");
     if (top) $(".queue-list").scrollTop = top;
   }
@@ -1644,7 +1873,8 @@
             (conf != null ? '<span class="conf">Confidence<div class="bar-track"><i style="width:' + conf + '%"></i></div><b>' + conf + "%</b></span>" : "") + statusPill(v) + "</div>" +
           '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (v.camera ? " · " + esc(cameraLabel(v.camera)) : "") + "</div>" +
           guessesHtml(v) +
-          '<div class="form-grid"><label class="field">Correct species<input id="rv-species" list="species-list" placeholder="Start typing a species" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
+          '<div class="form-grid"><label class="field">Correct species<input id="rv-species" data-birds="one" placeholder="Start typing a species" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
+          alsoField(v, "rv-also") +
           '<label class="field">Notes<input id="rv-notes" placeholder="Optional notes" value="' + esc(v.notes || "") + '"></label></div>' +
           '<div class="review-actions">' + reviewButtons(v).map((x) => '<button class="btn' + x[2] + '" data-rv="' + x[0] + '" type="button">' + icon(x[3]) + x[1] + "</button>").join("") + "</div>" +
           '<p class="muted small kbd-hint">' + reviewButtons(v).filter((x) => x[4]).map((x) => "<kbd>" + x[4] + "</kbd> " + x[5]).join(" · ") + ' · <kbd>←</kbd> <kbd>→</kbd> move through the queue</p>' +
@@ -1709,7 +1939,7 @@
   /* Move on to the next visit at once; if saving fails, the visit returns to the queue. */
   async function reviewAction(action) {
     const { items, index } = S.review;
-    const v = items[index], queue = S.review.queue, pending = queue === "review";
+    const v = items[index], queue = S.review.queue, pending = queue === "review" || queue === "imported";
     if (!v || !reviewButtons(v).some((x) => x[0] === action)) return;
     const notes = $("#rv-notes").value;
     const species = $("#rv-species").value.trim();
@@ -1718,10 +1948,11 @@
     if (notes !== (v.notes || "")) json.notes = notes;
     if ((action === "confirm" || action === "correct") && species && (v.empty || species !== (v.species || ""))) json.species = species;
     if (action === "person") json.person = true;
+    if (action === "confirm" || action === "correct") json.also = alsoFrom(v, "rv-also");
     const call = action === "reopen" ? "/reopen" : action === "empty" || action === "person" ? "/empty" : "/confirm";
     items.splice(index, 1);
     if (pending) S.pending = Math.max(0, S.pending - 1);
-    else S.review.counts[queue]--;
+    if (queue !== "review") S.review.counts[queue]--;
     drawReview();
     reviewSaving++;
     const r = await api("/api/birds/review/" + v.id + call, { method: "POST", json });
@@ -1741,7 +1972,7 @@
       items.splice(at, 0, v);
       if (!wasEmpty && at <= S.review.index) S.review.index++; // stay on the visit being looked at
       if (pending) S.pending++;
-      else S.review.counts[queue]++;
+      if (queue !== "review") S.review.counts[queue]++;
       if (wasEmpty) drawReview();
       else if ($("#rv-main")) { drawReviewQueue(); renderNav(); paintBirdsNav(); }
     }
@@ -1843,9 +2074,10 @@
     const arrow = (by, name, ico, label) => '<button class="lb-nav ' + name + '" data-lb-step="' + by + '" type="button" aria-label="' + label + '"' + (list[index + by] ? "" : " disabled") + ">" + icon(ico) + "</button>";
     setHtml($("#lightbox"),
       '<div class="lb-media">' + media + arrow(-1, "prev", "chevLeft", "Previous visit") + arrow(1, "next", "chevRight", "Next visit") + "</div>" +
-      '<div class="lb-side"><div class="row"><h2 class="grow">' + esc(visitLabel(v)) + "</h2>" + statusPill(v) + '<button class="icon-btn" data-close type="button" aria-label="Close">' + icon("x") + "</button></div>" +
+      '<div class="lb-side"><div class="row"><h2 class="grow">' + esc(visitLabel(v)) + "</h2>" + statusPill(v) + '<button class="icon-btn star' + (v.favorite ? " on" : "") + '" data-star type="button" aria-pressed="' + !!v.favorite + '" aria-label="Favorite" title="Favorite">' + icon("star") + '</button><button class="icon-btn" data-close type="button" aria-label="Close">' + icon("x") + "</button></div>" +
       '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (conf != null && !v.empty ? " · " + conf + "% confidence" : "") + "</div>" +
-      '<label class="field">Species<input id="lb-species" list="species-list" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
+      '<label class="field">Species<input id="lb-species" data-birds="one" placeholder="Start typing a species" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
+      alsoField(v, "lb-also") +
       '<label class="field">Notes<textarea id="lb-notes" rows="3">' + esc(v.notes || "") + "</textarea></label>" +
       '<div class="review-actions"><button class="btn primary" data-lb="save" type="button">Save</button>' + (v.empty ? "" : '<button class="btn" data-lb="confirm" type="button">' + icon("check") + "Confirm</button>") + '' + (v.empty ? '<button class="btn" data-lb="reopen" type="button">Back to review</button>' : '<button class="btn" data-lb="empty" type="button">Mark empty</button>') + "</div>" +
       (v.clip_removed ? '<p class="muted small">Its clip was deleted ' + esc(fmtTime(v.clip_removed)) + ", as set under Birds > Settings.</p>" : "") +
@@ -1854,6 +2086,15 @@
       "</div>");
   }
 
+  async function starVisit() {
+    const v = lightbox.list[lightbox.index], on = !v.favorite;
+    const r = await api("/api/birds/visits/" + v.id, { method: "PATCH", json: { favorite: on } });
+    if (!r.ok) { toast(r.error, true); return; }
+    v.favorite = on;
+    const b = $("[data-star]");
+    if (b) { b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
+    toast(on ? "Added to your favorites" : "No longer a favorite");
+  }
   async function saveVisit(action) {
     const v = lightbox.list[lightbox.index];
     const species = $("#lb-species").value.trim();
@@ -1861,6 +2102,7 @@
     const json = {};
     if (notes !== (v.notes || "")) json.notes = notes;
     if (action !== "empty" && action !== "reopen" && species && (v.empty || species !== (v.species || ""))) json.species = species;
+    if (action !== "empty" && action !== "reopen") { const also = alsoFrom(v, "lb-also"); if (also) json.also = also; }
     if (action === "save" && !Object.keys(json).length) { closeOverlay(); return; }
     if (action === "save" && json.species) json.verified = true; // naming the bird settles the review; editing notes does not
     const buttons = $$("[data-lb]");
@@ -1873,6 +2115,91 @@
     toast("Visit updated");
     visitChanged(r.data.visit);
     if (lightbox && lightbox.list[lightbox.index].id === v.id) closeOverlay();
+  }
+
+  /* Life list: every kind of bird that has been here */
+  const MONTHS = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+  async function renderLife(body) {
+    body.innerHTML = skeletonGrid(6);
+    const r = await api("/api/birds/life-list");
+    if (!showing("birds", "life")) return;
+    if (!r.ok) return loadFailed(body, r);
+    const list = S.life = r.data.species, fresh = Date.now() - 7 * 86400e3;
+    body.innerHTML = list.length ? '<div class="life-head"><h3>' + list.length + (list.length === 1 ? " species" : " species") + '</h3><span class="muted small">Newest arrivals first</span></div><div class="visitor-grid">' + list.map((s, i) =>
+        '<button class="media-card" data-life="' + i + '" type="button"><div class="mc-img">' + (s.best ? imgHtml(small(s.best.snapshot_url)) : icon("birds")) + (toMs(s.first) > fresh ? '<span class="pill accent">New</span>' : "") + "</div>" +
+        '<div class="mc-body"><strong>' + esc(s.species) + "</strong><span>Since " + esc(fmtDay(s.first).replace(/^(Today|Yesterday)$/, (x) => x.toLowerCase())) + " · " + s.visits + (s.visits === 1 ? " visit" : " visits") + "</span></div></button>").join("") + "</div>"
+      : '<div class="card"><div class="empty">' + icon("birds") + "<strong>Your life list starts with the first bird</strong><span>Every new kind that visits is added here with its best picture.</span></div></div>";
+    $$("[data-life]", body).forEach((b) => b.addEventListener("click", () => openLife(list[b.dataset.life])));
+  }
+  function openLife(s) {
+    const top = Math.max(...s.months, 1), peak = s.hours.indexOf(Math.max(...s.hours));
+    const stat = (k, v) => '<div class="stat"><div class="k">' + k + '</div><div class="v sm">' + esc(v) + "</div></div>";
+    openSheet({ title: s.species,
+      body: (s.best ? '<img class="life-photo" src="' + esc(s.best.snapshot_url) + '" alt="' + esc(s.species) + '">' : "") +
+        '<div class="today-strip">' + stat("First visit", fmtTime(s.first)) + stat("Last visit", fmtTime(s.last)) + stat("Visits", s.visits) + stat("Days seen", s.days) + stat("Most at once", s.most) + stat("Busiest hour", new Date(2000, 0, 1, peak).toLocaleTimeString(undefined, { hour: "numeric" })) + "</div>" +
+        '<h4>Through the year</h4><div class="months" role="img" aria-label="Visits per month">' + s.months.map((n, i) => '<div title="' + n + '"><i style="height:' + Math.round((n / top) * 100) + '%"></i><span>' + MONTHS[i] + "</span></div>").join("") + "</div>" +
+        '<div class="row"><button class="btn primary" id="life-all" type="button">See all visits</button></div>' +
+        '<p class="muted small">To choose the picture yourself, open a visit and give it a star.</p>',
+      onMount: (el) => $("#life-all", el).addEventListener("click", () => { closeOverlay(); S.gallery.species = s.species; S.gallery.status = "birds"; S.gallery.q = ""; go("birds/gallery"); }) });
+  }
+
+  /* Squirrels and other animals. See animals.py. */
+  async function drawAnimals(admin, now) {
+    const r = now || await api("/api/animals"), box = $("#g-animals");
+    if (!box || !r.ok) { if (box) box.remove(); return; }
+    const d = r.data, taught = Object.entries(d.taught), n = taught.reduce((a, x) => a + x[1], 0), lately = Object.entries(d.lately);
+    box.innerHTML = '<div class="card-title"><h3>Squirrel alarm</h3><span class="pill' + (n ? " accent" : "") + '">' + (n ? "Learning from " + n + (n === 1 ? " visit" : " visits") : "Not taught yet") + "</span></div>" +
+      '<p class="muted small">' + (n ? "Roost knows " + taught.map((x) => esc(x[0]) + " (" + x[1] + ")").join(", ") + " and says so by itself. Correct it when it is wrong, and it gets better." : "The bird classifier has never seen a squirrel. Label one or more visits <strong>Squirrel</strong> under Review, and from then on Roost recognizes the next ones by likeness. " + d.animals.slice(1, 5).join(", ") + " and others work the same way.") +
+        (lately.length ? " Last 24 hours: " + lately.map((x) => esc(x[0]) + " " + x[1]).join(", ") + "." : "") + "</p>" +
+      (admin ? line("Recognize animals", switchHtml("an-learn", d.learn)) +
+        line("Switch on the camera's light", switchHtml("an-light", d.light), "For about 12 seconds, when one comes") + line("Sound the camera's alarm", switchHtml("an-siren", d.siren), "It is loud, for birds and neighbors too") +
+        '<div class="chips" role="group" aria-label="Which animals set it off">' + d.animals.map((a) => '<button class="chip' + (d.which.includes(a) ? " on" : "") + '" data-animal="' + a + '" aria-pressed="' + d.which.includes(a) + '" type="button">' + a + "</button>").join("") + "</div>" +
+        line("At most once every", selectHtml("an-pause", String(d.pause), [["2", "2 minutes"], ["10", "10 minutes"], ["30", "30 minutes"], ["60", "hour"]])) + '<p class="muted small">Roost has to see the recording first, so this comes some 20 seconds after the animal. It uses a little of the battery.</p>' : "");
+    if (!admin) return;
+    const save = async (json) => { const s = await api("/api/animals", { method: "POST", json }); if (!s.ok) toast(s.error, true); drawAnimals(admin, s.ok ? s : null); };
+    ["learn", "light", "siren"].forEach((k) => $("#an-" + k).addEventListener("change", (e) => save({ [k]: e.target.checked })));
+    $("#an-pause").addEventListener("change", (e) => save({ pause: Number(e.target.value) }));
+    $$("[data-animal]", box).forEach((b) => b.addEventListener("click", () => save({ which: d.which.includes(b.dataset.animal) ? d.which.filter((x) => x !== b.dataset.animal) : d.which.concat(b.dataset.animal) })));
+  }
+
+  /* Garden: what is in the feeder, and the weather. See garden.py. */
+  async function renderGarden(body, now) {
+    if (!now) body.innerHTML = skeletonCard(6);
+    const r = now || await api("/api/garden");
+    if (!showing("birds", "garden")) return;
+    if (!r.ok) return loadFailed(body, r);
+    const d = r.data, admin = !S.auth.enabled || S.auth.role === "admin", w = d.weather, deg = d.fahrenheit ? "°F" : "°C";
+    const temp = (c) => Math.round(d.fahrenheit ? c * 9 / 5 + 32 : c) + deg, bars = (rows, label) => { const top = Math.max(...rows.map((x) => x.per_hour), 0.01); return rows.map((x) => '<div class="bar-row"><span class="name">' + esc(label(x)) + '</span><div class="bar-track"><i style="width:' + Math.round((x.per_hour / top) * 100) + '%"></i></div><span class="num" title="' + x.hours + ' hours">' + x.per_hour + "</span></div>").join(""); };
+    const last = d.log.find((e) => e.what === "refill");
+    body.innerHTML = '<div class="garden">' + (d.maybe_empty ? '<div class="banner">' + icon("info") + "<div><strong>Is the feeder empty?</strong> There are far fewer birds than usual since yesterday.</div></div>" : "") +
+      '<div class="two-col"><section class="card pad"><div class="card-title"><h3>Feeder log</h3><span class="muted small">' + (last ? "Refilled " + ago(last.ts) : "") + "</span></div>" +
+        '<form id="g-log" class="stack"><div class="form-grid"><label class="field">What<select id="g-what">' + Object.entries(d.kinds).map(([k, v]) => '<option value="' + k + '">' + v + "</option>").join("") + '</select></label>' +
+        '<label class="field" id="g-seed-box">Seed<input id="g-seed" list="g-seeds" placeholder="Black oil sunflower" maxlength="60"><datalist id="g-seeds">' + d.seeds.map((s) => '<option value="' + esc(s) + '"></option>').join("") + '</datalist></label></div>' +
+        '<label class="field">Note<input id="g-note" placeholder="Optional" maxlength="300"></label><div class="row"><button class="btn primary" type="submit">' + icon("plus") + "Add</button></div></form>" +
+        (d.log.length ? '<div class="list g-list">' + d.log.slice(0, 12).map((e) => '<div class="list-row static"><span class="li-label">' + esc(d.kinds[e.what]) + (e.seed ? ": " + esc(e.seed) : "") + "<small>" + esc(fmtTime(e.ts)) + (e.note ? " · " + esc(e.note) : "") + '</small></span><button class="icon-btn" data-unlog="' + e.id + '" type="button" aria-label="Delete this entry">' + icon("x") + "</button></div>").join("") + "</div>" : '<p class="muted small">Note every refill, and Roost shows which seed brings which birds.</p>') + "</section>" +
+      '<section class="card pad"><div class="card-title"><h3>Which seed brings the birds</h3></div>' + (d.by_seed.length ? d.by_seed.map((s) => '<div class="g-seed"><div class="row"><strong class="grow">' + esc(s.seed) + "</strong><span>" + s.per_day + ' visits a day</span></div><small class="muted">' + s.days + (s.days === 1 ? " day" : " days") + (s.species.length ? " · " + s.species.map((x) => esc(x.species) + " " + x.count).join(", ") : "") + "</small></div>").join("") : '<p class="muted small">This fills up after the first refill you note.</p>') + "</section></div>" +
+      '<section class="card pad section-gap"><div class="card-title"><h3>Weather and birds</h3>' + (d.now ? '<span class="pill accent">' + temp(d.now.temp) + (d.now.snow > 0 ? ", snow" : d.now.rain >= 0.1 ? ", rain" : "") + " now</span>" : "") + "</div>" +
+        (d.place ? '<p class="muted small">' + esc(d.place.name) + (d.error ? " · " + esc(d.error) : "") + (admin ? ' · <button class="linkish" id="g-change" type="button">Change</button> · <button class="linkish" id="g-unit" type="button">Show ' + (d.fahrenheit ? "°C" : "°F") + "</button>" : "") + "</p>" +
+          (w && w.hours > 5 ? '<div class="two-col"><div><h4>Visits an hour by temperature</h4>' + bars(w.temps, (x) => x.from + " to " + x.to + deg) + "</div><div><h4>Visits an hour by weather</h4>" + bars(w.kinds, (x) => x.kind) + "</div></div>" + '<p class="muted small">From ' + w.hours + " daytime hours. More days make it more telling.</p>" : '<p class="muted small">Roost is collecting. Come back in a day or two.</p>')
+        : '<p class="muted small">Choose where your feeder is, and Roost compares visits with temperature, rain, snow and wind. It asks Open-Meteo, a free weather service, which learns the rough position (about a kilometer) and nothing else.</p>' + (admin ? "" : '<p class="muted small">Only the admin can set this up.</p>')) +
+        (admin ? '<form id="g-find" class="row"' + (d.place ? " hidden" : "") + '><input class="input grow" id="g-town" placeholder="Your town" aria-label="Your town" maxlength="80"><button class="btn" type="submit">Find</button></form><div id="g-places" class="list"></div>' : "") + '</section><section class="card pad section-gap stack" id="g-animals"></section></div>';
+    drawAnimals(admin);
+    const post = async (path, json) => { const s = await api(path, { method: "POST", json }); if (!s.ok) { toast(s.error, true); return false; } await renderGarden(body, s); return true; };
+    $("#g-what").addEventListener("change", (e) => { $("#g-seed-box").hidden = e.target.value !== "refill"; });
+    $("#g-log").addEventListener("submit", async (e) => { e.preventDefault(); const what = val("g-what"); if (await post("/api/garden/log", { what, seed: what === "refill" ? val("g-seed") : "", note: val("g-note") })) toast("Noted"); });
+    $$("[data-unlog]", body).forEach((b) => b.addEventListener("click", () => post("/api/garden/unlog", { id: Number(b.dataset.unlog) })));
+    if (!admin) return;
+    if (d.place) {
+      $("#g-change").addEventListener("click", () => { $("#g-find").hidden = false; $("#g-town").focus(); });
+      $("#g-unit").addEventListener("click", () => post("/api/garden", { fahrenheit: !d.fahrenheit }));
+    }
+    $("#g-find").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const s = await api("/api/garden/places?q=" + encodeURIComponent(val("g-town")));
+      if (!s.ok) { toast(s.error, true); return; }
+      $("#g-places").innerHTML = s.data.places.length ? s.data.places.map((p, i) => '<button class="list-row" data-place="' + i + '" type="button"><span class="li-ico">' + icon("pin") + '</span><span class="li-label">' + esc(p.name) + "</span></button>").join("") : '<p class="muted small">No town with that name. Try one nearby.</p>';
+      $$("[data-place]").forEach((b) => b.addEventListener("click", async () => { if (await post("/api/garden", { place: s.data.places[b.dataset.place] })) toast("Weather is on its way"); }));
+    });
   }
 
   /* Patterns */
@@ -1915,9 +2242,18 @@
   function hourLabel(h) { h = Number(h); const ap = h >= 12 ? "PM" : "AM"; const hh = h % 12 === 0 ? 12 : h % 12; return hh + " " + ap; }
 
   /* Dataset & model */
+  /* What Roost has learned from confirmed visits. See animals.py. */
+  function learnedHtml(b) {
+    if (!b || !b.learned) return "";
+    const pct = (a, of) => (of ? Math.round((a / of) * 100) + "%" : "—");
+    return '<div class="card pad section-gap"><div class="card-title"><h3>Learned from your birds</h3><span class="pill accent">' + b.learned + " confirmed visits</span></div>" +
+      (b.asked ? '<div class="today-strip"><div class="stat"><div class="k">Right when it speaks up</div><div class="v sm">' + pct(b.right, b.named) + '</div></div><div class="stat"><div class="k">Speaks up</div><div class="v sm">' + pct(b.named, b.asked) + "</div></div></div>" : "") +
+      '<p class="muted small" style="margin-top:12px">When the classifier is not sure, Roost compares the visit with the ones you confirmed, and takes their name if they agree. The numbers come from asking it about each confirmed visit without telling it the answer.</p></div>';
+  }
+
   async function renderDataset(body) {
     body.innerHTML = skeletonCard(5) + '<div class="two-col section-gap">' + skeletonCard(8) + skeletonCard(5) + "</div>";
-    const [ds, model] = await Promise.all([api("/api/birds/dataset"), api("/api/birds/model")]);
+    const [ds, model, learn] = await Promise.all([api("/api/birds/dataset"), api("/api/birds/model"), api("/api/animals")]);
     if (!showing("birds", "dataset")) return;
     if (!ds.ok || !model.ok) return loadFailed(body, ds.ok ? model : ds);
     const d = ds.data, m = model.data;
@@ -1933,7 +2269,7 @@
     body.innerHTML =
       '<div class="card pad"><div class="card-title"><h3>Labeled dataset</h3><div class="row"><button class="btn sm" data-export="csv" type="button">' + icon("download") + 'Export CSV</button><button class="btn sm" data-export="json" type="button">' + icon("download") + "Export JSON</button></div></div>" +
         '<div class="today-strip">' + kpis.map((k) => '<div class="stat"><div class="k">' + k[0] + '</div><div class="v sm">' + esc(k[1]) + "</div></div>").join("") + "</div>" +
-      "</div>" +
+      "</div>" + learnedHtml(learn.ok && learn.data.birds) +
       '<div class="two-col section-gap">' +
         '<div class="card pad"><div class="card-title"><h3>Classifier</h3>' + (active ? '<span class="pill ' + (active === "pending" ? "warn" : "ok") + '">' + esc(active === "pending" ? "Pending-review mode" : "Active: " + active) + "</span>" : "") + "</div>" +
           (note ? '<p class="muted small" style="margin-bottom:12px">' + esc(note) + "</p>" : "") +
@@ -2087,7 +2423,7 @@
     const sdMode = setting("sd", "sdCardVideoMode", null);
     view.innerHTML =
       '<div class="two-col"><div class="card pad"><div class="card-title"><h3>SD Card Video</h3><span class="pill accent">' + esc(sdMode === "eventual" ? "Event" : sdMode ? titleCase(sdMode) : "—") + "</span></div>" +
-        '<p class="muted small">When motion wakes the camera, it records to its microSD card and Roost collects the recording. While it is awake, Roost records the motion itself. Older ones and everything else on the card are here:</p><button class="btn sm" data-go="library/card" type="button">' + icon("sd") + "Look at the SD card</button></div>" +
+        '<p class="muted small">When motion wakes the camera, it records to its microSD card and Roost collects the recording. While it is awake, Roost records the motion itself. Older ones and everything else on the card are here:</p><button class="btn sm" data-go="library/card" type="button">' + icon("sd") + "Look at the SD card</button> " + '<button class="btn sm" data-action="import" type="button">' + icon("download") + 'Import recordings</button> <button class="btn sm" data-action="lapses" type="button">' + icon("videoSet") + "Timelapse</button></div>" +
         '<div class="card pad"><div class="card-title"><h3>Local Storage</h3><span class="muted small">' + (disk.free != null ? bytes(disk.free) + " free" : "—") + "</span></div>" +
         '<div class="storage-bar' + (diskPct >= 90 ? " full" : "") + '" title="' + (diskPct != null ? "Server disk " + diskPct + "% full" : "") + '"><i style="width:' + (diskPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " using " + bytes(media) + "</p>" + (diskPct >= 90 ? '<p class="small disk-low">The server disk is ' + diskPct + "% full. Roost only deletes the clips of empty visits by itself, as set under Birds > Settings, so free some space soon.</p>" : "") + "</div></div>" +
       '<div class="filterbar section-gap"><div class="seg" id="lib-type"></div><button class="chip" id="lib-empties" type="button"></button>' +
@@ -2187,7 +2523,7 @@
         '<a class="icon-btn" href="' + esc(c.url) + '" download aria-label="Download clip">' + icon("download") + "</a></div></div>";
     }
     const v = it.v;
-    return '<div class="clip-card" data-snapshot="' + esc(v.id) + '"><button class="cc-open" data-visit="' + esc(v.id) + '" type="button" aria-label="Open ' + esc(visitLabel(v)) + '">' + imgHtml(v.snapshot_url) + "</button>" +
+    return '<div class="clip-card" data-snapshot="' + esc(v.id) + '"><button class="cc-open" data-visit="' + esc(v.id) + '" type="button" aria-label="Open ' + esc(visitLabel(v)) + '">' + imgHtml(small(v.snapshot_url)) + "</button>" +
       '<div class="cc-body"><span class="pill">Snapshot</span><div class="grow"><strong>' + esc(visitLabel(v)) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + "</small></div>" + statusPill(v) + "</div></div>";
   }
 
@@ -2205,10 +2541,82 @@
     if (!onCard()) return;
     if (!r.ok) return loadFailed(view, r);
     card.data = r.data;
-    view.innerHTML = '<div class="row card-head"><button class="btn sm" data-go="library" type="button">' + icon("chevLeft") + 'Library</button><h2 class="grow">SD card</h2></div>' + camerasHtml() +
+    view.innerHTML = '<div class="row card-head"><button class="btn sm" data-go="library" type="button">' + icon("chevLeft") + 'Library</button><h2 class="grow">SD card</h2><button class="btn sm soft" data-action="import" type="button">' + icon("download") + "Import</button></div>" + camerasHtml() +
       '<div class="card pad" id="card-state" role="status"></div><div class="timeline section-gap" id="card-list"></div><div class="more-row" id="card-more"></div>';
     drawCard();
     if (!card.data.at && !card.data.reading && cameraState() !== "offline") refreshCard(); else if (card.data.reading) waitForCard();
+  }
+
+  /* Bring recordings in from the card in the camera, or from this computer. See importer.py. */
+  let importTimer = null, importing = null; // importing: files of this computer on their way, { total, at, stop }
+  async function openImport() {
+    const [r, c] = await Promise.all([api("/api/import"), api("/api/card")]);
+    if (!r.ok) { toast(r.error, true); return; }
+    const files = c.ok ? c.data.files.filter((f) => f.kind === "video" && !f.clip) : [], days = (n) => files.filter((f) => !n || (f.time || 0) > Date.now() / 1000 - n * 86400);
+    const option = (n, label) => { const l = days(n); return [n, label + " (" + l.length + ", " + bytes(l.reduce((a, f) => a + f.size, 0)) + ")"]; };
+    openSheet({ title: "Import recordings",
+      body: '<p class="muted small">Roost keeps the time they were made, names the birds, and lines them up so you can label them. What is in the Library already is left out.</p><div id="im-state" role="status"></div>' +
+        "<h4>From the card in the camera</h4>" + (files.length
+          ? '<label class="field">Which ones' + selectHtml("im-days", "0", [option(1, "Last 24 hours"), option(7, "Last 7 days"), option(30, "Last 30 days"), option(0, "Everything new")]) + '</label><p class="muted small">They come over Wi-Fi, which keeps the camera awake and uses its battery. For a lot of them, put the card in your computer instead.</p><button class="btn primary" id="im-card" type="button">' + icon("sd") + "Import from the camera</button>"
+          : '<p class="muted small">' + (c.ok && c.data.at ? "Everything on the card is in the Library already." : "Roost has not read the card yet. Look at the SD card first.") + "</p>") +
+        '<h4>From this computer</h4><p class="muted small">Put the SD card in your computer and choose its DCIM folder, or pick single files.</p><div class="row"><button class="btn primary" id="im-folder" type="button">' + icon("upload") + 'Choose folder</button><button class="btn" id="im-files" type="button">Choose files</button></div>' +
+        '<input type="file" id="im-folder-in" webkitdirectory multiple hidden><input type="file" id="im-files-in" accept="video/mp4,image/jpeg,.mp4,.jpg" multiple hidden>' +
+        line("Let me check every label", switchHtml("im-check", r.data.check), "Off: birds Roost is sure about are confirmed by themselves"),
+      onClose: () => { clearTimeout(importTimer); },
+      onMount: (el) => {
+        drawImport(r.data);
+        followImport();
+        const card_ = $("#im-card", el);
+        if (card_) card_.addEventListener("click", async () => {
+          const n = Number(val("im-days"));
+          const s = await api("/api/import/card", { method: "POST", json: { ...(n ? { days: n } : {}), check: chk("im-check") } });
+          if (!s.ok) { toast(s.error, true); return; }
+          drawImport(s.data); followImport();
+        });
+        for (const what of ["folder", "files"]) {
+          $("#im-" + what, el).addEventListener("click", () => $("#im-" + what + "-in", el).click());
+          $("#im-" + what + "-in", el).addEventListener("change", (e) => uploadAll(Array.from(e.target.files), chk("im-check")));
+        }
+      } });
+  }
+  async function uploadAll(files, check) {
+    files = files.filter((f) => /\.(mp4|jpe?g)$/i.test(f.name) && !/\.thumbnail\.jpg$/i.test(f.name)).sort((a, b) => a.lastModified - b.lastModified);
+    if (!files.length) { toast("There are no recordings in there", true); return; }
+    if (importing) { toast("An import is running already", true); return; }
+    const run = importing = { total: files.length, at: 0, stop: false };
+    for (const f of files) {
+      if (run.stop) break;
+      drawImport();
+      const r = await api("/api/import/file?name=" + encodeURIComponent(f.webkitRelativePath || f.name) + "&modified=" + f.lastModified + (check ? "" : "&check=0"), { method: "POST", body: f });
+      if (!r.ok && (r.status === 0 || r.status === 401 || r.status === 403)) { toast("The import stopped: " + r.error, true); break; }
+      if (!r.ok) toast(f.name + ": " + r.error, true);
+      run.at++;
+    }
+    importing = null;
+    const r = await api("/api/import");
+    if (r.ok) { drawImport(r.data); if (r.data.done) toast(r.data.done + (r.data.done === 1 ? " recording" : " recordings") + " imported"); }
+  }
+  let importState = null;
+  function drawImport(d) {
+    d = importState = d || importState;
+    const box = $("#im-state");
+    if (!box || !d) return;
+    const total = importing ? importing.total : d.done + d.known + d.failed.length + d.left, at = importing ? importing.at : total - d.left, busy = importing || d.running;
+    if (!busy && !d.started) { box.innerHTML = ""; return; }
+    setHtml(box, '<div class="banner info import-state"><div class="grow"><strong>' + (busy ? "Importing " + Math.min(at + 1, total) + " of " + total : "Import finished") + "</strong>" +
+      (busy ? '<div class="bar-track"><i style="width:' + Math.round((at / Math.max(1, total)) * 100) + '%"></i></div>' : "") +
+      '<div class="small">' + [d.done + " imported", d.known ? d.known + " there already" : "", d.failed.length ? d.failed.length + " did not work (" + esc(d.failed[d.failed.length - 1].why) + ")" : "", !importing && d.left ? bytes(d.left_bytes) + " to go" : ""].filter(Boolean).join(" · ") + "</div>" +
+      (d.note && d.note !== "stopped" ? '<div class="small">' + esc(d.note) + "</div>" : "") + "</div>" +
+      (busy ? '<button class="btn sm" data-action="import-stop" type="button">Stop</button>' : d.to_label ? '<button class="btn sm primary" data-action="import-label" type="button">Label ' + d.to_label + "</button>" : "") + "</div>");
+  }
+  function followImport() {
+    clearTimeout(importTimer);
+    importTimer = setTimeout(async () => {
+      if (!$("#im-state")) return;
+      const r = await api("/api/import");
+      if (r.ok) drawImport(r.data);
+      followImport();
+    }, 3000);
   }
 
   function drawCardState() {
@@ -2509,6 +2917,7 @@
         (S.auth.enabled ? row("signout", "key", "Sign Out", "", "Signed in as " + esc(titleCase(S.auth.role || "viewer")))
           : '<div class="list-row static"><span class="li-ico">' + icon("key") + '</span><span class="li-label">Sign-in<small>Set a password under Remote Access to require it</small></span><span class="li-value">Off</span></div>') +
         row("install", "wrench", "Installation Guide") +
+        (!S.auth.enabled || S.auth.role === "admin" ? row("updates", "cloud", "Updates", "", "The Roost server itself") : "") +
         row("about", "about", "About Roost") +
       "</div>";
   }
@@ -2525,7 +2934,43 @@
     if (a === "live") return openLive();
     if (a === "cameralink") return openCameraLink();
     if (a === "install") return openSheet({ title: "Installation Guide", body: sdGuideHtml(""), onMount: bindSdGuide });
+    if (a === "updates") return openUpdates();
     if (a === "about") return openAbout();
+  }
+
+  /* New versions of the server. See updates.py. */
+  async function openUpdates() {
+    openSheet({ title: "Updates", body: '<div id="up-body">' + skeletonLines(5) + "</div>" });
+    const r = await api("/api/updates");
+    if (r.ok) drawUpdates(r.data); else toast(r.error, true);
+  }
+  function drawUpdates(d) {
+    const box = $("#up-body"), l = d.latest;
+    if (!box) return;
+    const state = d.busy ? [ "info", d.busy + "…" ] : d.error ? ["info", d.error] : d.newer ? ["cloud", "Version " + l.version + " is out"] : l ? ["check", "This is the latest version"] : ["info", "Not checked yet"];
+    box.innerHTML = '<div class="banner info" role="status">' + icon(state[0]) + "<div><strong>" + esc(state[1]) + "</strong><div>This is version " + esc(d.version) + (d.checked ? ", checked " + ago(d.checked) : "") + "</div></div></div>" +
+      (d.failed ? '<div class="banner">' + icon("info") + "<div>Version " + esc(d.failed) + " did not stay up, so Roost went back to this one.</div></div>" : "") +
+      (d.newer && l.notes ? '<div class="up-notes">' + esc(l.notes) + "</div>" : "") +
+      '<div class="row">' + (d.newer && d.can_install && l.ready ? '<button class="btn primary" id="up-install" type="button"' + (d.busy ? " disabled" : "") + ">Install " + esc(l.version) + "</button>" : "") + '<button class="btn" id="up-check" type="button">Check now</button>' + (d.newer ? '<a class="btn" href="' + esc(l.page) + '" target="_blank" rel="noopener">On GitHub</a>' : "") + "</div>" +
+      (d.can_install ? "" : '<p class="muted small">Roost was started without its launcher, so it can tell you about new versions but not install them.</p>') +
+      line("Look for new versions once a day", switchHtml("up-on", d.check), "Asks GitHub, which sees your server's address and nothing else") +
+      (d.can_install ? line("Install them by itself", switchHtml("up-auto", d.auto), "While nobody is watching. The database is backed up first, and a version that does not stay up is taken back") +
+        line("At", selectHtml("up-hour", String(d.hour), Array.from({ length: 24 }, (x, h) => [String(h), (h % 12 || 12) + (h < 12 ? " AM" : " PM")]))) : "");
+    const post = async (path, json) => { const s = await api("/api/updates" + path, { method: "POST", json: json || {} }); if (s.ok) drawUpdates(s.data); else toast(s.error, true); return s.ok; };
+    $("#up-check").addEventListener("click", (e) => { e.target.disabled = true; post("/check"); });
+    $("#up-on").addEventListener("change", (e) => post("", { check: e.target.checked }));
+    if ($("#up-auto")) { $("#up-auto").addEventListener("change", (e) => post("", { auto: e.target.checked })); $("#up-hour").addEventListener("change", (e) => post("", { hour: Number(e.target.value) })); }
+    if ($("#up-install")) $("#up-install").addEventListener("click", async (e) => {
+      e.target.disabled = true; e.target.textContent = "Installing…";
+      if (!(await post("/install"))) { e.target.disabled = false; e.target.textContent = "Install " + l.version; return; }
+      for (let i = 0; i < 60; i++) {
+        await new Promise((res) => setTimeout(res, 2000));
+        const s = await api("/api/updates");
+        if (s.ok && s.data.version !== d.version) { location.reload(); return; }
+        if (s.ok && s.data.failed === l.version) { drawUpdates(s.data); return; }
+      }
+      toast("Roost has not come back yet. Look at its log.", true);
+    });
   }
 
   const LIVE_LABEL = { live: "Playing", idle: "Ready", connecting: "Connecting…", offline: "Not reachable", off: "Off" };
@@ -2576,8 +3021,21 @@
   const ago = (t) => { const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 60 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; };
 
   /* The camera's own connection: how it finds Roost, the SD card files, restart and updates. */
+  /* How soon the camera sleeps, and how often it looks in. Kept with the connection, because the server decides it. */
+  function lingerLines(d) {
+    return line("After a recording", selectHtml("su-linger", d.linger || 0, [[0, "Sleep right away"], [5, "Stay on for 5 seconds"], [15, "Stay on for 15 seconds"], [45, "Stay on for 45 seconds"]]), "Every second awake uses battery") +
+      line("While asleep, look in every", selectHtml("su-look", d.look_in || 15, [[5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "Hour"], [180, "3 hours"]]), "Only when Roost cannot wake it from here");
+  }
+  async function saveLinger(d) {
+    const linger = Number(val("su-linger")), look = Number(val("su-look"));
+    if (val("su-linger") == null || (linger === (d.linger || 0) && look === (d.look_in || 15))) return true;
+    const r = await api("/api/camera/setup", { method: "POST", json: { linger, look_in: look } });
+    if (!r.ok) toast(r.error, true);
+    return r.ok;
+  }
+  const SAVERS = [["always", "Always"], ["schedule", "Only in the hours set under Power Settings"], ["never", "Never, stay awake"]];
   async function openCameraLink() {
-    const r = await api("/api/camera");
+    const [r] = await Promise.all([api("/api/camera"), S.settings ? null : loadSettings()]);
     if (!r.ok) { toast(r.error, true); return; }
     let m = r.data, timer = null;
     const remote = await api("/api/remote");
@@ -2612,6 +3070,14 @@
           '<label class="field">Roost at home<input name="home" value="' + esc(m.home || homeGuess) + '" placeholder="192.168.1.20:8787" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
           '<label class="field">Roost from anywhere<input name="url" value="' + esc(m.url || away.url || "") + '" placeholder="https://roost.example.com" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
           '<p class="muted small">The camera uses the home address when it answers, and the web address on any other Wi-Fi.' + (away.enabled ? "" : " <strong>Turn on Remote Access too, or Roost refuses the camera when it calls from outside.</strong>") + "</p>" +
+          '<details class="setup-more"><summary>Wi-Fi for the camera</summary><p class="muted small">Only for a new camera, or one that moves to another Wi-Fi. Leave this empty if the camera is on your Wi-Fi already. Its own Wi-Fi stays its first choice while that is in reach. The password goes on the SD card only, Roost does not keep it.</p>' +
+            '<label class="field">Wi-Fi name<input name="wifi" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="2.4 GHz network"></label><label class="field">Wi-Fi password<input name="wifipw" type="password" maxlength="63" autocomplete="new-password"></label></details>' +
+          '<details class="setup-more"><summary>How it behaves</summary>' +
+            line("Battery saver", selectHtml("su-saver", setting("power", "batterySaver", "always"), SAVERS), "It sleeps when nobody is watching. Motion still wakes it") +
+            line("Motion sensitivity", selectHtml("su-sens", setting("pir", "pirSensitivity", "high"), [["high", "High"], ["mid", "Medium"], ["low", "Low"]])) +
+            line("Length of a recording", selectHtml("su-len", setting("pir", "sdCardPirRecordTime", "10s"), DURATIONS), "Shorter ones save battery") +
+            line("Pause between recordings", selectHtml("su-cool", setting("pir", "pirCooldown", "60s"), COOLDOWNS), "A longer pause saves battery when birds stay for a while") +
+            lingerLines(m) + "</details>" +
           '<label class="check"><input name="install" type="checkbox"' + (m.install === "yes" ? " checked" : "") + "> Keep Roost on the camera when the card is taken out</label>" +
           '<label class="check"><input name="high" type="checkbox"' + (m.live_quality === "high" ? " checked" : "") + "> Send full quality from away from home too (needs a fast connection there)</label>" +
           '<label class="check"><input name="auto" type="checkbox"' + (m.auto_update !== "no" ? " checked" : "") + "> Update the camera software by itself when Roost brings a new version</label>" +
@@ -2665,13 +3131,13 @@
           const res = await api("/api/camera/setup", { method: "POST", json: { home: fd.get("home").trim(), url: fd.get("url").trim(), install: fd.get("install") != null ? "yes" : "no", live_quality: fd.get("high") != null ? "high" : "normal", auto_update: fd.get("auto") != null ? "yes" : "no", lan_feed: fd.get("lan") != null ? "yes" : "no" } });
           out.hidden = res.ok;
           if (!res.ok) { out.textContent = res.error; return; }
+          if (!(await saveLinger(res.data))) return;
+          if (!(await saveSettings({ power: { batterySaver: val("su-saver") }, pir: { pirSensitivity: val("su-sens"), sdCardPirRecordTime: val("su-len"), pirRecordTime: val("su-len"), pirCooldown: val("su-cool") } }, true))) return;
           show(res.data);
-          const a = document.createElement("a");
-          a.href = camUrl("/api/camera/card.zip");
-          a.download = "roost-sd-card.zip";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+          const zip = await fetch(camUrl("/api/camera/card.zip"), { method: "POST", credentials: "same-origin", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ wifi_name: fd.get("wifi"), wifi_password: fd.get("wifipw") }) }).catch(() => null);
+          if (!zip || !zip.ok) { const why = zip ? await zip.json().catch(() => ({})) : {}; out.textContent = why.error || "The files could not be made"; out.hidden = false; return; }
+          downloadBlob(await zip.blob(), "roost-sd-card.zip");
+          e.target.wifipw.value = "";
         });
       },
       onClose: () => { clearTimeout(timer); if (S.route.tab === "home") refreshHome(); else loadStatus(); },
@@ -2732,7 +3198,7 @@
       title: "Device Management",
       body: S.cameraHidden
         ? '<div class="empty">' + icon("camera") + "<strong>Camera hidden</strong><button class=\"btn soft\" data-unhide type=\"button\">Show camera again</button></div>"
-        : '<div class="list"><div class="list-row static"><span class="cam-avatar" style="width:40px">' + FEEDER_SMALL + '</span><span class="li-label">' + esc(cameraName()) + "<small>" + esc(locationName()) + " · Battery " + esc(batteryText()) + " · Wi-Fi " + esc(wifiLabel()) + "</small></span>" + '<span class="pill ' + (cameraState() === "online" ? "ok" : "warn") + '">' + esc(titleCase(cameraState())) + "</span></div>" +
+        : '<div class="list"><div class="list-row static"><span class="cam-avatar" style="width:40px">' + emblemOf() + '</span><span class="li-label">' + esc(cameraName()) + "<small>" + esc(locationName()) + " · Battery " + esc(batteryText()) + " · Wi-Fi " + esc(wifiLabel()) + "</small></span>" + '<span class="pill ' + (cameraState() === "online" ? "ok" : "warn") + '">' + esc(titleCase(cameraState())) + "</span></div>" +
           '<button class="list-row" data-cs type="button"><span class="li-ico">' + icon("gear") + '</span><span class="li-label">Camera Settings</span><span class="chev">' + icon("chevRight") + "</span></button>" +
           '<button class="list-row" data-share type="button"><span class="li-ico">' + icon("share") + '</span><span class="li-label">Share</span><span class="chev">' + icon("chevRight") + "</span></button></div>" +
           '<div class="card pad"><div class="card-title"><h3>Telemetry</h3></div>' +
@@ -2870,6 +3336,26 @@
     const sheet = openSheet({ title: "Share", body: '<div aria-busy="true">' + skeletonLines(6) + "</div>" });
     await drawShare(sheet);
   }
+  /* The page with the day's birds, for anybody with its address. See public_page.py. */
+  async function drawPublic(body, now) {
+    const r = now || await api("/api/public-page");
+    if (!r.ok || !body.isConnected) return;
+    let box = $("#public-page", body);
+    if (!box) { body.insertAdjacentHTML("afterbegin", '<section class="card pad stack" id="public-page"></section>'); box = $("#public-page", body); }
+    const d = r.data, link = d.path ? (d.base || location.origin) + d.path : "";
+    box.innerHTML = line("Public page with today's birds", switchHtml("pb-on", d.on), "Pictures, names and counts for anyone with the link. No live video and no way into your Roost") +
+      (d.on ? '<div class="code">' + esc(link) + '</div><div class="row"><button class="btn sm primary" id="pb-copy" type="button">' + icon("copy") + 'Copy link</button><a class="btn sm" href="' + esc(link) + '" target="_blank" rel="noopener">Open</a><button class="btn sm" id="pb-new" type="button">New address</button></div>' +
+        '<label class="field">Title<input id="pb-title" maxlength="60" value="' + esc(d.title) + '"></label>' + line("Show the time of each visit", switchHtml("pb-times", d.times)) + line("Show the recap of the day", switchHtml("pb-recap", d.recap)) : "");
+    const save = async (json) => { const s = await api("/api/public-page", { method: "POST", json }); if (s.ok) drawPublic(body, s); else toast(s.error, true); };
+    $("#pb-on").addEventListener("change", (e) => save({ on: e.target.checked }));
+    if (!d.on) return;
+    $("#pb-copy").addEventListener("click", () => copyText(link));
+    $("#pb-new").addEventListener("click", () => { if (confirm("Make a new address? The old link stops working.")) save({ new_address: true }); });
+    $("#pb-title").addEventListener("change", (e) => save({ title: e.target.value }));
+    $("#pb-times").addEventListener("change", (e) => save({ times: e.target.checked }));
+    $("#pb-recap").addEventListener("change", (e) => save({ recap: e.target.checked }));
+  }
+
   async function drawShare(sheet, created) {
     const r = await api("/api/shares");
     const body = $(".sheet-body", sheet);
@@ -2887,6 +3373,7 @@
         (shares.length ? '<div class="list">' + shares.map((s) => '<div class="list-row static"><span class="li-ico">' + icon(s.role === "operator" ? "gear" : "eye") + '</span><span class="li-label">' + esc(s.name || "Share") + "<small>" + esc(titleCase(s.role || "viewer")) + (s.expires ? " · expires " + esc(fmtTime(s.expires)) : "") + (s.revoked ? " · revoked" : "") + "</small></span>" +
           (s.revoked ? '<span class="pill">Revoked</span>' : '<button class="btn sm danger" data-revoke="' + esc(s.id) + '" type="button">Revoke</button>') + "</div>").join("") + "</div>"
           : '<p class="muted small">No share links yet.</p>') + "</div>";
+    drawPublic(body);
     const form = $("#share-form", body);
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -2943,7 +3430,7 @@
       (S.applied === false ? '<div class="banner info">' + icon("info") + "<div>" + (controlNote() || "The camera is not ready for settings yet.") + " Settings you save are sent when it is ready.</div></div>" : "") +
       (!S.settings ? '<div class="banner">' + icon("info") + "<div>Camera settings could not be loaded from the server.</div></div>" : "") +
       '<section class="card cam-status"><div class="cs-top"><h2>' + esc(cameraName()) + '</h2><span class="batt" style="display:inline-flex;align-items:center;gap:3px;color:var(--text-2);font-weight:600">' + batteryIcon() + "<span>" + esc(batteryText()) + "</span>" + (isCharging() ? '<span style="color:#7ccf3f">' + icon("bolt") + "</span>" : "") + "</span></div>" +
-        '<div class="cs-body"><div class="feeder-art">' + FEEDER + '</div><div class="cs-lines">' +
+        '<div class="cs-body"><div class="feeder-art">' + emblemOf() + '</div><div class="cs-lines">' +
           '<div><span class="c-wifi">' + icon("wifi") + "</span><span>Wi-Fi strength: " + esc(wifiLabel()) + "</span></div>" +
           '<div><span class="c-status">' + icon("shield") + "</span><span>Status: " + esc(stateName()) + "</span></div>" +
           '<div><span class="c-loc">' + icon("pin") + "</span><span>Location: " + esc(locationName()) + "</span></div>" +
@@ -2964,7 +3451,7 @@
       "</div>" +
       '<div class="list">' +
         (S.auth.enabled && S.auth.role !== "admin" ? "" : '<button class="list-row" data-user="cameralink" type="button"><span class="li-ico">' + icon("link") + '</span><span class="li-label">Camera Connection</span><span class="chev">' + icon("chevRight") + '</span></button><button class="list-row" data-user="live" type="button"><span class="li-ico">' + icon("camera") + '</span><span class="li-label">Live Video</span><span class="li-value">' + esc(LIVE_LABEL[(S.status || {}).live] || "") + '</span><span class="chev">' + icon("chevRight") + "</span></button>") +
-        (S.auth.enabled && S.auth.role !== "admin" ? "" : '<button class="list-row" data-action="rename-camera" type="button"><span class="li-ico">' + icon("camera") + '</span><span class="li-label">Name</span><span class="li-value">' + esc(cameraName()) + '</span><span class="chev">' + icon("chevRight") + "</span></button>") +
+        (S.auth.enabled && S.auth.role !== "admin" ? "" : '<button class="list-row" data-action="rename-camera" type="button"><span class="li-ico">' + icon("camera") + '</span><span class="li-label">Name and emblem</span><span class="li-value">' + esc(cameraName()) + '</span><span class="chev">' + icon("chevRight") + "</span></button>") +
         row("lights", "bulb", "Indicator Light Settings") +
         row("power", "power", "Power Settings") +
         row("audio", "audioSet", "Audio Settings") +
@@ -3031,7 +3518,8 @@
         '<p class="muted small">Choose which alerts appear in the Roost notifications drawer. Saved on the Roost server for all your devices.</p>' +
         line("Motion alerts", switchHtml("n-motion", n.motion !== false)) +
         line("Bird visit alerts", switchHtml("n-birds", n.birds !== false)) +
-        line("Low battery alerts", switchHtml("n-battery", n.battery !== false)),
+        line("Low battery alerts", switchHtml("n-battery", n.battery !== false)) +
+        '<div id="alert-more"></div>',
         "save-notifications");
     }
     if (panel === "alarm") {
@@ -3061,7 +3549,7 @@
       const st = cam();
       return panelShell("Power Settings",
         "<h4>Battery saver</h4>" +
-        line("Sleep when nobody is watching", selectHtml("p-batterySaver", setting("power", "batterySaver", "always"), [["always", "Always"], ["schedule", "Only in the hours below"], ["never", "Never, stay awake"]]), sleepState().alone ? "Motion still wakes the camera and records" : "Motion still wakes the camera and records. So does Connect") +
+        line("Sleep when nobody is watching", selectHtml("p-batterySaver", setting("power", "batterySaver", "always"), [["always", "Always"], ["schedule", "Only in the hours below"], ["never", "Never, stay awake"]]), sleepState().alone ? "Motion still wakes the camera and records" : "Motion still wakes the camera and records. So does Connect") + '<div id="linger-box"></div>' +
         '<p class="muted small" role="status">' + esc(sleepNote()) + (sleepState().failed ? ' <button class="btn sm" data-action="retry-sleep" type="button">Try again</button>' : "") + "</p>" +
         '<div id="p-hours" class="stack" style="gap:12px"' + (setting("power", "batterySaver", "always") === "schedule" ? "" : " hidden") + '><div class="form-grid"><label class="field">Sleep start<input type="time" id="p-sleepStart" value="' + esc(sp.start) + '"></label><label class="field">Wake time<input type="time" id="p-sleepEnd" value="' + esc(sp.end) + '"></label></div>' +
         '<div class="days" id="p-days">' + DAYS.map((d, i) => '<button type="button" data-day="' + i + '" class="' + (sp.days.includes(i) ? "on" : "") + '">' + d + "</button>").join("") + "</div></div>" +
@@ -3072,8 +3560,11 @@
         '<div class="form-grid"><label class="field">Resume charge capacity (%)<input type="number" id="p-resumeChargeCapacity" min="0" max="100" value="' + esc(setting("power", "resumeChargeCapacity", "") ?? "") + '" placeholder="Default"></label>' +
         '<label class="field">Full charge max duration<input type="number" id="p-fullChargeMaxDuration" min="0" value="' + esc(setting("power", "fullChargeMaxDuration", "") ?? "") + '" placeholder="Default"></label></div>' +
         line("Quantity charge", switchHtml("p-quantityCharge", !!setting("power", "quantityCharge", false))) +
+        "<h4>Battery planner</h4>" + '<div id="planner" class="planner"></div>' +
+        line("Record less often when it is low", switchHtml("p-planOn", setting("power", "planOn", true) !== false), "Keeps the camera going through dark days") +
+        '<div class="form-grid"><label class="field">Low means below' + selectHtml("p-planBelow", setting("power", "planBelow", 15), [10, 15, 20, 25, 30, 40, 50].map((n) => [n, n + "%"])) + '</label><label class="field">Then pause between recordings' + selectHtml("p-planCooldown", setting("power", "planCooldown", "300s"), [["180s", "3 minutes"], ["300s", "5 minutes"], ["600s", "10 minutes"], ["1200s", "20 minutes"], ["1800s", "30 minutes"]]) + "</label></div>" +
         "<h4>Battery status</h4>" +
-        '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v sm">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Charging</div><div class="v sm">' + (isCharging() ? "Yes" : st.charging === false ? "No" : "—") + '</div></div><div class="stat"><div class="k">Camera</div><div class="v sm">' + (asleepNow() ? "Asleep" : titleCase(cameraState())) + "</div></div></div>",
+        '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v sm">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Charging</div><div class="v sm">' + (isCharging() ? "Yes" : st.charging === false ? "No" : "—") + '</div></div>' + (solarText() ? '<div class="stat"><div class="k">Solar panel</div><div class="v sm">' + esc(solarText()) + "</div></div>" : "") + '<div class="stat"><div class="k">Camera</div><div class="v sm">' + (asleepNow() ? "Asleep" : titleCase(cameraState())) + "</div></div></div>",
         "save-power");
     }
     if (panel === "audio") {
@@ -3106,6 +3597,9 @@
   function bindSettingsPanel(panel) {
     const root = $("#settings-panel");
     if (!root) return;
+    if (panel === "notifications") loadAlertSettings();
+    if (panel === "power") api("/api/power").then((r) => { const box = $("#planner"); if (box && r.ok) box.innerHTML = plannerHtml(r.data); });
+    if (panel === "power" && !(S.auth.enabled && S.auth.role !== "admin")) api("/api/camera").then((r) => { const box = $("#linger-box"); if (box && r.ok) { box.innerHTML = lingerLines(r.data); box.linger = r.data; } });
     $$('input[type="range"]', root).forEach((r) => r.addEventListener("input", () => { const v = $("#" + r.id + "-v"); if (v) v.textContent = r.value + (r.dataset.unit || ""); }));
     $$("#p-days [data-day]", root).forEach((b) => b.addEventListener("click", () => b.classList.toggle("on")));
     NOT_YET.forEach((id) => {
@@ -3121,7 +3615,7 @@
       let patch = null;
       if (panel === "motion") patch = { pir: { pirSensor: chk("p-pirSensor"), pirSensitivity: val("p-pirSensitivity"), pirRecordTime: val("p-pirRecordTime"), sdCardPirRecordTime: val("p-sdCardPirRecordTime"), pirCooldown: val("p-pirCooldown"), pirRecordingImageQuality: val("p-pirRecordingImageQuality"), sdCardCooldownSwitch: chk("p-sdCardCooldownSwitch"), sdCardCooldownSeconds: val("p-sdCardCooldownSeconds") } };
       if (panel === "notifications") {
-        const ok = await saveSettings({ notifications: { motion: chk("n-motion"), birds: chk("n-birds"), battery: chk("n-battery") } }, true);
+        const ok = await saveSettings({ notifications: { motion: chk("n-motion"), birds: chk("n-birds"), battery: chk("n-battery") } }, true) && await saveAlertSettings();
         if (ok) { store.del("notify"); notifyMigrated = true; toast("Notification preferences saved for all devices"); renderTopbar(); }
         return;
       }
@@ -3139,15 +3633,106 @@
         const resume = val("p-resumeChargeCapacity"), full = val("p-fullChargeMaxDuration");
         patch = {
           sleep: { dormancyPlanSwitch: saver === "schedule", plans, utcOffset: -new Date().getTimezoneOffset() },
-          power: { batterySaver: saver, chargeAutoPowerOnSwitch: chk("p-chargeAutoPowerOnSwitch"), chargeAutoPowerOnCapacity: Number(val("p-chargeAutoPowerOnCapacity")), chargingMode: Number(val("p-chargingMode")), resumeChargeCapacity: resume === "" ? null : Number(resume), fullChargeMaxDuration: full === "" ? null : Number(full), quantityCharge: chk("p-quantityCharge") },
+          power: { batterySaver: saver, chargeAutoPowerOnSwitch: chk("p-chargeAutoPowerOnSwitch"), chargeAutoPowerOnCapacity: Number(val("p-chargeAutoPowerOnCapacity")), chargingMode: Number(val("p-chargingMode")), resumeChargeCapacity: resume === "" ? null : Number(resume), fullChargeMaxDuration: full === "" ? null : Number(full), quantityCharge: chk("p-quantityCharge"), planOn: chk("p-planOn"), planBelow: Number(val("p-planBelow")), planCooldown: val("p-planCooldown") },
         };
       }
       if (!patch) return;
       save.disabled = true;
+      if (panel === "power" && $("#linger-box").linger && !(await saveLinger($("#linger-box").linger))) { save.disabled = false; return; }
       const ok = await saveSettings(patch);
       save.disabled = false;
       if (ok) renderSettings();
     });
+  }
+
+  function plannerHtml(d) {
+    if (d.level == null) return '<p class="muted small">Roost starts measuring as soon as the camera calls.</p>';
+    const p = d.points, w = 600, h = 120, t0 = p[0][0], t1 = Math.max(p[p.length - 1][0], t0 + 1), x = (t) => ((t - t0) / (t1 - t0)) * w, y = (v) => h - 4 - (v / 100) * (h - 8);
+    const path = p.map((q, i) => (i ? "L" : "M") + x(q[0]).toFixed(1) + " " + y(q[1]).toFixed(1)).join(" ");
+    return '<div class="row"><div class="grow"><strong class="plan-level">' + d.level + "%</strong> " + (d.saving ? '<span class="pill warn">Saving power</span>' : "") + '<p class="small">' + esc(d.text) + "</p></div></div>" +
+      (p.length > 2 ? '<svg class="plan-line" viewBox="0 0 ' + w + " " + h + '" preserveAspectRatio="none" role="img" aria-label="Battery level since ' + esc(fmtTime(t0)) + '"><path d="' + path + " L" + w + " " + h + " L0 " + h + ' Z" class="fill"/><path d="' + path + '" class="line"/></svg><div class="row muted small"><span class="grow">' + esc(fmtTime(t0)) + "</span><span>Now</span></div>" : "") +
+      (d.sun ? '<p class="small">Solar panel: ' + esc(SUN[d.sun].toLowerCase()) + (d.in_mv ? ", " + (d.in_mv / 1000).toFixed(2) + " V" : "") + (d.sun_hours != null ? ". It has charged for about " + (d.sun_hours < 1 ? Math.round(d.sun_hours * 60) + " minutes" : d.sun_hours + " hours") + " in the last 24 hours" : "") + ".</p>" : "") +
+      '<p class="muted small">Worked out from the voltage' + (d.mv ? " (" + (d.mv / 1000).toFixed(2) + " V)" : "") + ", so it can differ from the camera's own percentage.</p>";
+  }
+
+  /* Which birds are worth an alert, quiet hours, and webhooks. All kept by alerts.py. */
+  let alertSettings = null;
+  async function loadAlertSettings() {
+    const r = await api("/api/alerts"), box = $("#alert-more");
+    if (!box) return;
+    if (!r.ok) { if (r.status !== 403) box.innerHTML = '<p class="muted small">' + esc(r.error) + "</p>"; return; }
+    alertSettings = r.data;
+    drawAlertSettings();
+  }
+  function drawAlertSettings() {
+    const d = alertSettings, box = $("#alert-more");
+    if (!box || !d) return;
+    const pick = d.birds.pick;
+    box.innerHTML = "<h4>Which birds</h4>" +
+      line("Alert me about", selectHtml("al-pick", pick, Object.entries(d.choices.pick)), "Counts for the list above and for webhooks") +
+      '<label class="field" id="al-species-box"' + (pick === "chosen" ? "" : " hidden") + '>These birds<input id="al-species" data-birds="many" placeholder="Blue Jay, Eastern Bluebird" value="' + esc(d.birds.species.join(", ")) + '"><small class="muted">Separate them with commas</small></label>' +
+      "<h4>Quiet hours</h4>" +
+      line("Hold alerts back at night", switchHtml("al-quiet", d.quiet.on), "Except for a low battery and a camera that is gone") +
+      '<div class="form-grid" id="al-hours"' + (d.quiet.on ? "" : " hidden") + '><label class="field">From<input type="time" id="al-from" value="' + esc(d.quiet.from) + '"></label><label class="field">To<input type="time" id="al-to" value="' + esc(d.quiet.to) + '"></label></div>' +
+      '<div class="card-title hooks-title"><h4>Webhooks</h4><button class="btn sm" data-hook="" type="button">' + icon("plus") + "Add webhook</button></div>" +
+      '<p class="muted small">Sends alerts to Discord, Slack, ntfy, or any address that takes JSON, with a picture of the bird.</p>' +
+      (d.webhooks.length ? '<div class="list">' + d.webhooks.map((h) => '<button class="list-row" data-hook="' + esc(h.id) + '" type="button"><span class="li-ico">' + icon("link") + '</span><span class="li-label">' + esc(h.name) +
+        "<small>" + esc(d.choices.formats[h.format]) + " · " + (h.on ? esc(h.events.map((e) => d.choices.events[e]).join(", ") || "nothing chosen") : "off") +
+        (h.last ? " · " + (h.last.ok ? "last sent " + ago(h.last.at) : '<span class="hook-bad">' + esc(h.last.text) + "</span>") : "") + '</small></span><span class="chev">' + icon("chevRight") + "</span></button>").join("") + "</div>" : "");
+    $("#al-pick").addEventListener("change", (e) => { $("#al-species-box").hidden = e.target.value !== "chosen"; });
+    $("#al-quiet").addEventListener("change", (e) => { $("#al-hours").hidden = !e.target.checked; });
+    $$("[data-hook]", box).forEach((b) => b.addEventListener("click", () => openHook(b.dataset.hook)));
+  }
+  function alertForm() {
+    return { birds: { pick: val("al-pick"), species: val("al-species").split(",").map((x) => x.trim()).filter(Boolean) }, quiet: { on: chk("al-quiet"), from: val("al-from"), to: val("al-to") } };
+  }
+  async function saveAlertSettings() {
+    if (!$("#al-pick")) return true;
+    const r = await api("/api/alerts", { method: "POST", json: alertForm() });
+    if (!r.ok) { toast(r.error, true); return false; }
+    alertSettings = r.data;
+    return true;
+  }
+  function openHook(id) {
+    const d = alertSettings, h = d.webhooks.find((x) => x.id === id) || { name: "", url: "", format: "discord", events: ["bird", "battery", "camera"], picture: true, on: true };
+    const help = { discord: "In Discord: channel settings, Integrations, Webhooks, Copy Webhook URL.", slack: "In Slack: create an app with an Incoming Webhook and copy its address. Slack does not take pictures this way.",
+      ntfy: "Your topic's address, for example https://ntfy.sh/my-birds. Anyone who knows it can read along, so pick a name nobody guesses.", json: "Gets the alert as JSON. With a secret, X-Roost-Signature proves it came from this Roost." };
+    openSheet({ title: id ? "Webhook" : "Add a webhook",
+      body: '<form id="hook-form" class="stack"><label class="field">Send to' + selectHtml("hk-format", h.format, Object.entries(d.choices.formats)) + '</label><p class="muted small" id="hk-help"></p>' +
+        '<label class="field">Address<input id="hk-url" value="' + esc(h.url) + '" placeholder="https://" autocomplete="off" spellcheck="false" required></label>' +
+        '<label class="field">Name<input id="hk-name" value="' + esc(h.name) + '" placeholder="Bird channel" maxlength="60"></label>' +
+        '<label class="field" id="hk-secret-box">Secret<input id="hk-secret" type="password" autocomplete="new-password" placeholder="' + (h.has_secret ? "Saved. Type to replace it" : "Optional") + '"></label>' +
+        "<h4>Tell it about</h4>" + Object.entries(d.choices.events).map(([k, label]) => line(esc(label), switchHtml("hk-e-" + k, h.events.includes(k)))).join("") +
+        line("Send the picture", switchHtml("hk-picture", h.picture)) + line("On", switchHtml("hk-on", h.on)) +
+        '<p class="form-error" id="hk-error" role="alert" hidden></p><div class="row"><button class="btn primary" type="submit">Save</button>' +
+        (id ? '<button class="btn" id="hk-test" type="button">Send a test</button><button class="btn danger" id="hk-remove" type="button">Remove</button>' : "") + "</div></form>",
+      onMount: (root) => {
+        const kind = () => { const f = val("hk-format"); $("#hk-help").textContent = help[f]; $("#hk-secret-box").hidden = f !== "json"; };
+        kind();
+        $("#hk-format").addEventListener("change", kind);
+        const store_ = async (hooks) => {
+          const r = await api("/api/alerts", { method: "POST", json: { webhooks: hooks } });
+          if (!r.ok) { $("#hk-error").textContent = r.error; $("#hk-error").hidden = false; return false; }
+          alertSettings = { ...r.data, ...($("#al-pick") ? alertForm() : {}) }; // keep what was changed below but not saved yet
+          drawAlertSettings();
+          return true;
+        };
+        const others = () => d.webhooks.filter((x) => x.id !== id).map((x) => ({ id: x.id }));
+        $("#hook-form", root).addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const hook = { id: id || undefined, name: val("hk-name"), url: val("hk-url"), format: val("hk-format"), picture: chk("hk-picture"), on: chk("hk-on"), events: Object.keys(d.choices.events).filter((k) => chk("hk-e-" + k)) };
+          if (val("hk-secret")) hook.secret = val("hk-secret");
+          if (await store_(others().concat(hook))) { closeOverlay(); toast("Webhook saved"); }
+        });
+        if (!id) return;
+        $("#hk-remove").addEventListener("click", async () => { if (await store_(others())) { closeOverlay(); toast("Webhook removed"); } });
+        $("#hk-test").addEventListener("click", async (e) => {
+          e.target.disabled = true;
+          const r = await api("/api/alerts/test", { method: "POST", json: { id } });
+          e.target.disabled = false;
+          toast(r.ok && r.data.ok ? "Sent. Look for it there" : "It did not arrive: " + (r.ok ? r.data.text : r.error), !(r.ok && r.data.ok));
+        });
+      } });
   }
 
   async function retrySleep() {
@@ -3238,9 +3823,10 @@
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(pollTimer); else poll(); });
 
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-go],[data-queue],[data-cam],[data-card],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step]");
+    const t = e.target.closest("[data-go],[data-queue],[data-cam],[data-card],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step],[data-star]");
     if (!t) return;
     if (t.dataset.queue != null) { pickQueue(t.dataset.queue); return; }
+    if (t.dataset.star != null) { starVisit(); return; }
     if (t.dataset.lb != null) { saveVisit(t.dataset.lb); return; }
     if (t.dataset.lbStep != null) { stepVisit(Number(t.dataset.lbStep)); return; }
     if (t.dataset.go != null) { go(t.dataset.go); return; }
@@ -3271,6 +3857,12 @@
     else if (a === "record") recordClip(t);
     else if (a === "rename-camera") renameCamera();
     else if (a === "card-refresh") refreshCard();
+    else if (a === "import") openImport();
+    else if (a === "lapses") openLapses();
+    else if (a === "recap-make") makeRecap();
+    else if (a === "recap-play") playFilm("Recap of " + fmtDay(S.day.date + "T12:00:00"), S.day.recap.url);
+    else if (a === "import-stop") { if (importing) importing.stop = true; api("/api/import/stop", { method: "POST", json: {} }).then((r) => { if (r.ok) drawImport(r.data); }); }
+    else if (a === "import-label") { closeOverlay(); S.review.queue = "imported"; go("birds/review"); }
     else if (a === "card-more") drawCard(true);
     else if (a === "snapshot") saveSnapshot();
     else if (a === "fullscreen") toggleFullscreen();

@@ -95,7 +95,7 @@ class WakeBase(Base):
         return self.poll(**{**self.READY, **more})
 
     def fall_asleep(self, **more):
-        self.report(sleeping=True, chip=0, **more)
+        self.report(sleeping=True, chip=1, **more)
         self.cam.seen -= 20
 
 
@@ -133,6 +133,19 @@ class TestConnection(WakeBase):
             c.close()
             self.assertTrue(until(lambda: not self.cam.wake.connected()))
         self.assertEqual(len(set(shapes)), 3)
+
+    def test_an_answer_that_worked_is_kept(self):
+        c = self.connect()
+        self.cam.wake.since -= 30
+        self.assertTrue(self.cam.wake.connected())
+        shape = self.cam.wake.shape
+        for _ in range(4):  # it goes to sleep, starts, sleeps...
+            c.close()
+            self.assertTrue(until(lambda: not self.cam.wake.connected()))
+            self.assertEqual(self.cam.wake.shape, shape)
+            c = self.connect()
+        log = json.loads(self.req("/api/camera/wake-log")[1])["log"]
+        self.assertIn("chip hung up", " ".join(e["what"] for e in log))
 
     @unittest.skipUnless(shutil.which("openssl"), "needs openssl")
     def test_a_port_for_the_chip_alone(self):
@@ -177,23 +190,23 @@ class TestSleep(WakeBase):
                 ways.append(got["chip"])
             if self.cam.chip:
                 self.cam.chip = (self.cam.chip[0], self.cam.chip[1] - 30)
-        self.assertEqual(ways, ["0", "1", "2", "3", "4"])
+        self.assertEqual(ways, ["1", "3", "4"])
         self.assertIn("did not connect", self.cam.sleep_state()["why"])
         self.assertNotIn("sleep", self.report())
 
     def test_sleeps_only_when_nobody_needs_it(self):
         self.connect()
         self.assertIn("chip", self.report())  # connected from before, but the agent does not know the address yet
-        self.assertNotIn("sleep", self.report(chip=0))  # just started
+        self.assertNotIn("sleep", self.report(chip=1))  # just started
         self.settle()
-        self.assertEqual(self.report(chip=0)["sleep"], str(camera.FIRST_ALARM))
+        self.assertEqual(self.report(chip=1)["sleep"], str(camera.FIRST_ALARM))
         self.state.live.update({"url": "camera", "enabled": True})
         self.state.live.connect("viewer-1")
-        self.assertNotIn("sleep", self.report(chip=0))
+        self.assertNotIn("sleep", self.report(chip=1))
         self.state.live.disconnect("viewer-1")
         self.settle()
         self.cam.press("light 1")
-        self.assertNotIn("sleep", self.report(chip=0))
+        self.assertNotIn("sleep", self.report(chip=1))
 
     def test_roost_restarts_while_the_camera_sleeps(self):
         self.cam._prove(proven=True, way=0, seconds=5)
@@ -213,7 +226,7 @@ class TestSleep(WakeBase):
         self.report()
         self.connect()
         self.settle()
-        self.assertIn("sleep", self.report(chip=0))
+        self.assertIn("sleep", self.report(chip=1))
         self.cam.seen -= 20
         self.assertTrue(self.cam.asleep())
 
@@ -229,9 +242,9 @@ class TestSleep(WakeBase):
         self.assertEqual(c.hear()["method"], "WAKE_UP")
         self.report(started=True, wake=1)
         self.assertTrue(self.cam.sleep_state()["proven"])
-        self.assertEqual(self.report()["saver"], "1")
+        self.assertEqual(self.report()["saver"], "2")
         self.settle()
-        self.assertEqual(self.report(chip=0)["sleep"], str(camera.ALARM))
+        self.assertEqual(self.report(chip=1)["sleep"], str(camera.ALARM))
         self.fall_asleep()  # from now on it is left alone
         self.cam.tick()
         self.cam.asleep_since -= 500
@@ -249,11 +262,11 @@ class TestSleep(WakeBase):
         self.cam.tick()
         self.report(started=True, wake=9)
         self.settle()
-        self.assertNotIn("sleep", self.report(chip=0))
+        self.assertNotIn("sleep", self.report(chip=1))
         self.assertIn("stays awake", self.cam.sleep_state()["why"])
         self.assertEqual(self.admin("/api/camera/retry-sleep", {})[0], 200)
         self.settle()
-        self.assertIn("sleep", self.report(chip=0))
+        self.assertIn("sleep", self.report(chip=1))
 
     def test_motion_does_not_count_as_waking_by_us(self):
         self.report()
@@ -271,15 +284,15 @@ class TestSleep(WakeBase):
         self.cam._prove(proven=True, way=5, seconds=5)
         self.cam.linked_way = 5
         self.cam.busy -= 100
-        self.assertEqual(self.report()["chip"], "0")  # it was away and is at home now
-        self.assertNotIn("sleep", self.report(chip=0))
+        self.assertEqual(self.report()["chip"], "1")  # it was away and is at home now
+        self.assertNotIn("sleep", self.report(chip=1))
         self.connect()
         self.cam.busy -= 100
-        self.assertIn("sleep", self.report(chip=0))
+        self.assertIn("sleep", self.report(chip=1))
 
     def test_it_went_to_sleep_without_telling(self):
         c = self.connect()
-        self.report(sleeping=False, chip=0)
+        self.report(sleeping=False, chip=1)
         self.cam.seen -= 30
         self.assertFalse(self.cam.asleep())
         self.cam.seen -= 40
@@ -302,11 +315,11 @@ class TestSleep(WakeBase):
         self.connect()
         self.admin("/api/settings", {"power": {"batterySaver": "never"}})
         self.settle()
-        got = self.report(chip=0)
+        got = self.report(chip=1)
         self.assertNotIn("sleep", got)
         self.assertEqual(got["saver"], "0")
         self.assertTrue(self.admin("/api/ha/command", {"command": "sleep_now"})[1]["applied_to_camera"])  # once, by hand
-        self.assertIn("sleep", self.report(chip=0))
+        self.assertIn("sleep", self.report(chip=1))
 
     def test_away_from_home(self):
         self.report(can_sleep=False)
@@ -337,7 +350,7 @@ class TestSleep(WakeBase):
         self.assertTrue(self.cam.sleep_state()["proven"])
         self.assertEqual(self.rest(wake=6)["saver"], "a")
         self.cam.busy -= 16  # woken by its timer and nothing to do: back to sleep soon
-        self.assertEqual(self.rest(wake=6)["sleep"], str(camera.REST))
+        self.assertEqual(self.rest(wake=6)["sleep"], str(60 * camera.LOOK_IN[0]))
 
     def test_it_stays_awake_when_it_did_not_come_back(self):
         self.rest()
@@ -363,12 +376,103 @@ class TestSleep(WakeBase):
         self.rest(started=True, wake=0)
         self.assertGreater(seconds(), 40)
         self.cam.recorded()
-        self.assertAlmostEqual(seconds(), camera.RECORDED, delta=2)
+        self.assertAlmostEqual(seconds(), camera.LINGER[0], delta=2)
         self.rest(started=True, wake=0)
         self.cam.press("light 1")  # somebody is using it
         self.cam.recorded()
         self.assertGreater(seconds(), 40)
         self.rest(started=True, wake=5)  # a button on the camera
+        self.cam.recorded()
+        self.assertGreater(seconds(), 40)
+
+    def test_how_long_is_a_choice(self):
+        self.cam.setup({"linger": 15, "look_in": 60})
+        self.rest(started=True, wake=0)
+        self.cam.recorded()
+        self.assertAlmostEqual(camera.SETTLE - (time.time() - self.cam.busy), 15, delta=2)
+        self.cam._prove(way=camera.WEB_WAYS[0], alone=True, proven=True)
+        self.cam.busy -= 100
+        self.assertEqual(self.rest()["sleep"], "3600")
+        self.assertIn("every 60 minutes", self.cam.sleep_state()["why"])
+        self.assertEqual((self.cam.describe()["linger"], self.cam.describe()["look_in"]), (15, 60))
+        for bad in ({"linger": 7}, {"look_in": "15"}, {"look_in": True}):
+            self.assertRaises(ValueError, self.cam.setup, bad)
+
+    def test_one_call_is_enough_when_it_answers(self):
+        c = self.connect()
+        self.cam._prove(way=camera.HOME_WAYS[0], proven=True, seconds=8)
+        self.fall_asleep()
+        self.cam.press("light 1")
+        self.cam.tick()
+        self.assertEqual(c.hear()["method"], "WAKE_UP")
+        c.say({"method": "STATUS_CHANGE", "status": "normal"})
+        self.assertEqual(c.hear()["method"], "STATUS_CHANGE_RESPONSE")
+        self.cam.waking = (self.cam.waking[0] - 6, 1)
+        self.cam.wake.told = time.time()
+        self.cam.tick()
+        self.assertEqual(self.cam.waking[1], 1)
+        self.cam.wake.told -= 20  # nothing came of it
+        self.cam.waking = (self.cam.waking[0] - 20, 1)
+        self.cam.tick()
+        self.assertEqual(self.cam.waking[1], 2)
+
+    def test_an_address_that_worked_is_kept(self):
+        way = camera.HOME_WAYS[1]
+
+        def rest(**more):
+            self.cam.called({**self.READY, **more}, False)
+            return dict(line.partition("=")[::2] for line in self.cam.orders(False).decode().splitlines())
+        self.cam._prove(way=way, proven=True, seconds=8)
+        rest(started=True, wake=0, can_rest=True)
+        self.assertEqual(self.cam.chip[0], way)
+        self.cam.chip = (way, time.time() - 60)
+        self.cam.busy -= 60
+        rest(can_rest=True, chip=way)
+        orders = rest(can_rest=True, chip=way)
+        self.assertNotIn("chip", orders)
+        self.assertEqual((orders["alone"], orders["sleep"]), ("1", str(60 * camera.LOOK_IN[0])))  # it sleeps, but only wakes by itself
+        self.assertEqual(orders["saver"], str(way + 1))  # with "a" it would look for Roost on the web first
+        rest(started=True, wake=0, can_rest=True)  # and the next time is another chance
+        self.assertEqual(self.cam.chip[0], way)
+
+    def test_the_agent_starts_again(self):
+        """After an update of the agent the address is sent again, however long ago the chip got it."""
+        def rest(**more):
+            self.cam.called({**self.READY, "can_rest": True, **more}, False)
+            return self.cam.orders(False)
+        self.cam._prove(way=camera.HOME_WAYS[0], proven=True, seconds=8)
+        self.assertIn(b"chip=", rest(started=True, wake=0))
+        self.cam.chip = (camera.HOME_WAYS[0], time.time() - 60)
+        self.assertIn(b"chip=", rest(started=True, wake=24))
+        self.assertFalse(self.cam.alone())
+
+    def test_what_is_known_about_home_survives_a_stay_away(self):
+        self.cam._prove(way=camera.HOME_WAYS[0], proven=True, seconds=8)
+        self.cam.info, self.cam.via = {}, "home"
+        self.cam._prove(way=camera.HOME_WAYS[0], proven=True, seconds=8)
+        self.rest(started=True, wake=0)
+        self.cam._prove(way=camera.WEB_WAYS[0], alone=True, proven=True)
+        self.assertEqual(self.rest()["saver"], str(camera.HOME_WAYS[0] + 1))  # look at home first the next time
+        for _ in range(3):
+            got = self.rest(started=True, wake=0)
+        self.assertEqual(got["saver"], "a")  # it has really moved
+        self.cam.called({**self.READY, "can_rest": True, "started": True, "wake": 0}, False)
+        self.assertTrue(self.cam.sleep_state()["proven"])
+        self.assertFalse(self.cam.alone())
+
+    def test_a_recording_by_roost_does_not_keep_it_awake(self):
+        def seconds():
+            return camera.SETTLE - (time.time() - self.cam.busy)
+        self.cam.watched, self.cam.people = lambda: True, lambda: False
+        self.cam.busy = time.time() - 60
+        self.cam.tick()
+        self.assertGreater(seconds(), 40)
+        self.cam.recorded()
+        self.assertAlmostEqual(seconds(), camera.LINGER[0], delta=2)
+        self.cam.people = lambda: True  # somebody looks too
+        self.cam.tick()
+        self.cam.people = lambda: False
+        self.cam.tick()
         self.cam.recorded()
         self.assertGreater(seconds(), 40)
 
@@ -419,6 +523,16 @@ class TestSleep(WakeBase):
         self.report(started=True, wake=9, millivolts=3712)
         event = [e for e in self.state.events if e["event"] == "camera_started"][-1]
         self.assertEqual((event["why"], event["millivolts"]), ("it had stopped responding", 3712))
+        self.cam.last_update = {"result": "finished", "ended": int(time.time())}
+        self.report(started=True, wake=24)
+        self.assertEqual([e for e in self.state.events if e["event"] == "camera_started"][-1]["why"], "its software was updated")
+
+    def test_what_the_chip_says_about_power(self):
+        self.assertEqual(self.admin("/api/power/raw")[1]["answers"], [])
+        self.report()
+        self.assertIn(b"probe=1", self.cam.orders(False))
+        self.report(probe="usb.pin.vol:2:1027", millivolts=3700, charge_mv=5000)
+        self.assertEqual([(a["raw"], a["mv"], a["in_mv"]) for a in self.admin("/api/power/raw")[1]["answers"]], [("usb.pin.vol:2:1027", 3700, 5000)])
 
 
 if __name__ == "__main__":

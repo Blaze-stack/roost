@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 try:
-    from db import SUGGESTED_SPECIES, _dedupe
+    from db import HAS_SPECIES, SUGGESTED_SPECIES, _dedupe
 except Exception:  # pragma: no cover - db always ships with Roost
     SUGGESTED_SPECIES = []
 
@@ -291,6 +291,7 @@ class BirdsRouter:
             "/api/birds/review/bulk-empty": {"POST": self.bulk_empty},
             "/api/birds/gallery": {"GET": self.gallery},
             "/api/birds/patterns": {"GET": self.patterns},
+            "/api/birds/life-list": {"GET": lambda q: json_response(200, {"species": self.db.life_list()})},
             "/api/birds/dataset": {"GET": self.dataset},
             "/api/birds/dataset/export": {"GET": self.dataset_export},
             "/api/birds/model": {"GET": self.model_get, "PUT": self.model_put, "POST": self.model_put,
@@ -404,8 +405,7 @@ class BirdsRouter:
 
     def _species_names(self) -> list[str]:
         rows = self._rows(
-            """SELECT species, COUNT(*) AS n FROM visits
-               WHERE empty = 0 AND species IS NOT NULL AND species != ''
+            """SELECT species, COUNT(*) AS n FROM sightings
                GROUP BY species ORDER BY n DESC, species ASC"""
         )
         return [r["species"] for r in rows]
@@ -415,6 +415,7 @@ class BirdsRouter:
     # What each queue on the Review screen holds.
     QUEUES = {
         "review": "verified = 0 AND empty = 0",
+        "imported": "source = 'import' AND verified = 0 AND empty = 0",
         "filed": "verified = 0 AND empty = 1",
         "empty": "verified = 1 AND empty = 1",
         "labelled": "verified = 1 AND empty = 0",
@@ -462,6 +463,9 @@ class BirdsRouter:
             patch["species"] = str(species).strip()
         if "notes" in data:
             patch["notes"] = str(data.get("notes") or "")
+        for key in ("also", "count"):
+            if key in data:
+                patch[key] = data[key]
         visit = self.db.update_visit(visit_id, patch)
         if visit is None:
             return error_response(404, "visit not found")
@@ -575,8 +579,8 @@ class BirdsRouter:
         values: list = []
         species = _q1(q, "species")
         if species:
-            clauses.append("species = ?")
-            values.append(species)
+            clauses.append(HAS_SPECIES)
+            values += [species, species]
         status = str(_q1(q, "status", "all")).strip().lower()
         if status in ("", "all"):
             pass
@@ -609,10 +613,10 @@ class BirdsRouter:
         if text:
             like = "%" + str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             clauses.append(
-                "(COALESCE(species,'') LIKE ? ESCAPE '\\' OR COALESCE(notes,'') LIKE ? ESCAPE '\\' "
+                "(COALESCE(species,'') LIKE ? ESCAPE '\\' OR COALESCE(also,'') LIKE ? ESCAPE '\\' OR COALESCE(notes,'') LIKE ? ESCAPE '\\' "
                 "OR COALESCE(camera,'') LIKE ? ESCAPE '\\' OR COALESCE(source,'') LIKE ? ESCAPE '\\')"
             )
-            values.extend([like, like, like, like])
+            values.extend([like, like, like, like, like])
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return where, values
 
@@ -685,8 +689,9 @@ class BirdsRouter:
             bucket = per_day.get(key)
             if bucket is not None:
                 bucket["count"] += 1
-            if not species:
-                continue
+        for r in self._rows("SELECT id, ts, species, confidence, verified FROM sightings WHERE ts >= ? AND ts <= ? ORDER BY ts ASC", (start, now)):
+            local, species, verified = self._local(r["ts"]), r["species"], bool(r["verified"])
+            bucket = per_day.get(local.date().isoformat())
             all_species.add(species)
             if bucket is not None:
                 bucket["_species"].add(species)
@@ -755,8 +760,7 @@ class BirdsRouter:
         breakdown = self._rows(
             """SELECT species, COUNT(*) AS count,
                       SUM(CASE WHEN verified = 1 THEN 1 ELSE 0 END) AS verified_count
-               FROM visits
-               WHERE empty = 0 AND species IS NOT NULL AND species != ''
+               FROM sightings
                GROUP BY species ORDER BY count DESC, species ASC"""
         )
         species_breakdown = [
@@ -778,7 +782,7 @@ class BirdsRouter:
         })
 
     EXPORT_FIELDS = [
-        "id", "ts", "time", "camera", "species", "confidence", "verified", "empty", "status",
+        "id", "ts", "time", "camera", "species", "confidence", "count", "also", "verified", "empty", "status",
         "notes", "source", "backend", "snapshot_path", "clip_path", "snapshot_url", "clip_url",
     ]
 

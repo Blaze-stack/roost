@@ -25,7 +25,7 @@
 #include <mbedtls/ssl.h>
 #include "certs.h"
 
-#define VERSION "3.5"
+#define VERSION "3.7"
 #define CARD "/tmp/sdcard"
 #define DCIM CARD "/DCIM"
 #define SEEN_FILE CARD "/roost/uploaded.txt"
@@ -147,7 +147,7 @@ static void give_back(void *p, u32 n) {
 #define HOME_FILE "/config/roost/home"
 struct conf {
     u32 server; int port, clips, block, backfill, sub, haskey, cport;
-    u8 key[32]; char host[129], camera[49];
+    u8 key[32]; char host[129], camera[49], ssid[65], pass[65];
 };
 static struct conf C; static char g_home[24]; /* the address in use from HOME_FILE */
 static u32 key_mark(const u8 *k) { u32 h = 2166136261u; for (int i = 0; i < 32; i++) h = (h ^ k[i]) * 16777619u; return h; }
@@ -155,6 +155,12 @@ static int parse_home(char *s, u32 *ip, int *port) { /* address:port */
     char *p = strchr(s, ':'); if (!p) return 0;
     *p = 0; int ok = parse_ip(s, ip); *p = ':'; *port = parse_int(p + 1, 0);
     return ok && *port > 0 && *port < 65535;
+}
+
+static void unhex_text(const char *s, char *d, int cap) { /* written as hex, so that any character is fine */
+    int n = len(s) / 2;
+    if (n >= cap || len(s) != 2 * n || !unhex(s, (u8 *)d, n)) n = 0;
+    d[n] = 0;
 }
 
 static int load_conf(int n, char **paths) {
@@ -184,6 +190,8 @@ static int load_conf(int n, char **paths) {
         else if (same(line, "key")) c.haskey = unhex(v, c.key, 32);
         else if (same(line, "upload_clips")) c.clips = !same(v, "0");
         else if (same(line, "block_internet")) c.block = !same(v, "0");
+        else if (same(line, "wifi_name")) unhex_text(v, c.ssid, sizeof c.ssid);
+        else if (same(line, "wifi_password")) unhex_text(v, c.pass, sizeof c.pass);
         else if (same(line, "backfill")) c.backfill = same(v, "1");
         else if (same(line, "live_quality")) c.sub = !same(v, "high");
         else if (same(line, "url")) { /* https://name[:port] only: this path crosses the internet */
@@ -833,22 +841,79 @@ static int chip_there(void) { /* whether the service runs. Asked until it does, 
  * kind at 9 (0 = the motion sensor), a size at 16 and that many bytes from 20. */
 static int g_kinds[32]; static int g_pir = -1; /* whether Roost wants the motion sensor on */
 static int g_moves; /* how often the motion sensor has seen something since this program started */
+static const u8 *chip_data = chip_msg + 0xd4;
+static int chip_question(const char *what) { /* returns how much was answered, or less than 0; it is at chip_data */
+    static int s = -1; static long retry; struct sockaddr_un a; u8 *m = chip_msg; int n, r, code;
+    if (s < 0) {
+        if (now() < retry || (s = unix_socket(DAEMON, &a)) < 0) return -1;
+        retry = now() + 10;
+        if (sys_connect(s, &a, sizeof a) < 0) { sys_close(s); s = -1; return -1; }
+    }
+    chip_say(what, 1, 0, 0);
+    n = sys_send(s, m, sizeof chip_msg) == (long)sizeof chip_msg ? 0 : -1;
+    while (n >= 0 && n < (int)sizeof chip_msg) { r = sys_recv(s, m + n, (int)sizeof chip_msg - n); n = r > 0 ? n + r : -1; }
+    if (n < 0 || memcmp(m, "\xa5\x5a\xa5\x5a", 4)) { sys_close(s); s = -1; return -1; }
+    memcpy(&code, m + 0xcc, 4);
+    return code > 0x2020 ? -1 : code;
+}
+
+static int g_rssi, g_wifi = -1; /* signal in dBm, 0: unknown; whether the chip is connected, -1: unknown */
+/* The answer has a byte that says whether it is connected, the network's name in 65, and the signal in 4. */
+static void wifi_look(void) {
+    static long at; int v;
+    if (now() < at || !chip_there()) return;
+    at = now() + (g_wifi == 1 && g_rssi ? 30 : 3);
+    if (chip_question("method.addx.mcu.get.wifi.status") < 70) return;
+    g_wifi = chip_data[0] == 1;
+    memcpy(&v, chip_data + 66, 4);
+    g_rssi = g_wifi && v < 0 && v > -110 ? v : 0;
+}
+/* What the solar panel or a cable brings in: millivolts behind the percentage and the battery's own voltage.
+ * The stock program prints them as usb_voltage. */
+static int g_sun = -1;
+static void sun_look(void) {
+    static long at;
+    if (now() < at || !chip_there()) return;
+    at = now() + 20;
+    int n = chip_question("method.addx.mcu.get.charge.info");
+    g_sun = n >= 5 ? chip_data[3] | chip_data[4] << 8 : -1;
+}
+/* A new camera knows no Wi-Fi, and one that has moved knows the wrong one. The name and password can come with
+ * the card, for when its own network has not turned up. Laid out the way the stock program tells the chip. */
+static void wifi_join(void) {
+    static long next; struct { char ssid[65], pass[65]; u8 kind[4]; } w;
+    if (!C.ssid[0] || g_wifi != 0 || g_down) { if (g_wifi == 1) next = 0; return; }
+    if (!next) { next = now() + 20; return; }
+    if (now() < next) return;
+    next = now() + 45;
+    memset(&w, 0, sizeof w);
+    memcpy(w.ssid, C.ssid, len(C.ssid)); memcpy(w.pass, C.pass, len(C.pass)); w.kind[0] = C.pass[0] ? 4 : 0;
+    chip_send("signal.addx.mcu.set.wifi.disconnect", 0, 0);
+    chip_send("signal.addx.mcu.set.wifi.connect", &w, sizeof w);
+}
+
+/* For finding out what the chip knows about power and light: raw answers, on request. */
+static char g_probe[420];
+static void probe(void) {
+    static const char *const ask_for[] = {"usb.pin.vol", "new.usb.pin.vol", "charge.info", "charger.state", "battery.status", "als.current.value", "voltameter.status"};
+    struct buf b = {g_probe, 0, sizeof g_probe};
+    for (int i = 0; i < (int)(sizeof ask_for / sizeof *ask_for); i++) {
+        char q[64]; struct buf k = {q, 0, sizeof q}; put(&k, "method.addx.mcu.get."); put(&k, ask_for[i]);
+        int n = chip_question(q);
+        if (i) put(&b, " ");
+        put(&b, ask_for[i]); put(&b, ":"); puti(&b, n); put(&b, ":");
+        for (int j = 0; j < n && j < 20; j++) { char c[3] = {"0123456789abcdef"[chip_data[j] >> 4], "0123456789abcdef"[chip_data[j] & 15], 0}; put(&b, c); }
+    }
+}
+
 static void chip_events(void) {
-    static int s = -1; static long at, retry; struct sockaddr_un a; u8 *m = chip_msg; int n, r, code;
+    static long at; const u8 *m = chip_msg; int code;
     if (now() == at || !chip_there()) return;
     at = now();
-    if (s < 0) {
-        if (now() < retry || (s = unix_socket(DAEMON, &a)) < 0) return;
-        retry = now() + 10;
-        if (sys_connect(s, &a, sizeof a) < 0) { sys_close(s); s = -1; return; }
-    }
+    wifi_look(); wifi_join(); sun_look();
     for (int i = 0; i < 32; i++) {
-        chip_say("method.addx.mcu.get.event.info", 1, 0, 0);
-        n = sys_send(s, m, sizeof chip_msg) == (long)sizeof chip_msg ? 0 : -1;
-        while (n >= 0 && n < (int)sizeof chip_msg) { r = sys_recv(s, m + n, (int)sizeof chip_msg - n); n = r > 0 ? n + r : -1; }
-        if (n < 0 || memcmp(m, "\xa5\x5a\xa5\x5a", 4)) { sys_close(s); s = -1; return; }
-        memcpy(&code, m + 0xcc, 4);
-        if (code < 20 || code > 0x2020) return; /* no more */
+        code = chip_question("method.addx.mcu.get.event.info");
+        if (code < 20) return; /* no more */
         if (m[0xd4 + 9] < 32) g_kinds[m[0xd4 + 9]]++;
         if (m[0xd4 + 9] == 0) g_moves++;
     }
@@ -1109,6 +1174,7 @@ static void order(void) { /* act on a signed answer to a poll or to live video *
     g_alone = field("alone", v, sizeof v) && v[0] == '1';
     g_shut = field("lan", v, sizeof v) && v[0] == '0';
     if (field("home", v, sizeof v)) learn_home(v);
+    if (field("probe", v, sizeof v)) probe(); else g_probe[0] = 0;
     g_pir = field("pir", v, sizeof v) ? v[0] == '1' : -1;
     if (field("saver", v, sizeof v)) { /* 0, or 1 + the way of writing the address that works, or a: sleep without a connection */
         char old[8]; if (slurp(SAVER_FILE, old, sizeof old) <= 0) old[0] = '0';
@@ -1160,7 +1226,7 @@ static void learn_home(char *v) {
 }
 
 static int poll_roost(void) {
-    static char t[1400], w[512];
+    static char t[2000], w[512];
     struct buf b = {t, 0, sizeof t};
     put(&b, "{\"agent\":\"" VERSION "\",\"build\":\""); put(&b, g_build); put(&b, "\",\"system\":\""); put(&b, g_system);
     put(&b, "\",\"camera\":\""); put(&b, C.camera); put(&b, "\",\"uptime\":"); putu(&b, now());
@@ -1172,13 +1238,16 @@ static int poll_roost(void) {
     put(&b, ",\"card\":"); put(&b, exists(CARD "/roost") ? "true" : "false");
     if (g_ip) { put(&b, ",\"ip\":\""); putip(&b, g_ip); put(&b, "\""); }
     put(&b, ",\"controls\":"); put(&b, C.block ? "true" : "false"); put(&b, ",\"light\":"); put(&b, g_light ? "true" : "false");
+    if (g_rssi) { put(&b, ",\"rssi\":"); puti(&b, g_rssi); }
+    if (g_probe[0]) { put(&b, ",\"probe\":\""); put(&b, g_probe); put(&b, "\""); }
     if (g_done[0]) { put(&b, ",\"done\":\""); put(&b, g_done); put(&b, "\""); }
     int p = app_byte(APP_BATTERY), f = app_byte(APP_BATTERY + 1), z = app_byte(APP_STANDBY);
     if (p > 0 && p <= 100) { put(&b, ",\"battery\":"); putu(&b, p); if (f >= 0) { put(&b, ",\"charging\":"); put(&b, f & 0x30 ? "false" : "true"); } }
     put(&b, ",\"can_sleep\":"); put(&b, (z == 0 || z == 1) && C.block && (g_cloudy ? C.host[0] != 0 : C.server != 0) && chip_there() ? "true" : "false");
     { int lo = app_byte(APP_VOLTAGE), hi = app_byte(APP_VOLTAGE + 1); /* millivolts, straight from the battery */
       if (lo >= 0 && hi >= 0 && (lo | hi << 8) > 1000) { put(&b, ",\"millivolts\":"); putu(&b, lo | hi << 8); }
-      if (f >= 0) { put(&b, ",\"power_flags\":"); putu(&b, f); } }
+      if (f >= 0) { put(&b, ",\"power_flags\":"); putu(&b, f); }
+      if (g_sun >= 0) { put(&b, ",\"charge_mv\":"); putu(&b, g_sun); } }
     put(&b, ",\"moves\":"); putu(&b, g_moves);
     put(&b, ",\"signals\":\""); /* what else the chip has told, by kind */
     for (int i = 0, first = 1; i < 32; i++) if (g_kinds[i]) { if (!first) put(&b, " "); first = 0; putu(&b, i); put(&b, "x"); putu(&b, g_kinds[i]); }
@@ -1195,7 +1264,7 @@ static int poll_roost(void) {
     if (g_before[0]) { put(&b, ",\"before\":\""); put(&b, g_before); put(&b, "\""); }
     if (g_note[0]) { put(&b, ",\"update\":\""); put(&b, g_note); put(&b, "\""); }
     if (U.kind) { put(&b, ",\"update_at\":"); putu(&b, U.at); }
-    if (slurp("/proc/net/wireless", w, sizeof w) > 0) { /* third line: iface status link level ... */
+    if (!g_rssi && slurp("/proc/net/wireless", w, sizeof w) > 0) { /* third line: iface status link level ... */
         char *p = w; int nl = 0, f = 0;
         while (*p && nl < 2) if (*p++ == '\n') nl++;
         while (*p && f < 3) { while (*p == ' ') p++; while (*p && *p != ' ') p++; f++; }
@@ -1456,7 +1525,7 @@ out:
 
 /* ---- uploading recordings ------------------------------------------------------ */
 static u32 seen[SEEN_SLOTS]; static int nseen, seen_ready;
-static struct { u32 h; int size, steady, live; } pend[16];
+static struct { u32 h; int size, live; long since; } pend[16];
 static long clip_retry;
 
 static u32 hash(const char *s) { u32 h = 2166136261u; while (*s) h = (h ^ (u8)*s++) * 16777619u; return h ? h : 1; }
@@ -1527,13 +1596,14 @@ static int consider(const char *path, u32 h) {
     int ok = sys_read(f, m, 8) == 8 && m[4] == 'f' && m[5] == 't' && m[6] == 'y' && m[7] == 'p';
     for (i = 0; i < 16 && pend[i].h != h; i++) if (!pend[i].h) spare = i;
     if (i == 16) { /* new: wait until the camera has finished writing it */
-        if (spare >= 0) { pend[spare].h = h; pend[spare].size = size; pend[spare].steady = 0; pend[spare].live = 1; }
+        if (spare >= 0) { pend[spare].h = h; pend[spare].size = size; pend[spare].since = now(); pend[spare].live = 1; }
         sys_close(f); return 0;
     }
     pend[i].live = 1;
-    if (!ok || size != pend[i].size) { pend[i].size = size; pend[i].steady = 0; sys_close(f); return 0; }
-    /* Without one, a restart has cut it short. Roost gets it after a minute and decides. */
-    if (++pend[i].steady < 3 || (pend[i].steady < 12 && !has_index(f, size))) { sys_close(f); return 0; }
+    if (!ok || size != pend[i].size) { pend[i].size = size; pend[i].since = now(); sys_close(f); return 0; }
+    /* Every second counts for the battery, so off it goes as soon as it has its index. Without one, a restart
+     * has cut it short. Roost gets it after a minute and decides. */
+    if (now() - pend[i].since < 60 && !has_index(f, size)) { sys_close(f); return 0; }
     sys_lseek(f, 0, SEEK_SET);
     int code = 413;
     if (size > 0 && size <= MAX_CLIP) { /* the name says when it was recorded */
@@ -1545,7 +1615,7 @@ static int consider(const char *path, u32 h) {
     }
     sys_close(f);
     if (code == 200 || code == 400 || code == 413) { /* done, or Roost will never take it */
-        remember(h); pend[i].h = 0; if (code == 200) g_sent++;
+        remember(h); pend[i].h = 0; if (code == 200) { g_sent++; g_now = 1; } /* and ask Roost right away whether that was all */
     } else clip_retry = now() + 60;
     return 1; /* one per round, so the guard keeps running */
 }
@@ -1678,7 +1748,7 @@ static int main_(int argc, char **argv) {
             if (U.kind) { fetch_part(); beat = U.at % (PART * 8) ? beat : 0; continue; }
             if (card_run()) { beat = 0; continue; }
             if (g_live) { stay_awake(); live(); beat = 0; }
-            if (C.clips && now() >= scan) { clips(); scan = now() + 5; }
+            if (C.clips && now() >= scan) { clips(); scan = now() + (clips_open > 0 || now() - born < 20 ? 1 : 5); }
         }
         /* Sleep when Roost says so. Without Roost, sleep too: motion wakes the camera, and a timer. */
         if (g_trial || U.kind || g_light) stay_awake();

@@ -185,6 +185,9 @@ DEFAULT_SETTINGS = {
         "resumeChargeCapacity": None,
         "fullChargeMaxDuration": None,
         "quantityCharge": False,
+        "planOn": True,  # record less often while the battery is low: see power.py
+        "planBelow": 15,
+        "planCooldown": "300s",
     },
     "pir": {
         "pirSensor": True,
@@ -225,6 +228,7 @@ DEFAULT_SETTINGS = {
 }
 
 ENUMS = {
+    ("power", "planCooldown"): ["180s", "300s", "600s", "1200s", "1800s"],
     ("power", "batterySaver"): ["always", "schedule", "never"],
     ("pir", "pirSensitivity"): ["high", "mid", "low"],
     ("pir", "pirRecordTime"): ["10s", "15s", "20s", "60s", "120s", "180s"],
@@ -244,6 +248,7 @@ BOOL_KEYS = {
     ("sleep", "dormancyPlanSwitch"),
     ("power", "chargeAutoPowerOnSwitch"),
     ("power", "quantityCharge"),
+    ("power", "planOn"),
     ("pir", "pirSensor"),
     ("pir", "sdCardCooldownSwitch"),
     ("audio", "liveAudioToggleOn"),
@@ -257,6 +262,7 @@ BOOL_KEYS = {
 INT_RANGES = {
     ("power", "chargeAutoPowerOnCapacity"): (1, 100),
     ("power", "chargingMode"): (0, 10),
+    ("power", "planBelow"): (5, 60),
     ("audio", "liveSpeakerVolume"): (0, 100),
     ("audio", "voiceVolume"): (0, 100),
     ("audio", "alarmVolume"): (10, 100),

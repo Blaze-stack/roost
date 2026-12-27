@@ -194,6 +194,20 @@ class TestCalls(Base):
         self.assertEqual(kinds.count("pir_wake"), 1)
         self.assertLessEqual(len(kinds), 2)
 
+    def test_card_with_a_wifi(self):
+        import io
+        import zipfile
+        body = json.dumps({"wifi_name": "Bird=Netz ü", "wifi_password": "p#ss; wort"}).encode()
+        status, out, _ = self.req("/api/camera/card.zip", "POST", body)
+        self.assertEqual(status, 200)
+        conf = zipfile.ZipFile(io.BytesIO(out)).read("roost/roost.conf").decode()
+        self.assertIn("wifi_name=" + "Bird=Netz ü".encode().hex() + "\r\n", conf)
+        self.assertIn("wifi_password=" + b"p#ss; wort".hex() + "\r\n", conf)
+        self.assertNotIn(b"p#ss; wort".hex(), json.dumps(self.state.camera.saved))  # it is not kept
+        self.assertIn(b"wifi_name=\r\n", zipfile.ZipFile(io.BytesIO(self.req("/api/camera/card.zip")[1])).read("roost/roost.conf"))
+        for bad in ({"wifi_name": "x" * 33}, {"wifi_name": "x", "wifi_password": "short"}, {"wifi_name": "a\nb"}):
+            self.assertEqual(self.req("/api/camera/card.zip", "POST", json.dumps(bad).encode())[0], 400)
+
     def test_clips(self):
         clip = b"\0\0\0\x18ftypisom" + bytes(12) + b"\0\0\3\xe8mdat" + b"x" * 992 + b"\0\0\0\x10moov" + bytes(8)
         self.assertEqual(self.call("clip", clip)[0], 200)

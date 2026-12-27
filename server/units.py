@@ -20,6 +20,8 @@ from native_features import default_settings, may_sleep, merge_settings
 from recorder import Recorder
 
 MAIN = "main"
+EMBLEMS = ("feeder", "house", "bath", "hummingbird")  # drawn by static/app.js
+COLORS = ("slate", "teal", "red", "blue", "gold")
 MAX_CAMERAS = 12
 STATUS = ("motion", "battery", "charging", "charging_mode", "solar", "solar_state", "solar_voltage", "dormancy", "sd_total", "sd_used",
           "sd_free", "rssi", "wakeup", "last_event", "updated")
@@ -45,6 +47,7 @@ class Unit:
         link, live, zone = self.link, self.live, str(state.cfg.get("timezone") or "")
         link.saver = lambda: may_sleep(self.settings, time.time(), zone)
         link.watched = live.wanted
+        link.people = live.seen_by_people
         link.card = self.card
         live.direct = lambda: f"rtsp://{link.info['ip']}/MainStream" if link.info.get("ip") and link.online() else ""
         link.big_picture = lambda: self.settings["image"].get("videoResolution") != "mid" and (
@@ -133,6 +136,7 @@ class Units:
     def __init__(self, state):
         self.state, self.path = state, state.data / "cameras.json"
         self.names: dict[str, str] = {}
+        self.emblems: dict[str, dict] = {}
         ids: list[str] = []
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
@@ -140,6 +144,8 @@ class Units:
                 uid, name = str(item["id"]), self.clean_name(item["name"])
                 if uid == MAIN or re.fullmatch(r"cam\d{1,4}", uid):
                     self.names[uid] = name
+                    if item.get("emblem"):
+                        self.emblems[uid] = self.clean_emblem(item["emblem"])
                     ids += [uid] if uid != MAIN else []
         except FileNotFoundError:
             pass
@@ -162,7 +168,7 @@ class Units:
 
     def _save(self) -> None:
         tmp = self.path.with_name("cameras.json.tmp")
-        tmp.write_text(json.dumps({"cameras": [{"id": k, "name": v} for k, v in self.names.items()]}, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps({"cameras": [{"id": k, "name": v, **({"emblem": self.emblems[k]} if k in self.emblems else {})} for k, v in self.names.items()]}, indent=2), encoding="utf-8")
         os.replace(tmp, self.path)
 
     def name(self, unit: Unit) -> str:
@@ -192,6 +198,19 @@ class Units:
             unit.start()
         return unit
 
+    @staticmethod
+    def clean_emblem(value) -> dict:
+        value = value if isinstance(value, dict) else {}
+        if value.get("kind") not in EMBLEMS or value.get("color") not in COLORS:
+            raise ValueError(f"an emblem has a kind ({', '.join(EMBLEMS)}) and a color ({', '.join(COLORS)})")
+        return {"kind": value["kind"], "color": value["color"]}
+
+    def set_emblem(self, uid: str, value) -> None:
+        unit = self.all[uid]
+        self.emblems[uid] = self.clean_emblem(value)
+        self.names.setdefault(uid, self.name(unit))
+        self._save()
+
     def rename(self, uid: str, name) -> None:
         self.names[self.all[uid].id] = self.clean_name(name)
         self._save()
@@ -202,6 +221,7 @@ class Units:
             raise ValueError("the first camera cannot be removed")
         unit = self.all.pop(uid)
         self.names.pop(uid, None)
+        self.emblems.pop(uid, None)
         self._save()
         unit.stop()
         (unit.data / "camera.json").unlink(missing_ok=True)
@@ -216,6 +236,6 @@ class Units:
         out = []
         for u in list(self.all.values()):
             d = u.link.describe()
-            out.append({"id": u.id, "key": u.key, "name": self.name(u), "paired": d["paired"], "online": d["online"],
+            out.append({"id": u.id, "key": u.key, "name": self.name(u), "emblem": self.emblems.get(u.id) or {"kind": EMBLEMS[0], "color": COLORS[0]}, "paired": d["paired"], "online": d["online"],
                         "sleep": d["sleep"]["state"], "live": u.live.state, "battery": u.status["battery"], "charging": u.status["charging"]})
         return out

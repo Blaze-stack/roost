@@ -60,6 +60,7 @@ class Recorder:
             print(f"roost: recording failed: {exc!r}", flush=True)
         finally:
             live.disconnect(name)
+            self.unit.link.recorded()
             with self.lock:
                 self.running = False
 
