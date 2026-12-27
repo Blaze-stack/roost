@@ -8,6 +8,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import queue
 import re
 import subprocess
 import tempfile
@@ -16,9 +17,14 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from camera import Relay
+
 STALE_AFTER = 20  # seconds without a new segment before the picture counts as frozen
 GIVE_UP_AFTER = 30  # seconds without video before starting over
 RETRY_MIN, RETRY_MAX = 5, 60
+CAMERA = "camera"  # instead of an address: the camera sends its video to Roost itself
+VIEWER_SECONDS = 45  # how long after the last sign of a viewer the camera keeps sending
+MAX_WAITING = 8 * 1024 * 1024
 DEFAULT_PATH = "/MainStream"  # what VicoHome cameras serve
 
 
@@ -27,8 +33,8 @@ def clean_url(value) -> str:
     if not isinstance(value, str):
         raise ValueError("the camera address must be text")
     value = value.strip()
-    if not value:
-        return ""
+    if not value or value.lower() == CAMERA:
+        return value.lower()
     if "://" not in value:
         value = "rtsp://" + value
     if len(value) > 500 or re.search(r"[\s\x00-\x1f\x7f]", value):
@@ -66,6 +72,8 @@ class LiveStream:
         self.proc: subprocess.Popen | None = None
         self.thread: threading.Thread | None = None
         self.stopping = False
+        self.relay = Relay()
+        self.viewed = -VIEWER_SECONDS
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             url, enabled = clean_url(saved["url"]), saved["enabled"] is True
@@ -111,6 +119,17 @@ class LiveStream:
             self.generation += 1
             self.changed.notify_all()
 
+    def viewer(self) -> None:
+        """Somebody has Roost open. The camera only sends video while that is so."""
+        self.viewed = time.monotonic()
+        if self.state == "idle":
+            with self.changed:
+                self.changed.notify_all()
+
+    def wanted(self) -> bool:
+        """Whether the camera should be sending its video right now."""
+        return self.enabled() and self.url() == CAMERA and time.monotonic() - self.viewed < VIEWER_SECONDS
+
     # ---- supervisor ----------------------------------------------------------
 
     def start(self) -> None:
@@ -128,6 +147,8 @@ class LiveStream:
             self.thread.join(timeout=6)
 
     def _input(self, url: str) -> list[str]:
+        if url == CAMERA:
+            return ["-skip_frame", "nokey", "-f", "mpegts", "-i", "pipe:0"]
         return ["-rtsp_transport", "tcp", "-skip_frame", "nokey", "-i", url]
 
     def _command(self, url: str) -> list[str]:
@@ -162,6 +183,10 @@ class LiveStream:
                     self.state, self.error = "off", ""
                     self.changed.wait()
                     continue
+                if url == CAMERA and not self.wanted():
+                    self.state, self.error = "idle", ""
+                    self.changed.wait(5)
+                    continue
                 if self.state != "offline":
                     self.state = "connecting"
             was_live, error = self._watch(url, generation)
@@ -179,13 +204,18 @@ class LiveStream:
         last_good, was_live = time.monotonic(), False
         with tempfile.TemporaryFile() as log:
             try:
-                proc = self.proc = subprocess.Popen(self._command(url), stdin=subprocess.DEVNULL,
+                proc = self.proc = subprocess.Popen(self._command(url),
+                                                    stdin=subprocess.PIPE if url == CAMERA else subprocess.DEVNULL,
                                                     stdout=subprocess.DEVNULL, stderr=log)
             except OSError:
                 return False, "ffmpeg is not installed on the server"
             error = ""
+            if url == CAMERA:
+                threading.Thread(target=self._pump, args=(proc,), daemon=True, name="roost-live-pump").start()
             try:
                 while proc.poll() is None:
+                    if url == CAMERA and not self.wanted():
+                        return was_live, ""
                     with self.changed:
                         if generation != self.generation:
                             return was_live, ""
@@ -210,6 +240,31 @@ class LiveStream:
                 self._clean()
             log.seek(0)
             return was_live, error or self._explain(log.read(20000).decode("utf-8", "replace"))
+
+    def _pump(self, proc: subprocess.Popen) -> None:
+        """Hand what the camera sends to ffmpeg without ever making the camera wait for it."""
+        waiting: queue.Queue = queue.Queue()
+
+        def sink(data: bytes) -> None:
+            if waiting.qsize() * 32768 < MAX_WAITING:
+                waiting.put(data)
+        self.relay.attach(sink)
+        try:
+            while proc.poll() is None:
+                try:
+                    data = waiting.get(timeout=1)
+                except queue.Empty:
+                    continue
+                proc.stdin.write(data)
+                proc.stdin.flush()
+        except (OSError, ValueError):
+            pass  # ffmpeg ended
+        finally:
+            self.relay.detach(sink)
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
     @staticmethod
     def _explain(log: str) -> str:

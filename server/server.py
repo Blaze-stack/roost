@@ -26,13 +26,15 @@ import struct
 import subprocess
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from native_features import FEATURE_CATALOG, default_settings, merge_settings
 from db import VisitDB
-from live import LiveStream, mask_url
+from live import CAMERA, LiveStream, mask_url
+from camera import BadSignature, CameraLink, WrongClock
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
 from birds_api import BirdsRouter, required_role as birds_required_role
@@ -330,6 +332,7 @@ class State:
         (self.data / "clips").mkdir(exist_ok=True)
         (self.data / "hls").mkdir(exist_ok=True)
         self.live = LiveStream(cfg, self.data)
+        self.camera = CameraLink(self.data)
         self.mqtt = MqttPublisher(cfg)
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
         self.db = VisitDB(self.data / "roost.sqlite3", str(cfg.get("timezone") or "UTC"))
@@ -461,6 +464,19 @@ class State:
         self.events.append(alert)
         self.events = self.events[-200:]
         return alert
+
+    def camera_called(self, report: dict) -> None:
+        """Take over what the camera's regular call says. Only a start or a motion wake is an event."""
+        with self.lock:
+            self.status["updated"] = int(time.time())
+            if "rssi" in report:
+                self.status["rssi"] = report["rssi"]
+        if report.get("started"):
+            woke = report.get("wake") == 0
+            self.record_event({"event": "pir_wake" if woke else "camera_started", "source": "camera"})
+            if woke:
+                self.unsub.forward({"event": "pir_wake", "source": "camera"})
+                self.note_visit(source="event", camera=str(self.cfg.get("camera_name")))
 
     def record_event(self, event: dict) -> dict:
         event = dict(event)
@@ -1696,6 +1712,108 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": "device token required"})
         return False
 
+    def _store_upload(self, folder: str, body: bytes) -> dict:
+        assert STATE is not None
+        name = STATE.store_media(folder, body, ".jpg" if folder == "snapshots" else ".mp4")
+        kind = "snapshot" if folder == "snapshots" else "clip"
+        STATE.record_event({"event": kind, "file": name})
+        if kind == "clip":
+            forward = STATE.unsub.forward({"event": "clip", "file": name}, clip_name=name)
+            visit = STATE.note_visit(source="clip", clip_name=name)
+        else:
+            forward = STATE.unsub.forward({"event": "snapshot", "file": name}, snapshot=body)
+            visit = STATE.note_visit(source="snapshot", snapshot_name=name)
+        return {"ok": True, "file": name, "unsubscribird": forward, "visit": visit}
+
+    def _camera_call(self, path: str) -> None:
+        """A request from the camera itself. See camera.py for the signatures."""
+        assert STATE is not None
+        cam = STATE.camera
+
+        def answer(code: int, body: bytes, nonce: str) -> None:
+            self._send(code, body, "application/octet-stream", {"X-Roost-Sign": cam.answer_sign(nonce, code, body)})
+        try:
+            nonce = cam.check(path, self.headers)
+        except WrongClock as exc:
+            answer(409, f"time={int(time.time())}\n".encode(), exc.args[0])
+            return
+        except BadSignature:
+            self._json(401, {"error": "this is not the camera Roost is paired with"})
+            return
+        try:
+            body = self._read_body()
+        except ValueError:
+            answer(413, b"too large\n", nonce)
+            return
+        if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), self.headers.get("X-Roost-Body") or ""):
+            self._json(401, {"error": "the request was changed on the way"})
+            return
+        what = path[len("/api/camera/"):]
+        if what == "poll":
+            try:
+                info = json.loads(body.decode("utf-8"))
+            except ValueError:
+                info = None
+            if not isinstance(info, dict):
+                answer(400, b"bad report\n", nonce)
+                return
+            STATE.camera_called(cam.called(info, self._tunnelled()))
+            answer(200, cam.orders(STATE.live.wanted()), nonce)
+        elif what == "part":
+            part = cam.part(body)
+            answer(404 if part is None else 200, part or b"", nonce)
+        elif what == "clip":
+            if body[4:8] != b"ftyp":
+                answer(400, b"not a recording\n", nonce)
+                return
+            self._store_upload("clips", body)
+            answer(200, b"ok\n", nonce)
+        elif re.fullmatch(r"live/[0-9a-f]{8}/\d{1,9}", what):
+            _, session, number = what.split("/")
+            ok = STATE.live.relay.feed(session, int(number), body)
+            answer(200 if ok else 404, f"live={int(ok and STATE.live.wanted())}\n".encode(), nonce)
+        else:
+            answer(404, b"", nonce)
+
+    def _camera_admin(self, method: str, path: str) -> None:
+        """The camera page in Roost: connection, SD card files, restart and updates."""
+        assert STATE is not None
+        cam = STATE.camera
+        if self._require("admin") is None:
+            return
+        what = path[len("/api/camera"):].strip("/")
+        try:
+            if method == "GET" and what == "":
+                pass
+            elif method == "GET" and what == "card.zip":
+                self._send(200, cam.card_zip(str(STATE.cfg["camera_name"])), "application/zip",
+                           {"Content-Disposition": 'attachment; filename="roost-sd-card.zip"'})
+                return
+            elif method != "POST":
+                self._json(404, {"error": "not found"})
+                return
+            elif what == "firmware":
+                cam.update_firmware(self._read_body())
+            else:
+                data = json.loads(self._read_body().decode("utf-8") or "{}")
+                if what == "setup":
+                    cam.setup(data)
+                    if not STATE.live.url():
+                        STATE.live.update({"url": CAMERA, "enabled": True})
+                elif what == "restart":
+                    cam.restart()
+                elif what == "update":
+                    cam.update_agent()
+                elif what == "cancel":
+                    cam.cancel_update()
+                else:
+                    self._json(404, {"error": "not found"})
+                    return
+        except (ValueError, zipfile.BadZipFile) as exc:
+            self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
+            return
+        self._json(200, {"ok": True, **cam.describe()})
+
     def _route_modules(self, method: str) -> bool:
         """Dispatch /api/birds/* to BirdsRouter and /api/ha/* + /snapshot/latest.jpg to HomeAssistantBridge."""
         assert STATE is not None
@@ -1801,9 +1919,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, dashboard_html(STATE).encode("utf-8"), "text/html; charset=utf-8")
             return
+        if path == "/api/camera" or path.startswith("/api/camera/"):
+            self._camera_admin("GET", path)
+            return
         if path == "/api/status":
             if self._require("viewer") is None:
                 return
+            STATE.live.viewer()
             with STATE.lock:
                 status = dict(STATE.status)
                 updated = status.get("updated")
@@ -1814,7 +1936,7 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         online = False
                 live = STATE.live.state
-                status["online"] = online or live == "live"
+                status["online"] = STATE.camera.online() or online or live == "live"
                 status["last_seen"] = updated
                 payload = {
                     "camera": STATE.cfg["camera_name"],
@@ -1850,6 +1972,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/live.jpg":
             if self._require("viewer") is None:
                 return
+            STATE.live.viewer()
             if STATE.live.state != "live":
                 self._json(404, {"error": "no live video"})
                 return
@@ -1863,6 +1986,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/hls/"):
             if self._require("viewer") is None:
                 return
+            STATE.live.viewer()
             rel = path[len("/hls/"):]
             if ".." in rel or rel.startswith("/"):
                 self._json(400, {"error": "bad path"})
@@ -1999,6 +2123,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if self._route_modules("POST"):
             return
+        if path.startswith("/api/camera/"):
+            if self.headers.get("X-Roost-Sign"):
+                self._camera_call(path)
+            else:
+                self._camera_admin("POST", path)
+            return
         try:
             body = self._read_body()
         except ValueError as exc:
@@ -2034,17 +2164,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "empty body"})
                 return
             folder = "snapshots" if path.endswith("snapshot") else "clips"
-            name = STATE.store_media(folder, body, ".jpg" if folder == "snapshots" else ".mp4")
-            kind = "snapshot" if folder == "snapshots" else "clip"
-            STATE.record_event({"event": kind, "file": name})
-            forward = None
-            if kind == "clip":
-                forward = STATE.unsub.forward({"event": "clip", "file": name}, clip_name=name)
-                visit = STATE.note_visit(source="clip", clip_name=name)
-            else:
-                forward = STATE.unsub.forward({"event": "snapshot", "file": name}, snapshot=body)
-                visit = STATE.note_visit(source="snapshot", snapshot_name=name)
-            self._json(200, {"ok": True, "file": name, "unsubscribird": forward, "visit": visit})
+            self._json(200, self._store_upload(folder, body))
             return
         if path == "/api/discovery":
             if self._require("admin") is None:

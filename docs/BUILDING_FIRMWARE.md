@@ -1,5 +1,11 @@
 # Building the local firmware overlay from your own stock firmware
 
+> **Superseded.** Use [CAMERA_CONNECTION.md](CAMERA_CONNECTION.md) and `tools/build_roost_fw.py`. The overlay
+> below never starts: nothing calls it at boot, and `local_agent.sh` uses programs the camera does not
+> have (`sed`, `awk`, `wget`, `nc`). The updater also skips it, because the build numbers in its header
+> match stock ("system same version"). The boot scripts have since been decoded: `rootfs_camera.cpio.lzo`
+> is LZMA matches and literals without the range coder, a format the Ingenic chip unpacks in hardware.
+
 This repository does **not** contain VicoHome firmware. You supply the stock
 `.fw` for your own camera (for example one downloaded with `tools/fetch_ota.py`,
 or captured from your own device).

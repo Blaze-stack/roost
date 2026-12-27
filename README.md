@@ -144,6 +144,7 @@ See [SECURITY.md](SECURITY.md).
 | GET | `/api/ha/discovery` | Enhanced MQTT discovery payloads |
 | GET | `/snapshot/latest.jpg` | Latest snapshot (alias used by the HA camera entity) |
 | GET | `/api/version` | Server version |
+| GET / POST | `/api/camera` | Camera connection, SD card files, restart and updates (admin only). See [CAMERA_CONNECTION.md](docs/CAMERA_CONNECTION.md) |
 | GET / PUT | `/api/live` | Live video: camera address, on/off and connection state (admin only) |
 | GET | `/live.jpg` | Newest frame of the live video, for browsers without HLS |
 | GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
@@ -167,6 +168,7 @@ python3 tools/build_local_fw.py build stock.fw --stock-roundtrip
 ```
 
 - [docs/BUILDING_FIRMWARE.md](docs/BUILDING_FIRMWARE.md)
+- [docs/CAMERA_CONNECTION.md](docs/CAMERA_CONNECTION.md)
 - [docs/ZERO_FLASH_SDCARD.md](docs/ZERO_FLASH_SDCARD.md)
 - [docs/NATIVE_FEATURES.md](docs/NATIVE_FEATURES.md)
 - [docs/BIRD_ID.md](docs/BIRD_ID.md)
