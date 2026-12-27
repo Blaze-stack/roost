@@ -32,6 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 from native_features import FEATURE_CATALOG, default_settings, merge_settings
 from db import VisitDB
+from live import LiveStream, mask_url
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
 from birds_api import BirdsRouter, required_role as birds_required_role
@@ -328,6 +329,7 @@ class State:
         (self.data / "snapshots").mkdir(exist_ok=True)
         (self.data / "clips").mkdir(exist_ok=True)
         (self.data / "hls").mkdir(exist_ok=True)
+        self.live = LiveStream(cfg, self.data)
         self.mqtt = MqttPublisher(cfg)
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
         self.db = VisitDB(self.data / "roost.sqlite3", str(cfg.get("timezone") or "UTC"))
@@ -336,7 +338,6 @@ class State:
         self.ha = HomeAssistantBridge(self, self.db, cfg, self.data)
         self.shadow = None
         self.ha_commands = None
-        self.hls_proc = None
         self.settings_path = self.data / "settings.json"
         self.shares_path = self.data / "shares.json"
         self.settings = default_settings()
@@ -762,22 +763,6 @@ class State:
         path = folder / newest[0] if newest else None
         self._latest_snapshot = (stamp, path)
         return path
-
-    def start_hls(self) -> None:
-        url = self.cfg.get("camera_rtsp_url") or ""
-        if not self.cfg.get("enable_hls") or not url:
-            return
-        out = self.data / "hls" / "index.m3u8"
-        cmd = [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp", "-i", url,
-            "-an", "-c:v", "copy",
-            "-f", "hls", "-hls_time", "2", "-hls_list_size", "6",
-            "-hls_flags", "delete_segments+append_list",
-            str(out),
-        ]
-        self.hls_proc = subprocess.Popen(cmd)
-
 
     def _quarantine_settings(self) -> None:
         try:
@@ -1828,18 +1813,20 @@ class Handler(BaseHTTPRequestHandler):
                         online = (time.time() - float(updated)) <= 15 * 60
                     except (TypeError, ValueError):
                         online = False
-                status["online"] = online
+                live = STATE.live.state
+                status["online"] = online or live == "live"
                 status["last_seen"] = updated
                 payload = {
                     "camera": STATE.cfg["camera_name"],
                     "status": status,
                     "events": list(STATE.events[-20:]),
                     "rtsp": {
-                        "source": STATE.cfg.get("camera_rtsp_url") or None,
+                        "source": mask_url(STATE.live.url()) or None,
                         "main": STATE.cfg.get("rtsp_main_path"),
                         "sub": STATE.cfg.get("rtsp_sub_path"),
                     },
                     "mqtt_enabled": STATE.mqtt.enabled,
+                    "live": live,
                 }
             self._json(200, payload)
             return
@@ -1859,6 +1846,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # The URL is fixed but the image changes, so clients revalidate with the ETag.
             self._send_file(snap, CACHE_REVALIDATE)
+            return
+        if path == "/live.jpg":
+            if self._require("viewer") is None:
+                return
+            if STATE.live.state != "live":
+                self._json(404, {"error": "no live video"})
+                return
+            self._send_file(STATE.live.still, CACHE_NEVER)
+            return
+        if path == "/api/live":
+            if self._require("admin") is None:
+                return
+            self._json(200, STATE.live.info())
             return
         if path.startswith("/hls/"):
             if self._require("viewer") is None:
@@ -2067,6 +2067,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"ok": True, "settings": saved, "applied_to_camera": False})
             return
+        if path == "/api/live":
+            if self._require("admin") is None:
+                return
+            try:
+                STATE.live.update(json.loads(body.decode("utf-8") or "{}"))
+            except ValueError as exc:
+                self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
+                return
+            STATE.ha_notify("state")
+            self._json(200, {"ok": True, **STATE.live.info()})
+            return
         if path == "/api/remote":
             if self._require("admin") is None:
                 return
@@ -2203,7 +2214,7 @@ def make_server(cfg: dict) -> tuple[ThreadingHTTPServer, State]:
         STATE.ha.publish_discovery()
     except Exception:
         pass
-    STATE.start_hls()
+    STATE.live.start()
     STATE.start_shadow()
     STATE.start_ha_commands()
     httpd = ThreadingHTTPServer((cfg["http_host"], int(cfg["http_port"])), Handler)

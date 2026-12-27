@@ -37,6 +37,10 @@ along with the log line `sdcard mounted hardware test cfg exist!`.
    - `rtsp://<camera-ip>/SubStream` (lower resolution)
 6. Point Home Assistant, Frigate, VLC, or the local server's HLS option at those URLs.
 
+To watch it in Roost, open **Camera Settings > Live Video** and enter the camera's IP
+address. Roost reconnects by itself when the camera drops off and comes back. If the
+router gives the camera a new address, update it there.
+
 The codec may be H.264 or H.265 depending on the encoder mode.
 
 ## Going back
