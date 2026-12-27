@@ -109,6 +109,12 @@ then open **User > Remote Access**, enter the tunnel's `https://` address and ch
 password. Remote access is off by default and cannot be turned on without a password.
 See [SECURITY.md](SECURITY.md).
 
+Flashed cameras can also check in through that tunnel and receive firmware
+updates from **User > Firmware & OTA Updates**. Camera cloud paths stay
+reachable without a dashboard login so a camera on another network can connect.
+See [docs/REMOTE_OTA.md](docs/REMOTE_OTA.md) for Cloudflare TLS, WAF/Access
+bypass, Range downloads, and the `recovery_app` CA note.
+
 ## API
 
 | Method | Path | Description |
@@ -145,6 +151,12 @@ See [SECURITY.md](SECURITY.md).
 | GET | `/snapshot/latest.jpg` | Latest snapshot (alias used by the HA camera entity) |
 | GET | `/api/version` | Server version |
 | GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
+| GET / POST | `/api/ota/firmware` | List or upload validated `.fw` builds (admin) |
+| DELETE | `/api/ota/firmware/<id>` | Delete an unused firmware build |
+| POST | `/api/cameras/<id>/ota/deploy` | Queue a remote firmware update |
+| GET | `/api/cameras/<id>/ota/status` | Camera firmware version and OTA job status |
+| POST | `/api/cameras/<id>/ota/cancel` | Cancel a pending OTA job |
+| GET / HEAD | `/api/ota/download/<token>/<file>` | Token-gated `.fw` download with HTTP Range |
 | GET / POST | `/api/shares` | List or create viewer/operator share links |
 | POST | `/api/shares/<id>/revoke` | Revoke a share link |
 | POST | `/api/discovery` | Republish Home Assistant MQTT discovery |
@@ -169,6 +181,7 @@ python3 tools/build_local_fw.py build stock.fw --stock-roundtrip
 - [docs/NATIVE_FEATURES.md](docs/NATIVE_FEATURES.md)
 - [docs/BIRD_ID.md](docs/BIRD_ID.md)
 - [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md)
+- [docs/REMOTE_OTA.md](docs/REMOTE_OTA.md)
 
 Start with the zero-flash SD card method. The overlay has been checked offline
 and has not been confirmed to start at boot, because the boot scripts are in a

@@ -364,7 +364,7 @@
     const parts = h.split("/").filter(Boolean);
     let tab = parts[0] || "home";
     let sub = parts[1] || "";
-    if (!["home", "birds", "library", "user", "settings"].includes(tab)) tab = "home";
+    if (!["home", "birds", "library", "user", "settings", "firmware"].includes(tab)) tab = "home";
     if (tab === "birds" && !BIRD_VIEWS.some((v) => v.id === sub)) sub = "overview";
     return { tab, sub };
   }
@@ -579,7 +579,7 @@
         '<button class="icon-btn filled" data-action="add-camera" type="button" aria-label="Add camera">' + icon("plus") + "</button>" +
         "</div>";
     }
-    const titles = { birds: "Birds", library: "Library", user: "" };
+    const titles = { birds: "Birds", library: "Library", user: "", firmware: "Firmware & OTA" };
     return '<div class="topbar-inner">' + (titles[r.tab] ? "<h1>" + titles[r.tab] + "</h1>" : "") + '<span class="spacer"></span>' + bell + themeBtn + "</div>";
   }
 
@@ -1767,6 +1767,138 @@
   /* ------------------------------------------------------------------ */
   /* USER                                                                */
   /* ------------------------------------------------------------------ */
+  function jobBadge(status) {
+    const s = String(status || "idle");
+    const kind = s === "succeeded" ? "ok" : s === "failed" || s === "cancelled" ? "danger" : s === "pending" || s === "requested" || s === "downloading" || s === "rebooting" ? "warn" : "accent";
+    return '<span class="pill ' + kind + '">' + esc(s) + "</span>";
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  function fmtWhen(ts) {
+    if (!ts) return "—";
+    const d = new Date(Number(ts) * (Number(ts) < 1e12 ? 1000 : 1));
+    return isNaN(d.getTime()) ? "—" : d.toLocaleString();
+  }
+
+  async function renderFirmware() {
+    const view = $("#view");
+    const admin = !S.auth.enabled || S.auth.role === "admin";
+    view.innerHTML = '<div class="card pad"><div class="empty">' + icon("cloud") + "<strong>Loading firmware…</strong></div></div>";
+    const r = await api("/api/ota/firmware");
+    if (!showing("firmware")) return;
+    if (!r.ok) {
+      view.innerHTML = '<div class="card"><div class="empty">' + icon("info") + "<strong>Could not load firmware</strong><span>" + esc(r.error) + "</span></div></div>";
+      return;
+    }
+    const builds = (r.data && r.data.firmware) || [];
+    const cameras = (r.data && r.data.cameras) || [];
+    const cameraCards = cameras.map((cam) => {
+      const job = cam.current_job || {};
+      const active = ["pending", "requested", "downloading", "rebooting"].includes(job.status);
+      const progress = job.total ? Math.min(100, Math.round((Number(job.progress) || 0) * 100 / Number(job.total))) : (job.progress ? Number(job.progress) : 0);
+      const deployBtns = builds.map((fw) =>
+        '<button class="btn soft" data-deploy="' + esc(cam.id) + '" data-fw="' + esc(fw.id) + '" type="button"' + (admin && !active ? "" : " disabled") + ">Deploy " + esc(fw.version || fw.filename) + "</button>"
+      ).join("");
+      return '<div class="card pad ota-cam">' +
+        '<div class="card-title"><h3>' + esc(cam.id) + "</h3>" + '<span class="pill ' + (cam.online ? "ok" : "warn") + '">' + (cam.online ? "Online" : "Offline") + "</span></div>" +
+        '<div class="kv"><span class="muted small">Installed firmware</span><strong>' + esc(cam.firmware_version || "unknown") + "</strong></div>" +
+        '<div class="kv"><span class="muted small">SystemBuild</span><strong>' + esc(cam.system_build || "—") + "</strong></div>" +
+        '<div class="kv"><span class="muted small">Last seen</span><strong>' + esc(fmtWhen(cam.last_seen)) + "</strong></div>" +
+        '<div class="kv"><span class="muted small">OTA job</span><strong>' + jobBadge(job.status || "idle") + (job.progress != null && active ? " · " + esc(String(job.progress)) + (job.total ? " / " + job.total : "") + " bytes" : "") + "</strong></div>" +
+        (active ? '<div class="ota-progress" aria-label="Download progress"><i style="width:' + progress + '%"></i></div>' : "") +
+        (job.error ? '<p class="muted small">' + esc(job.error) + "</p>" : "") +
+        '<div class="row wrap">' + deployBtns +
+          (active && job.status === "pending" ? '<button class="btn" data-cancel="' + esc(cam.id) + '" type="button"' + (admin ? "" : " disabled") + ">Cancel</button>" : "") +
+        "</div></div>";
+    }).join("") || '<div class="card pad"><p class="muted">No camera has checked in yet. After a flashed camera reaches this Roost, it appears here.</p></div>';
+
+    const rows = builds.map((fw) =>
+      '<tr><td data-label="Version">' + esc(fw.version) + '</td><td data-label="SystemBuild"><code>' + esc(fw.system_build) + '</code></td><td class="num" data-label="Size">' + esc(fmtBytes(fw.size)) +
+      '</td><td data-label="MD5"><code>' + esc((fw.md5 || "").slice(0, 12)) + '…</code></td><td data-label="Uploaded">' + esc(fmtWhen(fw.uploaded_at)) +
+      "</td><td>" + (admin ? '<button class="btn" data-del-fw="' + esc(fw.id) + '" type="button">Delete</button>' : "") + "</td></tr>"
+    ).join("") || '<tr><td colspan="6" class="muted">No firmware uploaded yet.</td></tr>';
+
+    view.innerHTML =
+      '<div class="banner info">' + icon("shield") + "<div>Cameras download firmware over HTTPS. <code>recovery_app</code> only trusts Amazon/DigiCert CAs, so paste an S3/CloudFront URL if this Roost certificate is Let's Encrypt or Google Trust Services. Local token URLs still work for the <code>dev_app</code> Range prefetch.</div></div>" +
+      (admin
+        ? '<div class="card pad"><div class="card-title"><h3>Upload firmware</h3></div>' +
+          '<div class="dropzone" id="fw-drop" tabindex="0" role="button" aria-label="Choose or drop a .fw file">' + icon("upload") + "<strong>Drop a .fw file here</strong><span>or click to choose a firmware package</span></div>" +
+          '<input type="file" id="fw-file" accept=".fw,application/octet-stream" hidden>' +
+          '<label class="field">Release notes<textarea id="fw-notes" rows="2" placeholder="Optional notes for this build"></textarea></label>' +
+          '<label class="field">External HTTPS download URL<input id="fw-url" placeholder="https://cdn.example.com/camera.fw" inputmode="url" autocapitalize="none"></label>' +
+          '<p class="muted small">Leave the URL empty to serve the file from Roost at a token-gated <code>/api/ota/download/…</code> address.</p>' +
+          '<p class="form-error" id="fw-error" hidden></p></div>'
+        : '<div class="banner">' + icon("key") + "<div>Sign in as an admin to upload or deploy firmware.</div></div>") +
+      '<div class="section-title">Cameras</div>' + cameraCards +
+      '<div class="card pad"><div class="card-title"><h3>Stored builds</h3></div><div class="table-wrap"><table class="data fw-table"><thead><tr><th>Version</th><th>SystemBuild</th><th>Size</th><th>MD5</th><th>Uploaded</th><th></th></tr></thead><tbody>' +
+      rows + "</tbody></table></div></div>";
+
+    bindFirmwareUi();
+  }
+
+  function bindFirmwareUi() {
+    const dz = $("#fw-drop"), input = $("#fw-file");
+    const upload = async (file) => {
+      if (!file) return;
+      const err = $("#fw-error");
+      if (err) err.hidden = true;
+      toast("Uploading firmware…");
+      const headers = {
+        "Content-Type": "application/octet-stream",
+        "X-Firmware-Filename": file.name || "firmware.fw",
+        "X-Firmware-Notes": ($("#fw-notes") && $("#fw-notes").value) || "",
+        "X-Firmware-Url": ($("#fw-url") && $("#fw-url").value.trim()) || "",
+      };
+      const r = await api("/api/ota/firmware", { method: "POST", body: file, headers });
+      if (!r.ok) {
+        if (err) { err.hidden = false; err.textContent = r.error || "Upload failed"; }
+        toast(r.error || "Upload failed", true);
+        return;
+      }
+      toast("Firmware stored");
+      renderFirmware();
+    };
+    if (dz && input) {
+      dz.addEventListener("click", () => input.click());
+      dz.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } });
+      ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("over"); }));
+      ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("over"); }));
+      dz.addEventListener("drop", (e) => { const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if (f) upload(f); });
+      input.addEventListener("change", () => { if (input.files && input.files[0]) upload(input.files[0]); });
+    }
+    $$("[data-del-fw]").forEach((b) => b.addEventListener("click", async () => {
+      const ok = await confirmDialog({ title: "Delete firmware?", message: "This removes the stored .fw build. Active OTA jobs must finish or be cancelled first.", confirm: "Delete", danger: true });
+      if (!ok) return;
+      const r = await api("/api/ota/firmware/" + b.dataset.delFw, { method: "DELETE" });
+      toast(r.ok ? "Firmware deleted" : r.error, !r.ok);
+      if (r.ok) renderFirmware();
+    }));
+    $$("[data-deploy]").forEach((b) => b.addEventListener("click", async () => {
+      const r = await api("/api/cameras/" + encodeURIComponent(b.dataset.deploy) + "/ota/deploy", { method: "POST", json: { firmware_id: b.dataset.fw } });
+      if (!r.ok && /system_build/.test(r.error || "")) {
+        const force = await confirmDialog({ title: "Same SystemBuild", message: "recovery_app skips flashing system.bin when the SystemBuild ID matches. Deploy anyway?", confirm: "Force deploy" });
+        if (!force) return;
+        const forced = await api("/api/cameras/" + encodeURIComponent(b.dataset.deploy) + "/ota/deploy", { method: "POST", json: { firmware_id: b.dataset.fw, force: true } });
+        toast(forced.ok ? "OTA job queued" : forced.error, !forced.ok);
+        if (forced.ok) renderFirmware();
+        return;
+      }
+      toast(r.ok ? "OTA job queued" : r.error, !r.ok);
+      if (r.ok) renderFirmware();
+    }));
+    $$("[data-cancel]").forEach((b) => b.addEventListener("click", async () => {
+      const r = await api("/api/cameras/" + encodeURIComponent(b.dataset.cancel) + "/ota/cancel", { method: "POST", json: {} });
+      toast(r.ok ? "OTA cancelled" : r.error, !r.ok);
+      if (r.ok) renderFirmware();
+    }));
+  }
+
   function renderUser() {
     const view = $("#view");
     const row = (action, ico, label, value, sub) => '<button class="list-row" data-user="' + action + '" type="button"><span class="li-ico">' + icon(ico) + '</span><span class="li-label">' + label + (sub ? "<small>" + sub + "</small>" : "") + "</span>" + (value ? '<span class="li-value">' + esc(value) + "</span>" : "") + '<span class="chev">' + icon("chevRight") + "</span></button>";
@@ -1776,6 +1908,7 @@
       '<div class="list">' +
         row("devices", "device", "Device Management", S.cameraHidden ? "0 cameras" : "1 camera") +
         row("friend", "friend", "Add Friend's Device", "", "Open a camera shared with you") +
+        row("firmware", "cloud", "Firmware &amp; OTA Updates", "", "Upload .fw builds and deploy them remotely") +
         row("ha", "ha", "Home Assistant &amp; MQTT", S.status && S.status.mqtt_enabled ? "MQTT on" : "") +
       "</div>" +
       '<div class="list">' +
@@ -1794,6 +1927,7 @@
   function userAction(a) {
     if (a === "devices") return openDevices();
     if (a === "friend") return openFriend();
+    if (a === "firmware") return go("firmware");
     if (a === "ha") return openHA();
     if (a === "theme") return openAppearance();
     if (a === "location") return openLocation();
@@ -2285,6 +2419,7 @@
       if (r.tab === "home") await renderHome();
       else if (r.tab === "birds") await renderBirds();
       else if (r.tab === "library") await renderLibrary();
+      else if (r.tab === "firmware") await renderFirmware();
       else if (r.tab === "user") {
         renderUser();
         if (!S.status) { await loadStatus(); if (showing("user")) renderUser(); }
@@ -2318,6 +2453,7 @@
       else {
         await Promise.all([loadStatus(), loadSummary()]);
         renderNav(); renderTopbar(); paintBirdsNav();
+        if (S.route.tab === "firmware") await renderFirmware();
       }
       if (signInNeeded()) render();
     }

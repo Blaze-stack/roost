@@ -13,6 +13,10 @@ mqtt_password:
 mqtt_prefix: roost
 discovery_prefix: homeassistant
 public_base_url:
+# Hostname and optional IPv4 the camera cloud receiver advertises.
+# cloud_public_host: roost.example.com
+# cloud_public_ip: 203.0.113.40
+# cloud_lan_mode: false
 admin_token:
 device_token:
 timezone: UTC

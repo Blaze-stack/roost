@@ -36,6 +36,10 @@ steps to reproduce. Do not include real credentials, tokens, or camera serials.
   - Camera uploads through the tunnel need `device_token` or a signed-in operator.
   - Traffic from a Cloudflare tunnel is refused while there is no password. Other
     tunnels cannot be recognised until their address is saved, so set a password first.
+  - Flashed cameras use the cloud receiver paths in [docs/REMOTE_OTA.md](docs/REMOTE_OTA.md).
+    Those paths stay reachable through the tunnel so a camera can check in from another
+    network. Firmware downloads are token-gated. Upload, deploy, and cancel stay admin-only.
+    Bypass Cloudflare Access or WAF rules for the camera paths; the camera cannot sign in.
 - The zero-flash SD card option `telnet=1` starts an unauthenticated root telnet
   service on the camera. Disable it when you are done inspecting.
 - The optional Dropbear SSH server is built with password authentication disabled.

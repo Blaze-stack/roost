@@ -36,6 +36,7 @@ from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
 from birds_api import BirdsRouter, required_role as birds_required_role
 from ha_api import SERVER_VERSION, HomeAssistantBridge
+from ota import OtaHub, camera_cloud_path, handle_admin, handle_camera, ota_admin_path
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -91,6 +92,9 @@ DEFAULTS = {
     "bird_visit_window": 120,
     "shadow_mqtt_enabled": False,
     "shadow_mqtt_topic": "",
+    "cloud_public_host": "",
+    "cloud_public_ip": "",
+    "cloud_lan_mode": False,
     **UNSUB_DEFAULTS,
 }
 
@@ -166,13 +170,17 @@ def load_config(path: str | None = None) -> dict:
         "ROOST_BIRD_OPENAI_MODEL": "bird_openai_model",
         "ROOST_SHADOW_MQTT_ENABLED": "shadow_mqtt_enabled",
         "ROOST_SHADOW_MQTT_TOPIC": "shadow_mqtt_topic",
+        "ROOST_CLOUD_PUBLIC_HOST": "cloud_public_host",
+        "ROOST_CLOUD_PUBLIC_IP": "cloud_public_ip",
+        "ROOST_CLOUD_LAN_MODE": "cloud_lan_mode",
+        "ROOST_PUBLIC_BASE_URL": "public_base_url",
     }
     for env, key in env_map.items():
         if env in os.environ and os.environ[env] != "":
             val = os.environ[env]
             if key in ("http_port", "mqtt_port"):
                 cfg[key] = int(val)
-            elif key in ("enable_hls", "unsubscribird_forward", "shadow_mqtt_enabled"):
+            elif key in ("enable_hls", "unsubscribird_forward", "shadow_mqtt_enabled", "cloud_lan_mode"):
                 cfg[key] = val.lower() in ("1", "true", "yes", "on")
             else:
                 cfg[key] = val
@@ -334,6 +342,7 @@ class State:
         self.birds = BirdIdentifier(cfg)
         self.birds_api = BirdsRouter(self.db, self.birds, cfg, data_dir=self.data)
         self.ha = HomeAssistantBridge(self, self.db, cfg, self.data)
+        self.ota = OtaHub(self)
         self.shadow = None
         self.ha_commands = None
         self.hls_proc = None
@@ -1531,13 +1540,60 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj, headers: dict | None = None) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", headers)
 
+    def _body_limit(self) -> int:
+        path = urlparse(self.path).path
+        if path == "/api/ota/firmware" or path.startswith("/api/dc/video/"):
+            return 64 * 1024 * 1024
+        return 32 * 1024 * 1024
+
+    def _read_chunked(self, limit: int) -> bytes:
+        chunks = []
+        total = 0
+        while True:
+            line = self.rfile.readline()
+            if not line:
+                break
+            size_s = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_s, 16)
+            except ValueError as exc:
+                raise ValueError("bad chunk size") from exc
+            if size == 0:
+                while True:
+                    trailer = self.rfile.readline()
+                    if trailer in (b"\r\n", b"\n", b""):
+                        break
+                break
+            total += size
+            if total > limit:
+                raise ValueError("body too large")
+            chunk = self.rfile.read(size)
+            chunks.append(chunk)
+            self.rfile.read(2)
+        return b"".join(chunks)
+
     def _read_body(self) -> bytes:
+        limit = self._body_limit()
+        encoding = (self.headers.get("Transfer-Encoding") or "").lower()
+        if "chunked" in encoding:
+            return self._read_chunked(limit)
         n = int(self.headers.get("Content-Length") or 0)
         if n < 0:
             raise ValueError("bad content length")
-        if n > 32 * 1024 * 1024:
+        if n > limit:
             raise ValueError("body too large")
         return self.rfile.read(n) if n else b""
+
+    def server_state(self):
+        assert STATE is not None
+        return STATE
+
+    def state_ota(self) -> OtaHub:
+        assert STATE is not None
+        return STATE.ota
+
+    def _camera_or_ota_path(self, path: str) -> bool:
+        return camera_cloud_path(path) or ota_admin_path(path)
 
     def _explicit_token(self) -> str | None:
         """A token the caller sent on purpose, as opposed to a cookie the browser attached."""
@@ -1765,7 +1821,8 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_HEAD(self):
-        if self._remote_blocked():
+        path = urlparse(self.path).path
+        if not camera_cloud_path(path) and self._remote_blocked():
             return
         if self._route_modules("HEAD"):
             return
@@ -1773,9 +1830,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert STATE is not None
-        if self._remote_blocked():
-            return
         path = urlparse(self.path).path
+        if not camera_cloud_path(path) and self._remote_blocked():
+            return
+        if handle_camera(self, self.command if self.command in ("GET", "HEAD") else "GET", path, b""):
+            return
+        if handle_admin(self, "GET", path, b""):
+            return
         if self._route_modules("GET"):
             return
         if path == "/api/version":
@@ -1960,7 +2021,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_PUT(self):
-        if self._remote_blocked():
+        path = urlparse(self.path).path
+        if not camera_cloud_path(path) and self._remote_blocked():
             return
         if self._route_modules("PUT"):
             return
@@ -1975,9 +2037,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         assert STATE is not None
-        if self._remote_blocked():
-            return
         path = urlparse(self.path).path
+        if not camera_cloud_path(path) and self._remote_blocked():
+            return
+        if handle_admin(self, "DELETE", path, b""):
+            return
         if path == "/api/auth/session":
             self._logout()
             return
@@ -1994,15 +2058,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         assert STATE is not None
-        if self._remote_blocked():
-            return
         path = urlparse(self.path).path
+        if not camera_cloud_path(path) and self._remote_blocked():
+            return
         if self._route_modules("POST"):
             return
         try:
             body = self._read_body()
         except ValueError as exc:
             self._json(413, {"error": str(exc)})
+            return
+        method = "PUT" if self.command == "PUT" else "POST"
+        if handle_camera(self, method, path, body):
+            return
+        if handle_admin(self, method, path, body):
             return
         if path == "/api/auth/session":
             self._login(body)
