@@ -87,7 +87,7 @@ Both `ROOST_*` and the older `VICO_*` names are accepted.
 | --- | --- |
 | `http_port` | Dashboard and API port. Default `8787`. |
 | `data_dir` | Snapshots, clips, settings, shares, and `roost.sqlite3`. |
-| `camera_rtsp_url` / `enable_hls` | Optional HLS pull from the camera. |
+| `camera_rtsp_url` / `enable_hls` | Optional HLS pull from the camera. A value saved under Camera Settings > Live Video wins over these. |
 | `mqtt_host`, `mqtt_user`, `mqtt_password` | Home Assistant Mosquitto. Empty host disables MQTT. |
 | `admin_token` | When set, the dashboard and API require a token or share link. |
 | `device_token` | When set, camera uploads require this token. |
@@ -144,6 +144,9 @@ See [SECURITY.md](SECURITY.md).
 | GET | `/api/ha/discovery` | Enhanced MQTT discovery payloads |
 | GET | `/snapshot/latest.jpg` | Latest snapshot (alias used by the HA camera entity) |
 | GET | `/api/version` | Server version |
+| GET / POST | `/api/camera` | Camera connection, SD card files, restart and updates (admin only). See [CAMERA_CONNECTION.md](docs/CAMERA_CONNECTION.md) |
+| GET / PUT | `/api/live` | Live video: camera address, on/off and connection state (admin only) |
+| GET | `/live.jpg` | Newest frame of the live video, for browsers without HLS |
 | GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
 | GET / POST | `/api/shares` | List or create viewer/operator share links |
 | POST | `/api/shares/<id>/revoke` | Revoke a share link |
@@ -165,6 +168,7 @@ python3 tools/build_local_fw.py build stock.fw --stock-roundtrip
 ```
 
 - [docs/BUILDING_FIRMWARE.md](docs/BUILDING_FIRMWARE.md)
+- [docs/CAMERA_CONNECTION.md](docs/CAMERA_CONNECTION.md)
 - [docs/ZERO_FLASH_SDCARD.md](docs/ZERO_FLASH_SDCARD.md)
 - [docs/NATIVE_FEATURES.md](docs/NATIVE_FEATURES.md)
 - [docs/BIRD_ID.md](docs/BIRD_ID.md)

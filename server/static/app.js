@@ -345,6 +345,7 @@
     events: [],
     muted: store.get("muted", true),
     hls: null,
+    still: false,
     snapshotOk: null,
     snapshotTag: null,
     cameraHidden: store.get("cameraHidden", false),
@@ -738,7 +739,7 @@
   }
 
   function liveStatePill() {
-    if (S.hls === true) return '<span class="live-pill"><i></i>Live</span>';
+    if (S.hls === true || S.still) return '<span class="live-pill"><i></i>Live</span>';
     const cs = cameraState();
     if (cs === "offline") return '<span class="live-pill offline"><i></i>Offline</span>';
     if (cs === "standby") return '<span class="live-pill standby"><i></i>Standby</span>';
@@ -885,6 +886,7 @@
   async function refreshHome() {
     const [, , visitsR] = await Promise.all([loadStatus(), loadSummary(), api("/api/birds/visits?limit=6")]);
     if (S.route.tab !== "home" || signInNeeded()) return;
+    if (S.hls !== null && liveNow() !== stageLive) setupStage(); // the camera came back or dropped
     homeVisits = visitsR.ok ? asArray(visitsR.data, ["visits"]) : homeVisits || [];
     S.visits = homeVisits;
     paintHome();
@@ -907,38 +909,63 @@
       rows.map((r) => '<div class="kv"><span class="muted small">' + r[0] + "</span><strong>" + esc(r[1]) + "</strong></div>").join("") + "</div>";
   }
 
+  function liveNow() { return !!S.status && S.status.live === "live"; }
+
+  let stillTimer = null, stageLive = false;
+  /* Show live video if there is any, otherwise the latest snapshot. */
   async function setupStage() {
+    if (!S.status) await loadStatus();
     const img = $("#stage-img"), vid = $("#stage-video"), ph = $("#stage-ph");
     if (!img) return;
-    // Try HLS first (native support only: Safari / iOS). No external player libraries.
-    let hlsOk = false;
-    try {
-      const head = await fetch("/hls/index.m3u8", { method: "GET", headers: authHeaders(), credentials: "same-origin", cache: "no-store" });
-      hlsOk = head.ok && (head.headers.get("content-type") || "").includes("mpegurl");
-    } catch (e) { hlsOk = false; }
-    if (!img.isConnected) return;
+    stageLive = liveNow();
+    clearTimeout(stillTimer);
+    S.still = false;
     img.onerror = () => { S.snapshotOk = false; img.hidden = true; ph.hidden = S.hls === true; paintCamera(); };
-    if (hlsOk && vid.canPlayType("application/vnd.apple.mpegurl")) {
+    if (stageLive && vid.canPlayType("application/vnd.apple.mpegurl")) {
       vid.src = "/hls/index.m3u8";
       vid.muted = S.muted;
       vid.hidden = false; img.hidden = true; ph.hidden = true;
       S.hls = true;
-      vid.onerror = () => { S.hls = false; vid.hidden = true; loadSnapshot(); };
+      vid.onerror = () => { stopVideo(vid); if (liveNow()) startStills(); else loadSnapshot(); };
     } else {
-      S.hls = false;
-      loadSnapshot();
+      stopVideo(vid);
+      if (stageLive) startStills(); else loadSnapshot();
     }
     paintCamera();
+  }
+  function stopVideo(vid) {
+    S.hls = false;
+    vid.onerror = null;
+    vid.hidden = true;
+    if (vid.hasAttribute("src")) { vid.removeAttribute("src"); vid.load(); }
+  }
+
+  /* For browsers without HLS: a fresh frame every couple of seconds. */
+  function startStills() {
+    const img = $("#stage-img");
+    clearTimeout(stillTimer);
+    if (!img || !liveNow()) return;
+    const next = new Image();
+    const again = () => { if (img.isConnected && S.still) stillTimer = setTimeout(startStills, document.hidden ? 15000 : 2000); };
+    S.still = true;
+    next.onload = () => {
+      if (!img.isConnected || !S.still) return;
+      img.src = next.src; img.hidden = false; $("#stage-ph").hidden = true;
+      paintCamera();
+      again();
+    };
+    next.onerror = again;
+    next.src = "/live.jpg?t=" + Date.now();
   }
 
   let snapshotUrl = "";
   /* Fetch the latest snapshot. The browser revalidates it by ETag, so an unchanged
      image costs one small 304 and leaves the picture on screen alone. */
   async function loadSnapshot() {
-    if (!$("#stage-img")) return;
+    if (!$("#stage-img") || S.still) return;
     const r = await apiBlob("/snapshot.jpg");
     const img = $("#stage-img"), ph = $("#stage-ph");
-    if (!img || S.hls === true) return;
+    if (!img || S.hls === true || S.still) return;
     if (r.ok) {
       if (!snapshotUrl || !r.etag || r.etag !== S.snapshotTag) {
         if (snapshotUrl) URL.revokeObjectURL(snapshotUrl);
@@ -1799,8 +1826,158 @@
     if (a === "location") return openLocation();
     if (a === "signout") return signOut();
     if (a === "remote") return openRemote();
+    if (a === "live") return openLive();
+    if (a === "cameralink") return openCameraLink();
     if (a === "install") return openSheet({ title: "Installation Guide", body: sdGuideHtml(""), onMount: bindSdGuide });
     if (a === "about") return openAbout();
+  }
+
+  const LIVE_LABEL = { live: "Connected", idle: "Ready", connecting: "Connecting…", offline: "Not reachable", off: "Off" };
+
+  /* The camera's address, with the connection state updating while the sheet is open. */
+  async function openLive() {
+    const r = await api("/api/live");
+    if (!r.ok) { toast(r.error, true); return; }
+    const m = r.data;
+    let timer = null;
+    const stateHtml = (d) => icon(d.state === "live" || d.state === "idle" ? "check" : "info") + "<div><strong>" + LIVE_LABEL[d.state] + "</strong>" + (d.error ? ": " + esc(d.error) + ". Roost keeps trying." : "") + "</div>";
+    openSheet({
+      title: "Live Video",
+      body:
+        '<div class="banner info" id="live-state" role="status">' + stateHtml(m) + "</div>" +
+        '<form id="live-form" class="stack" style="gap:14px">' +
+          '<label class="field">Camera address<input name="url" value="' + esc(m.url) + '" placeholder="192.168.1.50" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
+          '<p class="muted small">Enter <code>camera</code> to let a camera with Roost on it send its video here from any network, only while someone is watching. At home, the IP address is enough for a VicoHome camera. For another camera, enter its full <code>rtsp://</code> address.</p>' +
+          '<label class="check"><input name="enabled" type="checkbox"' + (m.enabled || !m.url ? " checked" : "") + "> Show live video</label>" +
+          '<p class="form-error" id="live-error" role="alert" hidden></p>' +
+          '<div class="row"><button class="btn primary" type="submit">Save</button><button class="btn" data-guide type="button">SD card guide</button></div>' +
+        "</form>",
+      onMount: (el) => {
+        const poll = async () => {
+          const now = await api("/api/live");
+          if (!el.isConnected) return;
+          if (now.ok) setHtml($("#live-state", el), stateHtml(now.data));
+          timer = setTimeout(poll, 2000);
+        };
+        timer = setTimeout(poll, 2000);
+        $("[data-guide]", el).addEventListener("click", () => openSheet({ title: "SD card guide", body: sdGuideHtml(""), onMount: bindSdGuide }));
+        $("#live-form", el).addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target), out = $("#live-error", el);
+          const res = await api("/api/live", { method: "PUT", json: { url: fd.get("url").trim(), enabled: fd.get("enabled") != null } });
+          out.hidden = res.ok;
+          if (!res.ok) { out.textContent = res.error; return; }
+          $("[name=url]", el).value = res.data.url;
+          setHtml($("#live-state", el), stateHtml(res.data));
+          toast("Saved");
+        });
+      },
+      onClose: () => { clearTimeout(timer); if (S.route.tab === "home") refreshHome(); else loadStatus(); },
+    });
+  }
+
+  const ago = (t) => { const s = Math.max(0, Math.round(Date.now() / 1000 - t)); return s < 60 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; };
+
+  /* The camera's own connection: how it finds Roost, the SD card files, restart and updates. */
+  async function openCameraLink() {
+    const r = await api("/api/camera");
+    if (!r.ok) { toast(r.error, true); return; }
+    let m = r.data, timer = null;
+    const remote = await api("/api/remote");
+    const away = remote.ok ? remote.data : {};
+    const homeGuess = /^\d+(\.\d+){3}(:\d+)?$/.test(location.host) ? location.host : "";
+    const updateText = (u) => {
+      const name = u.kind === "agent" ? "Camera software" : "Firmware " + u.version;
+      if (u.state === "downloading") return name + ": downloading, " + Math.min(99, Math.floor(100 * u.at / u.size)) + "%";
+      if (u.state === "installing") return name + ": installing. The camera restarts by itself; do not switch it off";
+      return name + ": " + u.state;
+    };
+    const top = (d) => {
+      const i = d.info, on = d.online;
+      const line = !d.paired ? "<strong>Not connected yet.</strong> Save the addresses below, then put the files on the camera's SD card."
+        : !d.last_seen ? "<strong>Waiting for the camera.</strong> It appears here a minute or two after it starts with the card in."
+        : on ? "<strong>Connected</strong> " + (d.via === "home" ? "over the home network" : "through " + esc(d.url.replace("https://", ""))) + "." + (i.internet_blocked ? " Everything else on the internet is blocked for it." : " <strong>The internet block is off.</strong>")
+        : "<strong>Not connected.</strong> Last seen " + ago(d.last_seen) + ".";
+      const last = d.last_update;
+      return '<div class="banner info">' + icon(on ? "check" : "info") + "<div>" + line + "</div></div>" +
+        (d.update ? '<div class="banner info">' + icon("info") + "<div>" + esc(updateText(d.update)) + (d.update.state === "installing" ? "" : ' <button class="btn sm" data-do="cancel" type="button">Cancel</button>') + "</div></div>" : "") +
+        (!d.update && last ? '<p class="muted small">Last update: ' + esc(last.result) + ", " + ago(last.ended) + "</p>" : "") +
+        (d.last_seen ? '<div class="row">' +
+          (d.new_version && !d.update ? '<button class="btn primary" data-do="update" type="button">Update camera software</button>' : "") +
+          '<button class="btn" data-do="restart" type="button"' + (on && !d.update ? "" : " disabled") + ">Restart camera</button></div>" +
+          '<p class="muted small">Software ' + esc(i.agent || "?") + " (" + esc(i.build || "?") + ")" + (d.new_version ? "" : ", up to date") + " · Firmware " + esc(i.system || "?") + (i.ip ? " · " + esc(i.ip) : "") + (i.card === false ? " · no SD card" : "") + "</p>" : "");
+    };
+    openSheet({
+      title: "Camera Connection",
+      body:
+        '<div id="link-state" class="stack" style="gap:12px" role="status">' + top(m) + "</div>" +
+        '<form id="link-form" class="stack" style="gap:14px">' +
+          '<label class="field">Roost at home<input name="home" value="' + esc(m.home || homeGuess) + '" placeholder="192.168.1.20:8787" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
+          '<label class="field">Roost from anywhere<input name="url" value="' + esc(m.url || away.url || "") + '" placeholder="https://roost.example.com" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
+          '<p class="muted small">The camera uses the home address when it answers, and the web address on any other Wi-Fi.' + (away.enabled ? "" : " <strong>Turn on Remote Access too, or Roost refuses the camera when it calls from outside.</strong>") + "</p>" +
+          '<label class="check"><input name="install" type="checkbox"' + (m.install === "yes" ? " checked" : "") + "> Keep Roost on the camera when the card is taken out</label>" +
+          '<label class="check"><input name="high" type="checkbox"' + (m.live_quality === "high" ? " checked" : "") + "> Send live video in full quality (needs a fast connection)</label>" +
+          '<p class="form-error" id="link-error" role="alert" hidden></p>' +
+          '<div class="row"><button class="btn primary" type="submit">Save and download SD card files</button></div>' +
+        "</form>" +
+        '<ol class="steps"><li>Format a microSD card as <strong>FAT32</strong>.</li><li>Unzip the download and copy what is inside to the top level of the card. <code>debug.sh</code> must not be in a folder.</li><li>Switch the camera off, put the card in and switch it on.</li></ol>' +
+        '<p class="muted small">The download holds this camera\'s private key. Do not share it.</p>' +
+        '<details class="tunnel-help"><summary>Install a firmware file</summary><p class="muted small">For a <code>.fw</code> file made for this camera. Roost checks the file, and the camera needs its SD card, a charged battery and a few minutes. A failed firmware update can leave the camera unusable until someone gets to it, so try it at home first.</p><div class="row"><input type="file" id="fw-file" accept=".fw" aria-label="Firmware file"><button class="btn" data-fw type="button">Send to camera</button></div></details>' +
+        (m.paired ? '<details class="tunnel-help"><summary>Lost the SD card?</summary><p class="muted small">Make a new key. The camera is refused until you put the new files on it.</p><button class="btn danger" data-newkey type="button">Make a new key</button></details>' : ""),
+      onMount: (el) => {
+        const show = (d) => { m = d; setHtml($("#link-state", el), top(d)); };
+        const poll = async () => {
+          const now = await api("/api/camera");
+          if (!el.isConnected) return;
+          if (now.ok) show(now.data);
+          timer = setTimeout(poll, 2000);
+        };
+        timer = setTimeout(poll, 2000);
+        const send = async (what, json) => {
+          const res = await api("/api/camera/" + what, { method: "POST", json: json || {} });
+          if (!res.ok) { toast(res.error, true); return null; }
+          show(res.data);
+          return res.data;
+        };
+        el.addEventListener("click", async (e) => {
+          const b = e.target.closest("[data-do]");
+          if (b) {
+            if (b.dataset.do === "restart" && !confirm("Restart the camera now?")) return;
+            b.disabled = true;
+            if (await send(b.dataset.do) && b.dataset.do === "restart") toast("The camera restarts in a few seconds");
+          }
+          if (e.target.closest("[data-newkey]") && confirm("Make a new key? The camera stays disconnected until you put new files on its SD card.")) {
+            if (await send("setup", { new_key: true })) toast("New key made. Download the SD card files again");
+          }
+          const fw = e.target.closest("[data-fw]");
+          if (fw) {
+            const f = $("#fw-file", el).files[0];
+            if (!f) { toast("Choose a .fw file first", true); return; }
+            if (!confirm("Install " + f.name + " on the camera?\n\nIt restarts and must not lose power. If this goes wrong, someone has to get to the camera.")) return;
+            fw.disabled = true;
+            const res = await api("/api/camera/firmware", { method: "POST", body: f, headers: { "Content-Type": "application/octet-stream" } });
+            fw.disabled = false;
+            if (!res.ok) { toast(res.error, true); return; }
+            show(res.data);
+          }
+        });
+        $("#link-form", el).addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(e.target), out = $("#link-error", el);
+          const res = await api("/api/camera/setup", { method: "POST", json: { home: fd.get("home").trim(), url: fd.get("url").trim(), install: fd.get("install") != null ? "yes" : "no", live_quality: fd.get("high") != null ? "high" : "normal" } });
+          out.hidden = res.ok;
+          if (!res.ok) { out.textContent = res.error; return; }
+          show(res.data);
+          const a = document.createElement("a");
+          a.href = "/api/camera/card.zip";
+          a.download = "roost-sd-card.zip";
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        });
+      },
+      onClose: () => { clearTimeout(timer); if (S.route.tab === "home") refreshHome(); else loadStatus(); },
+    });
   }
 
   async function openRemote() {
@@ -2088,6 +2265,7 @@
           '<span class="li-value">' + (sd.used != null && sd.total != null ? sd.used.toFixed(1) + "GB/" + sd.total.toFixed(1) + "GB" : "—") + '</span><span class="chev">' + icon("chevRight") + "</span></button>" +
       "</div>" +
       '<div class="list">' +
+        (S.auth.enabled && S.auth.role !== "admin" ? "" : '<button class="list-row" data-user="cameralink" type="button"><span class="li-ico">' + icon("link") + '</span><span class="li-label">Camera Connection</span><span class="chev">' + icon("chevRight") + '</span></button><button class="list-row" data-user="live" type="button"><span class="li-ico">' + icon("camera") + '</span><span class="li-label">Live Video</span><span class="li-value">' + esc(LIVE_LABEL[(S.status || {}).live] || "") + '</span><span class="chev">' + icon("chevRight") + "</span></button>") +
         row("lights", "bulb", "Indicator Light Settings") +
         row("power", "power", "Power Settings") +
         row("audio", "audioSet", "Audio Settings") +
@@ -2366,7 +2544,7 @@
       paintCamera();
     }
     else if (a === "alarm") audibleAlarm();
-    else if (a === "install-guide") openSheet({ title: "Installation Guide", body: sdGuideHtml(""), onMount: bindSdGuide });
+    else if (a === "install-guide") openLive();
     else if (a === "magicpix") toggleImageSetting("nightVisionMode", "MagicPix (low-light night vision)");
     else if (a === "light") toggleImageSetting("whiteLight", "White light");
     else if (a === "gallery-more") loadGallery(true);
