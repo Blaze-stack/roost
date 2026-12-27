@@ -109,6 +109,10 @@ then open **User > Remote Access**, enter the tunnel's `https://` address and ch
 password. Remote access is off by default and cannot be turned on without a password.
 See [SECURITY.md](SECURITY.md).
 
+The camera uses the same tunnel from any other network, with its own signed connection (see
+[Camera connection](docs/CAMERA_CONNECTION.md)). **User > Firmware** builds a Roost firmware from your
+own stock file, stores it and sends updates to the camera.
+
 ## API
 
 | Method | Path | Description |
@@ -148,6 +152,13 @@ See [SECURITY.md](SECURITY.md).
 | GET / PUT | `/api/live` | Live video: camera address, on/off and connection state (admin only) |
 | GET | `/live.jpg` | Newest frame of the live video, for browsers without HLS |
 | GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
+| GET / POST | `/api/ota/firmware` | Stored firmware and the camera's state, or add a `.fw` file |
+| DELETE | `/api/ota/firmware/<id>` | Delete a stored firmware |
+| GET | `/api/ota/firmware/<id>/file` | Download a stored firmware (admin only) |
+| POST | `/api/ota/build` | Build a Roost firmware from a stock `.fw` (admin only) |
+| POST | `/api/cameras/<name>/ota/deploy?firmware=<id>` | Install a stored firmware on the camera (admin only) |
+| GET | `/api/cameras/<name>/ota/status` | What the camera runs, the running update and the last ones |
+| POST | `/api/cameras/<name>/ota/cancel` | Cancel an update that has not started installing (admin only) |
 | GET / POST | `/api/shares` | List or create viewer/operator share links |
 | POST | `/api/shares/<id>/revoke` | Revoke a share link |
 | POST | `/api/discovery` | Republish Home Assistant MQTT discovery |

@@ -10,6 +10,7 @@ typedef unsigned long long u64;
 #define O_APPEND 0x0008
 #define O_CREAT 0x0100
 #define O_TRUNC 0x0200
+#define AF_UNIX 1
 #define AF_INET 2
 #define SOCK_DGRAM 1
 #define SOCK_STREAM 2
@@ -17,6 +18,7 @@ typedef unsigned long long u64;
 #define SO_SNDTIMEO 0x1005
 #define SO_RCVTIMEO 0x1006
 #define MSG_NOSIGNAL 0x4000
+#define MSG_DONTWAIT 0x40
 #define SIOCADDRT 0x890B
 #define SIOCDELRT 0x890C
 #define LOCK_EX_NB 6
@@ -28,6 +30,7 @@ typedef unsigned long long u64;
 struct timeval { long sec, usec; };
 struct timespec { long sec, nsec; };
 struct sockaddr_in { u16 family; u16 port; u32 addr; u8 zero[8]; };
+struct sockaddr_un { u16 family; char path[108]; };
 struct rtentry {
     unsigned long pad1;
     struct sockaddr_in dst, gateway, genmask;
@@ -78,9 +81,13 @@ static inline long sys_gettimeofday(struct timeval *t) { return S(78, t, 0, 0, 0
 static inline long sys_settimeofday(struct timeval *t) { return S(79, t, 0, 0, 0); }
 static inline long sys_flock(int f, int op) { return S(143, f, op, 0, 0); }
 static inline long sys_nanosleep(struct timespec *t) { return S(166, t, 0, 0, 0); }
+static inline long sys_accept(int f) { return S(168, f, 0, 0, 0); }
+static inline long sys_bind(int f, void *a, int n) { return S(169, f, a, n, 0); }
 static inline long sys_connect(int f, void *a, int n) { return S(170, f, a, n, 0); }
 static inline long sys_getsockname(int f, void *a, int *n) { return S(172, f, a, n, 0); }
+static inline long sys_listen(int f, int n) { return S(174, f, n, 0, 0); }
 static inline long sys_recv(int f, void *b, long n) { return S(175, f, b, n, 0); }
+static inline long sys_recv_now(int f, void *b, long n) { return S(175, f, b, n, MSG_DONTWAIT); }
 static inline long sys_send(int f, const void *b, long n) { return S(178, f, b, n, MSG_NOSIGNAL); }
 static inline long sys_setsockopt(int f, int l, int o, void *v, int n) { return sys5(4181, f, l, o, (long)v, n); }
 static inline long sys_socket(int d, int t, int p) { return S(183, d, t, p, 0); }

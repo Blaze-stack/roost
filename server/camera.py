@@ -28,14 +28,43 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from fw_validate import validate_fw
+
 CLOCK_SLACK = 120
 INSTALL_LIMIT = 20 * 60
 ONLINE_AFTER = 90  # seconds without a call before the camera counts as offline
 FILES = Path(__file__).resolve().parent / "camera_files"
 AGENT = FILES / "roost" / "roost-agent"
-FW_MAGIC = 0x11AB6689
-FW_TYPE = b"IN6G"
 MAX_PART = 128 * 1024
+
+
+MAX_WAIT = 45  # a button press the camera has not taken by then is dropped, not carried out late
+
+# Roost's settings and the names the camera's own program stores them under, with its values.
+_switch, _number = (lambda v: int(bool(v))), int
+_seconds, _millis = (lambda v: int(str(v)[:-1])), (lambda v: int(str(v)[:-1]) * 1000)
+SETTINGS = {
+    ("pir", "pirSensor"): ("detectEnable", _switch),
+    ("pir", "pirSensitivity"): ("detectSensitivity", {"high": 10, "mid": 100, "low": 200}.__getitem__),
+    ("pir", "pirRecordTime"): ("detectPushRecPeriod", _millis),
+    ("pir", "sdCardPirRecordTime"): ("detectLocalRecPeriod", _millis),
+    ("pir", "pirCooldown"): ("coolDownSec", _seconds),
+    ("pir", "sdCardCooldownSwitch"): ("sdRecordCooldownEnable", _switch),
+    ("pir", "sdCardCooldownSeconds"): ("sdRecordCooldownSec", _seconds),
+    ("audio", "liveAudioToggleOn"): ("liveVoiceSwitch", _switch),
+    ("audio", "recordingAudioToggleOn"): ("recordVoiceSwitch", _switch),
+    ("audio", "liveSpeakerVolume"): ("talkVol", _number),
+    ("audio", "voiceVolumeSwitch"): ("audioVoiceswitch", _switch),
+    ("audio", "voiceVolume"): ("audioVoicevol", _number),
+    ("audio", "alarmVolume"): ("audioAlarmvol", _number),
+    ("image", "nightVisionMode"): ("nightVisionMode", _number),
+    ("image", "mirrorFlip"): ("mirorFlipStatus", _number),
+    ("power", "chargeAutoPowerOnSwitch"): ("chgAutoPwrOnSwitch", _switch),
+    ("power", "chargeAutoPowerOnCapacity"): ("chgAutoPwrOnCapacity", _number),
+}
+
+
+AT_ONCE = {"nightVisionMode", "audioAlarmvol"}  # all others count from the next start of the camera
 
 
 class BadSignature(Exception):
@@ -48,24 +77,7 @@ class WrongClock(Exception):
 
 def check_firmware(data: bytes) -> str:
     """Refuse anything that is not a plain update package for this camera. Returns its version."""
-    if len(data) < 1_000_000 or len(data) > 16 * 1024 * 1024:
-        raise ValueError("that is not a camera firmware file")
-    recovery, upgrade, magic = struct.unpack_from("<III", data, 0x80)
-    if magic != FW_MAGIC or 200 + recovery + upgrade != len(data):
-        raise ValueError("that is not a camera firmware file, or it is damaged")
-    if data[0xA5:0xA9] != FW_TYPE:
-        raise ValueError("that firmware is for a different camera")
-    if data[0xA4]:
-        raise ValueError("that firmware would overwrite every part of the camera, including the parts it needs to recover")
-    for start, size in ((200, recovery), (200 + recovery, upgrade)):
-        if data[start:start + 4] != b"PK\3\4":
-            raise ValueError("that firmware file is damaged")
-        with zipfile.ZipFile(io.BytesIO(data[start:start + size])) as z:
-            names = {Path(n).name for n in z.namelist()}
-        if "FW.md5" not in names:
-            raise ValueError("that firmware file is incomplete")
-    version = data[0x40:0x60].split(b"\0")[0].decode("ascii", "replace")
-    return re.sub(r"[^0-9A-Za-z._-]", "", version) or "unknown"
+    return validate_fw(data)["version"]
 
 
 class CameraLink:
@@ -78,6 +90,9 @@ class CameraLink:
         self.via = ""
         self.info: dict = {}
         self.command: tuple[str, float] | None = None
+        self.buttons: list[dict] = []  # light and siren, oldest first: {"id", "what", "at"}
+        self.setting: tuple[str, dict] | None = None  # the settings being sent right now
+        self.last_control, self.retry_settings = "", 0.0
         self.update: dict | None = None
         self.last_update: dict | None = None
         self.saved: dict = {}
@@ -104,28 +119,36 @@ class CameraLink:
             json.dump(self.saved, fh, indent=2)
         os.replace(tmp, self.path)
 
+    @staticmethod
+    def clean_home(value) -> str:
+        home = str(value or "").strip()
+        if not home:
+            return ""
+        m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?", home)
+        if not m or max(map(int, m[1].split("."))) > 255 or not 0 < int(m[2] or 8787) < 65536:
+            raise ValueError("the home address must be an IP address, like 192.168.7.20:8787")
+        return f"{m[1]}:{m[2] or 8787}"
+
+    @staticmethod
+    def clean_url(value) -> str:
+        url = str(value or "").strip().rstrip("/")
+        if not url:
+            return ""
+        parts = urlsplit(url if "://" in url else "https://" + url)
+        if (parts.scheme != "https" or parts.path or parts.query or parts.username
+                or not re.fullmatch(r"(?=.{4,128}$)[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", parts.hostname or "")):
+            raise ValueError("the web address must look like https://roost.example.com")
+        return "https://" + parts.netloc.lower()
+
     def setup(self, data: dict) -> None:
         """Save how the camera finds Roost. The key stays the same unless new_key is set."""
         if not isinstance(data, dict) or set(data) - {"home", "url", "install", "live_quality", "new_key"}:
             raise ValueError("unknown setting")
         saved = dict(self.saved)
         if "home" in data:
-            home = str(data["home"] or "").strip()
-            if home:
-                m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?", home)
-                if not m or max(map(int, m[1].split("."))) > 255 or not 0 < int(m[2] or 8787) < 65536:
-                    raise ValueError("the home address must be an IP address, like 192.168.7.20:8787")
-                home = f"{m[1]}:{m[2] or 8787}"
-            saved["home"] = home
+            saved["home"] = self.clean_home(data["home"])
         if "url" in data:
-            url = str(data["url"] or "").strip().rstrip("/")
-            if url:
-                parts = urlsplit(url if "://" in url else "https://" + url)
-                if (parts.scheme != "https" or parts.path or parts.query or parts.username
-                        or not re.fullmatch(r"(?=.{4,128}$)[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", parts.hostname or "")):
-                    raise ValueError("the web address must look like https://roost.example.com")
-                url = "https://" + parts.netloc.lower()
-            saved["url"] = url
+            saved["url"] = self.clean_url(data["url"])
         for name, allowed in (("install", ("no", "yes")), ("live_quality", ("normal", "high"))):
             if name in data:
                 if data[name] not in allowed:
@@ -137,21 +160,37 @@ class CameraLink:
             if data.get("new_key") is True or not saved.get("key"):
                 saved["key"] = secrets.token_hex(32)
                 self.seen, self.info, self.update, self.command = 0.0, {}, None, None
+                self.buttons, self.setting = [], None
+                saved.pop("applied", None)
             self.saved = saved
             self._save()
 
     def paired(self) -> bool:
         return bool(self.saved.get("key"))
 
+    def key_id(self) -> str:
+        """Tells keys apart without giving anything away."""
+        return hashlib.sha256(b"id" + bytes.fromhex(self.saved["key"])).hexdigest()[:12] if self.paired() else ""
+
+    def conf(self, camera_name: str, home: str, url: str) -> str:
+        """The camera's settings file, with this Roost's key filled in."""
+        home, _, port = home.partition(":")
+        name = re.sub(r'[^ !#-\[\]-~]', "", camera_name)[:48] or "birdfeeder"
+        values = {"server": home, "port": port or "8787", "url": url, "key": self.saved["key"],
+                  "camera": name, "install": self.saved.get("install") or "yes",
+                  "live_quality": self.saved.get("live_quality") or "normal"}
+        text = (FILES / "roost" / "roost.conf").read_text(encoding="utf-8").replace("\r\n", "\n")
+        for k, v in values.items():
+            text, n = re.subn(rf"(?m)^{k}=.*$", lambda _m, k=k, v=v: f"{k}={v}", text)
+            if n != 1:
+                raise ValueError(f"camera_files/roost/roost.conf has no {k}= line")
+        return text
+
     def card_zip(self, camera_name: str) -> bytes:
         """Everything that goes on the SD card, with this camera's settings and key filled in."""
         if not self.paired() or not self.agent:
             raise ValueError("save the camera's connection first")
-        home, _, port = (self.saved.get("home") or "").partition(":")
-        name = re.sub(r'[^ !#-\[\]-~]', "", camera_name)[:48] or "birdfeeder"
-        values = {"server": home, "port": port or "8787", "url": self.saved.get("url") or "", "key": self.saved["key"],
-                  "camera": name, "install": self.saved.get("install") or "yes",
-                  "live_quality": self.saved.get("live_quality") or "normal"}
+        conf = self.conf(camera_name, self.saved.get("home") or "", self.saved.get("url") or "")
         out = io.BytesIO()
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for path in sorted(FILES.rglob("*")):
@@ -159,12 +198,7 @@ class CameraLink:
                     continue
                 body = path.read_bytes()
                 if path.name == "roost.conf":
-                    text = body.decode("utf-8").replace("\r\n", "\n")
-                    for k, v in values.items():
-                        text, n = re.subn(rf"(?m)^{k}=.*$", lambda _m, k=k, v=v: f"{k}={v}", text)
-                        if n != 1:
-                            raise ValueError(f"camera_files/roost/roost.conf has no {k}= line")
-                    body = text.replace("\n", "\r\n").encode()
+                    body = conf.replace("\n", "\r\n").encode()
                 elif path.suffix == ".sh":
                     body = body.replace(b"\r\n", b"\n")
                 z.writestr(path.relative_to(FILES).as_posix(), body)
@@ -201,9 +235,9 @@ class CameraLink:
     def called(self, info: dict, tunnelled: bool) -> dict:
         """Note what a poll reported. Returns the cleaned report."""
         clean = {}
-        for k, kind in (("agent", str), ("build", str), ("system", str), ("camera", str), ("ip", str), ("update", str),
+        for k, kind in (("agent", str), ("build", str), ("system", str), ("camera", str), ("ip", str), ("update", str), ("done", str),
                         ("uptime", int), ("rssi", int), ("wake", int), ("update_at", int),
-                        ("trial", bool), ("started", bool), ("internet_blocked", bool), ("card", bool)):
+                        ("trial", bool), ("started", bool), ("internet_blocked", bool), ("card", bool), ("controls", bool), ("light", bool)):
             v = info.get(k)
             if type(v) is kind:
                 clean[k] = v[:120] if kind is str else v
@@ -211,6 +245,7 @@ class CameraLink:
             self.seen, self.via = time.time(), "tunnel" if tunnelled else "home"
             if "agent" in clean:  # a full report, not just an update note
                 self.info = clean
+            self._answered(clean.get("done", ""))
             up = self.update
             if up:
                 uid, _, what = clean.get("update", "").partition(" ")
@@ -227,7 +262,7 @@ class CameraLink:
     def _end_update(self, what: str) -> None:
         up, self.update = self.update, None
         if up:
-            self.last_update = {"kind": up["kind"], "version": up["version"], "result": what, "ended": int(time.time())}
+            self.last_update = {"id": up["id"], "kind": up["kind"], "version": up["version"], "result": what, "ended": int(time.time())}
             if up["kind"] == "firmware":
                 self.fw_path.unlink(missing_ok=True)
 
@@ -235,6 +270,91 @@ class CameraLink:
         up = self.update
         if up and up["state"] == "installing" and time.time() - up.get("installing", time.time()) > INSTALL_LIMIT:
             self._end_update("failed: the camera has not come back since it started installing")
+
+    # ---- buttons and settings -----------------------------------------------
+
+    def controls(self) -> bool:
+        """The camera is there and runs a version that can work the buttons."""
+        return self.online() and self.info.get("controls") is True
+
+    def light(self) -> bool:
+        """What the light is doing, or is about to do."""
+        for b in reversed(self.buttons):
+            if b["what"].startswith("light "):
+                return b["what"] == "light 1"
+        return self.online() and self.info.get("light") is True
+
+    def press(self, what: str) -> bool:
+        """light 1, light 0 or siren. Returns whether the camera can take it."""
+        if not self.controls():
+            return False
+        with self.lock:
+            kind = what.split()[0]
+            self.buttons = [b for b in self.buttons if b["what"].split()[0] != kind][-3:]
+            self.buttons.append({"id": secrets.token_hex(4), "what": what, "at": time.time()})
+        return True
+
+    def want(self, update: dict) -> bool:
+        """Pass on settings that were just saved. The camera gets them now or when it is back."""
+        if not self.paired():
+            return False
+        new = {}
+        for (group, key), (name, convert) in SETTINGS.items():
+            values = update.get(group)
+            if isinstance(values, dict) and key in values:
+                new[name] = convert(values[key])
+        if "coolDownSec" in new:
+            new["coolDownEnable"] = 1
+        with self.lock:
+            wanted = {**self.saved.get("wanted", {}), **new}
+            if wanted != self.saved.get("wanted", {}):
+                self.saved = {**self.saved, "wanted": wanted}
+                self._save()
+        return self.controls()
+
+    def _missing(self) -> dict:
+        applied = self.saved.get("applied", {})
+        return {k: v for k, v in self.saved.get("wanted", {}).items() if applied.get(k) != v}
+
+    def _answered(self, done: str) -> None:
+        uid, _, result = done.partition(" ")
+        if not result:
+            return
+        for b in self.buttons:
+            if b["id"] == uid:
+                self.buttons.remove(b)
+                self.last_control = "" if result.startswith("ok") else result
+                return
+        if self.setting and self.setting[0] == uid:
+            values, self.setting = self.setting[1], None
+            if result.startswith("ok"):
+                self.last_control = ""
+                self.saved = {**self.saved, "applied": {**self.saved.get("applied", {}), **values}}
+                self._save()
+                if not self.update and (result != "ok" or set(values) - AT_ONCE):
+                    self.command = ("restart", time.time())  # it reads its settings when it starts
+            else:
+                self.last_control, self.retry_settings = result, time.time() + 300
+
+    def _next_control(self) -> str:
+        """The one thing to do next, or nothing. Repeated until the camera has answered it."""
+        if not self.controls():
+            return ""
+        self.buttons = [b for b in self.buttons if time.time() - b["at"] < MAX_WAIT]
+        if self.buttons:
+            return f"{self.buttons[0]['id']} {self.buttons[0]['what']}"
+        if self.setting is None and not self.update and not self.command and time.time() > self.retry_settings:
+            missing = self._missing()
+            if missing:
+                self.setting = (secrets.token_hex(4), missing)
+        if self.setting:
+            return f"{self.setting[0]} set " + ",".join(f"{k}={v}" for k, v in sorted(self.setting[1].items()))
+        return ""
+
+    def urgent(self) -> bool:
+        """Something is waiting, so the camera should ask now, even in the middle of live video."""
+        with self.lock:
+            return bool(self.command or self._next_control())
 
     def orders(self, live: bool) -> bytes:
         """The answer to a poll: one name=value per line."""
@@ -247,6 +367,9 @@ class CameraLink:
             up = self.update
             if up and up["state"] != "installing":
                 lines.append(f"update={up['id']}:{up['kind']}:{up['size']}:{up['sha256']}")
+            control = self._next_control()
+            if control:
+                lines.append(f"do={control}")
             lines.append(f"next={2 if up or live else 5}")
         return ("\n".join(lines) + "\n").encode()
 
@@ -294,7 +417,7 @@ class CameraLink:
                 raise ValueError("the camera already has this version")
             self._start("agent", self.agent_build, len(self.agent), hashlib.sha256(self.agent).hexdigest())
 
-    def update_firmware(self, data: bytes) -> None:
+    def update_firmware(self, data: bytes) -> str:
         version = check_firmware(data)
         with self.lock:
             if self.update:
@@ -307,6 +430,7 @@ class CameraLink:
             tmp.write_bytes(data)
             os.replace(tmp, self.fw_path)
             self._start("firmware", version, len(data), hashlib.sha256(data).hexdigest())
+            return self.update["id"]
 
     def cancel_update(self) -> None:
         with self.lock:
@@ -324,10 +448,12 @@ class CameraLink:
                 "paired": self.paired(), "home": self.saved.get("home") or "", "url": self.saved.get("url") or "",
                 "install": self.saved.get("install") or "yes", "live_quality": self.saved.get("live_quality") or "normal",
                 "online": self.online(), "last_seen": int(self.seen) or None, "via": self.via if self.seen else "",
-                "info": {k: v for k, v in self.info.items() if k not in ("update", "update_at", "started")},
+                "info": {k: v for k, v in self.info.items() if k not in ("update", "update_at", "started", "done")},
                 "new_version": bool(build and self.agent_build and build != self.agent_build),
                 "update": {k: v for k, v in self.update.items() if k not in ("sha256", "installing")} if self.update else None,
                 "last_update": self.last_update,
+                "controls": self.controls(), "light": self.light(), "control_error": self.last_control,
+                "settings_waiting": bool(self._missing()),
             }
 
 

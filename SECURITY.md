@@ -36,6 +36,10 @@ steps to reproduce. Do not include real credentials, tokens, or camera serials.
   - Camera uploads through the tunnel need `device_token` or a signed-in operator.
   - Traffic from a Cloudflare tunnel is refused while there is no password. Other
     tunnels cannot be recognised until their address is saved, so set a password first.
+  - The camera's own calls under `/api/camera/` are signed with a key only it and this Roost know,
+    and follow the Remote Access switch like everything else. No other address accepts anything from
+    a camera without the device token. Firmware can be stored, built, downloaded and installed by
+    admins only. A built firmware holds the camera's key, so do not share it.
 - The zero-flash SD card option `telnet=1` starts an unauthenticated root telnet
   service on the camera. Disable it when you are done inspecting.
 - The optional Dropbear SSH server is built with password authentication disabled.

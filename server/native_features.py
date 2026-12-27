@@ -2,8 +2,8 @@
 
 The catalog is taken from selectsingledevice.json for CG625-BD2-W5K1 and from
 strings in stock 1.19.900 dev_app / recovery_app / dev_mcu_daemon.
-Settings stored here are the local desired state. They are not pushed to the
-camera until a staged local control path exists.
+Settings stored here are the local desired state. camera.py passes on the ones the
+camera's own connection can set (camera.SETTINGS).
 """
 from __future__ import annotations
 

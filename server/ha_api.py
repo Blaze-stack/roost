@@ -542,11 +542,11 @@ class HomeAssistantBridge:
             "charge_auto_power_on": bool(power.get("chargeAutoPowerOnSwitch")),
             "charge_auto_power_on_capacity": power.get("chargeAutoPowerOnCapacity"),
             "pir_sensitivity": _PIR_FROM_NATIVE.get(str(pir.get("pirSensitivity", "mid")), "medium"),
-            "white_light": bool(_number(image.get("whiteLight")) or 0),
+            "white_light": self.state.camera.light() if self._camera_ready() else bool(_number(image.get("whiteLight")) or 0),
             "magic_pix": str(image.get("nightVisionMode", 0)) == "1",
             "audible_alarm": bool(controls.get("audible_alarm")),
             "snapshot_requested": controls.get("snapshot_requested"),
-            "applied_to_camera": False,
+            "applied_to_camera": self._camera_ready(),
             "notifications": settings.get("notifications", {"motion": True, "birds": True, "battery": True, "updatedAt": None}),
         }
 
@@ -559,7 +559,7 @@ class HomeAssistantBridge:
             except (TypeError, ValueError):
                 talk_requested = False
         controls_out = {
-            "control_link": "not_connected",
+            "control_link": "connected" if self._camera_ready() else "not_connected",
             "sleep": {
                 "last_requested_at": _iso(controls.get("sleep_requested_at")),
                 "applied_to_camera": False,
@@ -571,7 +571,7 @@ class HomeAssistantBridge:
                 "last_stopped_at": _iso(controls.get("talk_stopped_at")),
                 "applied_to_camera": False,
             },
-            "audible_alarm": {"requested": bool(controls.get("audible_alarm")), "applied_to_camera": False},
+            "audible_alarm": {"requested": bool(controls.get("audible_alarm")), "applied_to_camera": self._camera_ready()},
         }
 
         mqtt = getattr(self.state, "mqtt", None)
@@ -634,6 +634,11 @@ class HomeAssistantBridge:
         }
 
     # ----------------------------------------------------------------- commands
+    def _camera_ready(self) -> bool:
+        """The camera's own connection is up and can work the light, siren and settings."""
+        link = getattr(self.state, "camera", None)
+        return link is not None and link.controls()
+
     def _apply_settings(self, update: dict) -> None:
         updater = getattr(self.state, "update_settings", None)
         if callable(updater):
@@ -661,6 +666,7 @@ class HomeAssistantBridge:
             raise HAError(f"unknown command: {command}; expected one of {list(COMMANDS)}")
 
         detail: dict = {}
+        applied = command in ("magic_pix", "white_light", "charge_auto_power_on", "pir_sensitivity") and self._camera_ready()
         if command == "audible_alarm":
             if value is None:
                 action = "trigger"
@@ -676,6 +682,8 @@ class HomeAssistantBridge:
                 self._controls["audible_alarm"] = action == "trigger"
                 self._controls["audible_alarm_updated"] = int(time.time())
                 self._save_controls()
+            # The siren plays a few seconds by itself; the camera has no way to stop it early.
+            applied = action == "trigger" and self._camera_ready() and self.state.camera.press("siren")
             detail = {"action": action}
         elif command == "magic_pix":
             flag = True if value is None else _as_bool(value)
@@ -740,11 +748,11 @@ class HomeAssistantBridge:
         result = {
             "ok": True,
             "command": command,
-            "applied_to_camera": False,
+            "applied_to_camera": applied,
             "detail": detail,
             "state": self.build_state(),
         }
-        if command in ("sleep_now", "two_way_audio", "audible_alarm"):
+        if command in ("sleep_now", "two_way_audio", "audible_alarm") and not applied:
             result["delivery"] = "recorded_only"
             result["message"] = CONTROL_LINK_MESSAGE
         if requested_command != command:

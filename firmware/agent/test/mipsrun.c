@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <netinet/in.h>
 #include <net/route.h>
+#include <sys/un.h>
 static uint8_t*M; static uint32_t R[34]; // 32=lo 33=hi
 #define P(a) (M+(uint32_t)(a))
 static uint32_t rd4(uint32_t a){if(a&3){fprintf(stderr,"unaligned lw %x\n",a);abort();}uint32_t v;memcpy(&v,P(a),4);return v;}
@@ -40,7 +41,8 @@ static void sc(void){uint32_t n=R[2]-4000,a=R[4],b=R[5],c=R[6],d=R[7];long r=-1;
  case 79:{struct timeval t;gettimeofday(&t,0);skew=(long)rd4(a)-t.tv_sec;fprintf(stderr,"SETTIME %u skew now %ld\n",rd4(a),skew);r=0;break;}
  case 143: r=flock(a,b);break;
  case 166:{struct timespec t={rd4(a),rd4(a+4)};const char*q=getenv("FAST");if(q)usleep(t.tv_sec*1000000/atoi(q));else nanosleep(&t,0);r=0;break;}
- case 170: r=connect(a,(void*)P(b),c);break;
+ case 168: r=accept(a,0,0);break; case 174: r=listen(a,b);break;
+ case 169: case 170:{struct sockaddr*s=(void*)P(b);struct sockaddr_un u;if(s->sa_family==AF_UNIX){memset(&u,0,sizeof u);u.sun_family=AF_UNIX;strcpy(u.sun_path,path(b+2));s=(void*)&u;c=sizeof u;}r=n==169?bind(a,s,c):connect(a,s,c);break;}
  case 172:{socklen_t l=rd4(c);r=getsockname(a,(void*)P(b),&l);memcpy(P(c),&l,4);break;}
  case 175: r=recv(a,P(b),c,d);break; case 178: r=send(a,P(b),c,d);break;
  case 181:{uint32_t v=rd4(R[29]+16);if(b!=0xffff||v!=8)abort();struct timeval t={rd4(d),rd4(d+4)};r=setsockopt(a,SOL_SOCKET,sopt(c),&t,sizeof t);break;}

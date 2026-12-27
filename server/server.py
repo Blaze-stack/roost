@@ -35,6 +35,7 @@ from native_features import FEATURE_CATALOG, default_settings, merge_settings
 from db import VisitDB
 from live import CAMERA, LiveStream, mask_url
 from camera import BadSignature, CameraLink, WrongClock
+import ota
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
 from birds_api import BirdsRouter, required_role as birds_required_role
@@ -333,6 +334,7 @@ class State:
         (self.data / "hls").mkdir(exist_ok=True)
         self.live = LiveStream(cfg, self.data)
         self.camera = CameraLink(self.data)
+        self.ota = ota.OtaHub(self)
         self.mqtt = MqttPublisher(cfg)
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
         self.db = VisitDB(self.data / "roost.sqlite3", str(cfg.get("timezone") or "UTC"))
@@ -822,6 +824,11 @@ class State:
             self.settings = merge_settings(self.settings, update)
             self.save_settings()
             saved = json.loads(json.dumps(self.settings))
+            # The saved values are the checked ones. Only what was in this update goes to the camera.
+            self.camera.want({g: {k: saved[g][k] for k in v} for g, v in update.items() if isinstance(v, dict)})
+        image = update.get("image")
+        if isinstance(image, dict) and "whiteLight" in image:
+            self.camera.press(f"light {saved['image']['whiteLight']}")
         self.publish_settings()
         self.ha_notify("state")
         return saved
@@ -1532,11 +1539,11 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, obj, headers: dict | None = None) -> None:
         self._send(code, json.dumps(obj).encode("utf-8"), "application/json", headers)
 
-    def _read_body(self) -> bytes:
+    def _read_body(self, limit: int = 32 * 1024 * 1024) -> bytes:
         n = int(self.headers.get("Content-Length") or 0)
         if n < 0:
             raise ValueError("bad content length")
-        if n > 32 * 1024 * 1024:
+        if n > limit:
             raise ValueError("body too large")
         return self.rfile.read(n) if n else b""
 
@@ -1771,7 +1778,7 @@ class Handler(BaseHTTPRequestHandler):
         elif re.fullmatch(r"live/[0-9a-f]{8}/\d{1,9}", what):
             _, session, number = what.split("/")
             ok = STATE.live.relay.feed(session, int(number), body)
-            answer(200 if ok else 404, f"live={int(ok and STATE.live.wanted())}\n".encode(), nonce)
+            answer(200 if ok else 404, (f"live={int(ok and STATE.live.wanted())}\n" + "poll=1\n" * cam.urgent()).encode(), nonce)
         else:
             answer(404, b"", nonce)
 
@@ -1792,8 +1799,6 @@ class Handler(BaseHTTPRequestHandler):
             elif method != "POST":
                 self._json(404, {"error": "not found"})
                 return
-            elif what == "firmware":
-                cam.update_firmware(self._read_body())
             else:
                 data = json.loads(self._read_body().decode("utf-8") or "{}")
                 if what == "setup":
@@ -1919,6 +1924,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, dashboard_html(STATE).encode("utf-8"), "text/html; charset=utf-8")
             return
+        if ota.ota_path(path):
+            ota.handle(self, STATE.ota, "GET", path)
+            return
         if path == "/api/camera" or path.startswith("/api/camera/"):
             self._camera_admin("GET", path)
             return
@@ -1938,6 +1946,10 @@ class Handler(BaseHTTPRequestHandler):
                 live = STATE.live.state
                 status["online"] = STATE.camera.online() or online or live == "live"
                 status["last_seen"] = updated
+                status["light"], status["controls"] = STATE.camera.light(), STATE.camera.controls()
+                status["control_error"] = STATE.camera.last_control
+                link = STATE.camera.describe()
+                status["link"] = {k: link[k] for k in ("paired", "online", "new_version")}
                 payload = {
                     "camera": STATE.cfg["camera_name"],
                     "status": status,
@@ -2052,7 +2064,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with STATE.lock:
                 settings = json.loads(json.dumps(STATE.settings))
-            self._json(200, {"settings": settings, "applied_to_camera": False})
+            settings["image"]["whiteLight"] = int(STATE.camera.light())  # a button, not a setting: show what it does
+            self._json(200, {"settings": settings, "applied_to_camera": STATE.camera.controls()})
             return
         if path == "/api/clips":
             if self._require("viewer") is None:
@@ -2102,6 +2115,9 @@ class Handler(BaseHTTPRequestHandler):
         if self._remote_blocked():
             return
         path = urlparse(self.path).path
+        if ota.ota_path(path):
+            ota.handle(self, STATE.ota, "DELETE", path)
+            return
         if path == "/api/auth/session":
             self._logout()
             return
@@ -2122,6 +2138,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if self._route_modules("POST"):
+            return
+        if ota.ota_path(path):
+            ota.handle(self, STATE.ota, "POST", path)
             return
         if path.startswith("/api/camera/"):
             if self.headers.get("X-Roost-Sign"):
@@ -2185,7 +2204,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError) as exc:
                 self._json(400, {"error": str(exc)})
                 return
-            self._json(200, {"ok": True, "settings": saved, "applied_to_camera": False})
+            self._json(200, {"ok": True, "settings": saved, "applied_to_camera": STATE.camera.controls()})
             return
         if path == "/api/live":
             if self._require("admin") is None:

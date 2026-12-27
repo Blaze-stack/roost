@@ -7,7 +7,7 @@ Runs the real MIPS program (through mipsrun.c) and the real card scripts in a ne
 plays the camera, against the real Roost server in another one. A stand-in for Cloudflare sits between
 them for the "away from home" half. The agent never runs outside those namespaces.
 """
-import base64, hashlib, http.client, json, os, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile
+import select, base64, hashlib, http.client, json, os, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile
 import threading, time, urllib.request, zipfile
 from pathlib import Path
 from io import BytesIO
@@ -193,11 +193,61 @@ def api(path, method="GET", data=None, raw=None):
     body = raw if raw is not None else None if data is None else json.dumps(data).encode()
     req = urllib.request.Request(f"http://{HOME}:8787{path}", body, {"Authorization": "Bearer a long test password"}, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=180) as r:
             b = r.read()
             return json.loads(b) if "json" in r.headers["Content-Type"] else b
     except urllib.error.HTTPError as e:
         return {"http": e.code, **json.loads(e.read())}
+
+
+class StockProgram:
+    """The two local sockets of the stock dev_app, behaving as its machine code does."""
+    def __init__(self, tmp):
+        self.ops, self.settings, self.no, self.lost, self.up = [], {}, [], 0, True
+        self.refuse = False
+        self.path = tmp/"addx_webrtc_ipc.sock"
+        self.cmd = socket.socket(socket.AF_UNIX); self.cmd.bind(str(tmp/"debug_socket")); self.cmd.listen(5)
+        threading.Thread(target=self.client, daemon=True).start()
+        threading.Thread(target=self.cmdline, daemon=True).start()
+
+    def client(self):
+        wait = 0.1
+        while self.up:
+            s = socket.socket(socket.AF_UNIX)
+            try:
+                s.connect(str(self.path))
+            except OSError:
+                s.close(); time.sleep(wait); wait = min(5, wait * 2)
+                continue
+            wait = 0.1
+            head = lambda kind, flags, nr, body=b"": struct.pack("<HBBHHII", 0xA4C0, 2, 16, kind, flags, nr, len(body)) + body
+            hello = head(0x301, 4, 0, os.urandom(3000)) + head(0x302, 4, 0) + head(0x407, 1, 77, b"\0" * 8)
+            s.sendall(hello[:1500]); time.sleep(0.2); s.sendall(hello[1500:])  # arrives in pieces
+            f = s.makefile("rb")
+            while h := f.read(16):
+                magic, ver, size, kind, flags, nr, n = struct.unpack("<HBBHHII", h)
+                assert (magic, ver, size) == (0xA4C0, 2, 16) and n <= 0x40000
+                body = f.read(n)
+                if flags & 2:
+                    self.no.append((kind, nr, struct.unpack("<iiI", body)))
+                elif flags == 0x41 and nr:
+                    self.ops.append((kind, body))
+                    s.sendall(head(kind, 0x42, nr, struct.pack("<iiI", -22 if self.refuse else 0, 0, 0)))
+            self.lost += 1; s.close()
+
+    def cmdline(self):
+        con = None
+        while True:  # one reader; a new caller replaces the old one, unread text and all
+            ready = select.select([self.cmd] + [con] * bool(con), [], [], 5)[0]
+            if self.cmd in ready:
+                if con: con.close()
+                con = self.cmd.accept()[0]
+            elif con in ready:
+                words = con.recv(256).decode().split(" ")
+                if words == [""]:
+                    con.close(); con = None
+                elif words[0] == "protobufcfg":
+                    self.settings[words[1]] = int(words[2]); time.sleep(0.4)
 
 
 class InNet:
@@ -220,13 +270,14 @@ def main():
     runner = W/"mipsrun"
     sh("gcc", "-O2", "-w", "-o", str(runner), str(HERE/"mipsrun.c"))
     v1 = build_agent(W/"agent-1", [good, rsa])
-    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "2.0"', 'VERSION "2.1"'))
+    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "2.1"', 'VERSION "2.2"'))
     dead = build_agent(W/"agent-dead", [good, rsa], ('"/api/camera/poll"', '"/api/camera/pole"'))
     h264 = W/"cam.h264"
     sh("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=15", "-t", "8", "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", "-b:v", "900k", "-f", "h264", str(h264))
     server = W/"server"
     shutil.copytree(REPO/"server", server, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy(v1, server/"camera_files/roost/roost-agent")
+    shutil.copytree(REPO/"tools", W/"tools", ignore=shutil.ignore_patterns("__pycache__"))
 
     world, cam = spawn_ns(), spawn_ns()
     kids.extend((world, cam))
@@ -297,7 +348,7 @@ def main():
     # ---- at home
     power_on(card/"debug.sh")
     i = until(lambda: (d := info())["online"] and d, 40) or info()
-    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "2.0", (i, clog and (W/"camera.log").read_text()[-600:]))
+    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "2.1", (i, clog and (W/"camera.log").read_text()[-600:]))
     with InNet(cam):
         check("internet is blocked", reach(OTHER, 443) != "reachable" and i["info"].get("internet_blocked"))
     ev = [e["event"] for e in api("/api/events")["events"]]
@@ -381,35 +432,114 @@ def main():
     swap(v2)
     api("/api/camera/update", "POST", {})
     i = until(lambda: (d := info())["last_update"] and d, 120)
-    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "2.1" and not i["new_version"], i)
+    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "2.2" and not i["new_version"], i)
     check("and is kept for the next start", all((p/"roost/roost-agent").read_bytes() == v2.read_bytes() for p in (card, R/"config")))
     power_off(); (R/"tmp/roost-agent.lock").unlink()
     (card/"roost/roost-agent").write_bytes(v1.read_bytes())  # an old card is put back in
     power_on(card/"debug.sh"); time.sleep(4)
     check("an old card does not undo the update on the camera", (R/"config/roost/roost-agent").read_bytes() == v2.read_bytes())
 
-    # ---- firmware
-    fw = sorted(Path(os.environ.get("ROOST_TEST_FW", "/nonexistent")).glob("*.fw")) if os.environ.get("ROOST_TEST_FW") else []
+    # ---- buttons and settings
+    stockapp = StockProgram(R/"tmp")
+    st = lambda: api("/api/status")["status"]
+    until(lambda: st()["controls"], 60)
+    press = lambda c, v=None: api("/api/ha/command", "POST", {"command": c, "value": v})
+    t0 = time.time(); r = press("white_light", True)
+    check("the light button reaches the camera", r["applied_to_camera"] and until(lambda: stockapp.ops == [(0x710, struct.pack("<I", 2))], 20) and until(lambda: info()["info"].get("light"), 10), (r, stockapp.ops, st()))
+    print(f"     (nobody watching: {time.time() - t0:.1f} s)")
+    check("the camera program's own question is answered at once", stockapp.no == [(0x407, 77, (-38, 0, 0))], stockapp.no)
+    time.sleep(6)
+    check("the connection is kept while the light is on", stockapp.lost == 0 and st()["light"])
+    press("white_light", False)
+    check("light off goes back to the camera's night setting", until(lambda: stockapp.ops[-1] == (0x711, b""), 15) and until(lambda: not info()["info"].get("light"), 10) and not st()["light"], stockapp.ops)
+    n = len(stockapp.ops); press("audible_alarm")
+    check("the siren sounds once", until(lambda: len(stockapp.ops) > n, 15) and (time.sleep(8) or stockapp.ops[n:] == [(0x712, b"")]), stockapp.ops)
+    stockapp.refuse = True; press("audible_alarm")
+    check("a refusal is shown", until(lambda: "refused" in st()["control_error"], 20), st())
+    stockapp.refuse = False
+    n = len(stockapp.ops); api("/api/settings", "POST", {"image": {"nightVisionMode": 1}, "audio": {"alarmVolume": 40}})
+    (R/"tmp/ran").write_text("")
+    check("night color and alarm volume count at once", until(lambda: stockapp.settings == {"nightVisionMode": 1, "audioAlarmvol": 40}, 20) and until(lambda: stockapp.ops[n:] == [(0x711, b"")], 15) and until(lambda: not info()["settings_waiting"], 10), (stockapp.settings, stockapp.ops))
+    # during live video
+    beat = time.time() + 40
+    while time.time() < beat and api("/api/status")["live"] != "live": time.sleep(1)
+    n = len(stockapp.ops); t0 = time.time(); press("white_light", True)
+    ok = until(lambda: len(stockapp.ops) > n, 15, 0.1); took = time.time() - t0
+    check("and works quickly during live video", ok and took < 9 and api("/api/status")["live"] == "live", (took, api("/api/status")["live"]))
+    print(f"     (while watching: {took:.1f} s)")
+    n = len(stockapp.ops); t0 = time.time(); press("white_light", False)
+    ok = until(lambda: len(stockapp.ops) > n, 15, 0.1); print(f"     (the next press: {time.time() - t0:.1f} s)")
+    check("the video keeps running", ok and (time.sleep(5) or api("/api/status")["live"] == "live"))
+    api("/api/settings", "POST", {"pir": {"pirSensitivity": "high", "pirRecordTime": "20s", "pirCooldown": "60s", "pirSensor": True}, "image": {"mirrorFlip": 1}})
+    ok = until(lambda: "/usr/bin/reboot" in (R/"tmp/ran").read_text(), 60)
+    check("motion settings are stored, then the camera restarts once", ok and stockapp.settings == {"nightVisionMode": 1, "audioAlarmvol": 40, "detectSensitivity": 10, "detectPushRecPeriod": 20000, "coolDownSec": 60, "coolDownEnable": 1, "detectEnable": 1, "mirorFlipStatus": 1}, stockapp.settings)
+    power_off(); (R/"tmp/roost-agent.lock").unlink(); (R/"tmp/ran").write_text(""); power_on(card/"debug.sh")
+    until(lambda: st()["controls"], 60); time.sleep(12)
+    check("and not again after that", not (R/"tmp/ran").read_text() and not info()["settings_waiting"])
+    stockapp.up = False
+
+    # ---- firmware: build it in Roost, send it, "flash" it and start from it
+    stock = os.environ.get("ROOST_TEST_STOCK_FW")
     until(lambda: info()["online"], 60)
-    check("a wrong file is refused as firmware", api("/api/camera/firmware", "POST", raw=b"x" * 2_000_000).get("http") == 400)
-    if fw:
-        data = fw[0].read_bytes()
+    check("a wrong file is refused as firmware", api("/api/ota/firmware", "POST", raw=b"x" * 2_000_000).get("http") == 400)
+    if stock:
+        data = Path(stock).read_bytes()
         forced = bytearray(data); forced[0xA4] = 1
-        check("firmware that overwrites everything is refused", "overwrite every part" in api("/api/camera/firmware", "POST", raw=bytes(forced)).get("error", ""))
+        check("firmware that overwrites everything is refused", "overwrite every part" in api("/api/ota/firmware", "POST", raw=bytes(forced)).get("error", ""))
+        base = api("/api/ota/firmware?filename=stock.fw", "POST", raw=data)["firmware"]["id"]
+        r = api(f"/api/ota/build?mode=remote&url={NAME}&home={HOME}&scrub=1&base={base}", "POST", raw=b"")
+        check("Roost builds a firmware", r.get("ok"), r)
+        fw = r["firmware"]
+        data = api(f"/api/ota/firmware/{fw['id']}/file")
+        job = lambda: api("/api/cameras/birdfeeder/ota/status")
         (R/"tmp/ran").write_text("")
-        r = api("/api/camera/firmware", "POST", raw=data)
-        check("firmware is accepted", r.get("ok"), r)
+        r = api(f"/api/cameras/birdfeeder/ota/deploy?firmware={fw['id']}", "POST", raw=b"")
+        check("and sends it to the camera", r.get("ok") and r["camera"]["current_job"], r)
         ok = until(lambda: "/usr/bin/reboot" in (R/"tmp/ran").read_text(), 200, 1)
-        check("firmware reaches the card unharmed and the camera restarts", ok and (card/"upgrade.fw").read_bytes() == data, info())
-        check("Roost says it is installing", info()["update"] and info()["update"]["state"] == "installing", info())
-        power_off(); (R/"tmp/roost-agent.lock").unlink(); power_on(R/"config/app.sh")
-        time.sleep(12)
+        check("firmware reaches the card unharmed and the camera restarts", ok and (card/"upgrade.fw").read_bytes() == data, job())
+        check("Roost says it is installing", (job()["current_job"] or {}).get("status") == "rebooting", job())
+        power_off(); (R/"tmp/roost-agent.lock").unlink()
+
+        # What the stock updater does: unpack system.bin from the card's file and write it to /system.
+        sys.path.insert(0, str(REPO/"tools")); import build_roost_fw as tool
+        sq = tool.Squash(tool.read_zip(tool.split((card/"upgrade.fw").read_bytes())[2])["upgrade/system.bin"])
+        kids_ = sq.root["kids"]
+        (R/"system/roost").mkdir(); (R/"system/bin").mkdir()
+        for name, node in kids_["roost"]["kids"].items():
+            (R/"system/roost"/name).write_bytes(sq.content(node)); (R/"system/roost"/name).chmod(node["mode"] & 0o777)
+        (R/"system/bin/dev_app").write_bytes(sq.content(kids_["bin"]["kids"]["dev_app"]))
+        check("the camera program in it has no VicoHome address left", b"\0node-matcher-prod.vicohome.io\0" not in (R/"system/roost/dev_app").read_bytes())
+        # A stand-in for the stock program, and the emulator for the agent. Everything else is as built.
+        (R/"system/roost/dev_app").write_text('#!/bin/sh\necho "$@" >> /config/dev_app.started\nexec sleep 100000\n')
+        s = (R/"system/roost/start.sh").read_text()
+        (R/"system/roost/start.sh").write_text(s.replace('        "$__bin" "$@"', f'        {runner} "$__bin" "$@"').replace('"$__bin.new" --trial', f'{runner} "$__bin.new" --trial'))
+        for d in ("/system", "/config"): Path(d).mkdir(exist_ok=True)
+        (W/"boot.sh").write_text(f"mount --make-rprivate / && mount --bind {R}/system /system && mount --bind {R}/config /config && exec dash /system/bin/dev_app --from-boot\n")
+
+        def power_on_flashed():
+            p = subprocess.Popen(["unshare", "-m", "sh", str(W/"boot.sh")], env=cenv, stdout=clog, stderr=clog, preexec_fn=lambda: (os.setsid(), enter(cam)))
+            group[:] = [p.pid]; kids.append(p.pid)
+        power_on_flashed(); time.sleep(12)
         check("the file is left for the stock updater on the first start", (card/"upgrade.fw").exists() and "started" in (card/"roost/firmware.state").read_text())
-        power_off(); (R/"tmp/roost-agent.lock").unlink(); power_on(R/"config/app.sh")
-        i = until(lambda: (d := info())["last_update"] and d["last_update"]["kind"] == "firmware" and d, 60)
-        check("and moved away on the second, so it is not installed again and again", i and i["last_update"]["result"] == "finished" and not (card/"upgrade.fw").exists() and (card/"roost/last-upgrade.fw").exists(), i)
+        power_off(); (R/"tmp/roost-agent.lock").unlink(); power_on_flashed()
+        i = until(lambda: (d := job())["history"] and not d["current_job"] and d, 60) or job()
+        check("and moved away on the second, so it is not installed again and again", not (card/"upgrade.fw").exists() and (card/"roost/last-upgrade.fw").exists(), i)
+        check("Roost reports success because the camera runs the new firmware", i["history"][0]["status"] == "succeeded" and i["system"] == fw["build"], i)
+        check("the stock program is started with its own arguments", (R/"config/dev_app.started").read_text().split() == ["--from-boot"] * 2)
+
+        power_off(); (R/"tmp/roost-agent.lock").unlink()
+        shutil.move(card/"roost", W/"card-roost"); shutil.move(card/"debug.sh", W/"card-debug.sh")
+        shutil.rmtree(R/"config"); (R/"config").mkdir()
+        t0 = time.time(); power_on_flashed()
+        i = until(lambda: (d := job())["online"] and (d["last_seen"] or 0) >= t0 and d, 60)
+        with InNet(cam):
+            check("with an empty card and after a factory reset it still finds Roost, and only Roost", i and i["system"] == fw["build"] and reach(OTHER, 443) != "reachable", i or job())
+        power_off(); (R/"tmp/roost-agent.lock").unlink()
+        if (card/"roost").exists(): (card/"roost").rename(W/"card-leftover")
+        shutil.move(W/"card-roost", card/"roost"); power_on(W/"card-debug.sh")
+        until(lambda: info()["last_seen"] > time.time() - 5, 30)
     else:
-        print("SKIP firmware push: set ROOST_TEST_FW to a folder with a .fw file")
+        print("SKIP firmware: set ROOST_TEST_STOCK_FW to your stock .fw file")
 
     # ---- a different Roost
     api("/api/camera/setup", "POST", {"new_key": True})

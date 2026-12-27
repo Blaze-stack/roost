@@ -21,8 +21,9 @@ From the repository root:
 docker compose up -d --build
 ```
 
-The data volume holds `roost.sqlite3`, snapshots, clips, settings, shares, and
-browser sessions (`sessions.json`, safe to delete: it only signs browsers out).
+The data volume holds `roost.sqlite3`, `ota.sqlite3`, snapshots, clips, firmware
+files, the camera's key, settings, shares, and browser sessions (`sessions.json`,
+safe to delete: it only signs browsers out).
 
 The database uses SQLite's WAL mode, so recent visits can sit in
 `roost.sqlite3-wal`. To back up, stop Roost first and copy the whole data directory,
