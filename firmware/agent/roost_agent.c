@@ -8,6 +8,8 @@
  *     the camera's key, so orders and updates are only taken from the real Roost.
  *  3. Uploads new recordings, sends live video while somebody is watching, restarts the camera
  *     and installs updates when Roost says so.
+ *  4. Switches the light, sounds the siren and changes camera settings, by talking to the stock
+ *     camera program on the camera itself (see "the stock camera program" below).
  *
  * usage: roost-agent [--trial] roost.conf [fallback.conf ...]   (the first readable file wins)
  * Exit codes: 3 another copy is running, 42 a new version waits in /tmp/roost-agent.new.
@@ -21,7 +23,7 @@
 #include <mbedtls/ssl.h>
 #include "certs.h"
 
-#define VERSION "2.0"
+#define VERSION "2.1"
 #define CARD "/tmp/sdcard"
 #define DCIM CARD "/DCIM"
 #define SEEN_FILE CARD "/roost/uploaded.txt"
@@ -91,6 +93,7 @@ static int slurp(const char *path, char *b, int cap) {
     return n;
 }
 static long now(void) { struct timespec t = {0, 0}; sys_clock_gettime(1, &t); return t.sec; }
+static void nap_ms(int ms) { struct timespec t = {ms / 1000, ms % 1000 * 1000000L}; sys_nanosleep(&t); }
 static void nap(int s) { struct timespec t = {s, 0}; sys_nanosleep(&t); }
 
 static void hex(const u8 *d, int n, char *o) { for (int i = 0; i < n; i++) { *o++ = "0123456789abcdef"[d[i] >> 4]; *o++ = "0123456789abcdef"[d[i] & 15]; } *o = 0; }
@@ -532,6 +535,125 @@ static int ask(const char *path, const void *body, int size, int file) {
     return g_http = e;
 }
 
+/* ---- the stock camera program ----------------------------------------------------------------
+ * dev_app keeps trying to reach VicoHome's remote-viewing service (addx_webrtc) at IPC. That service
+ * is switched off here, so this program can take its place for a moment and send the same requests
+ * the VicoHome app's buttons end up as. Frames are a 16-byte header and a payload:
+ *     u16 0xa4c0, u8 2, u8 16, u16 type, u16 flags, u32 number, u32 payload size
+ * flags: 1 request, 2 answer, 4 notice, 0x40 set by the service. Answers start with i32 status, value.
+ * The connection stays open while the light is on, because dev_app cleans up when it is lost.
+ *
+ * Settings go through dev_app's own maintenance socket, like the camera's "cmdline" tool does:
+ * "protobufcfg <name> <value>" stores a setting. The program reads most of them only when it starts.
+ */
+#define IPC "/tmp/addx_webrtc_ipc.sock"
+#define CMDLINE "/tmp/debug_socket"
+#define OP_LIGHT 0x710       /* u32: 2 = on. (1 forces infrared; "back to the night setting" is the next one) */
+#define OP_LIGHT_AUTO 0x711
+#define OP_SIREN 0x712
+#define LIGHT_SECONDS 600    /* never leave the light on: it empties the battery */
+#define E_CONTROL (-9001)
+static int D = -1, g_light; static long light_until, ipc_until; static u32 ipc_number;
+static u8 ib[2048]; static int ib_n, ib_skip;
+
+static int unix_socket(const char *path, struct sockaddr_un *a) {
+    memset(a, 0, sizeof *a); a->family = AF_UNIX; memcpy(a->path, path, len(path));
+    return sys_socket(AF_UNIX, SOCK_STREAM, 0);
+}
+static void ipc_close(void) { if (D >= 0) sys_close(D); D = -1; g_light = 0; ib_n = ib_skip = 0; }
+
+static int ipc_open(void) {
+    struct sockaddr_un a; struct timeval to = {8, 0}; int s;
+    if (D >= 0) return 0;
+    if ((s = unix_socket(IPC, &a)) < 0) return s;
+    sys_unlink(IPC);
+    if (sys_bind(s, &a, sizeof a) >= 0 && sys_listen(s, 1) >= 0) {
+        sys_chmod(IPC, 0600);
+        sys_setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to); /* dev_app tries every five seconds at most */
+        D = sys_accept(s);
+    }
+    sys_close(s); sys_unlink(IPC);
+    if (D < 0) { D = -1; return E_CONTROL; }
+    to.sec = 3; sys_setsockopt(D, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof to);
+    ib_n = ib_skip = 0;
+    return 0;
+}
+static int ipc_send(int type, int flags, u32 number, const void *p, int n) {
+    u8 f[16 + 16] = {0xc0, 0xa4, 2, 16, (u8)type, (u8)(type >> 8), (u8)flags, 0};
+    memcpy(f + 8, &number, 4); memcpy(f + 12, &n, 4); if (n) memcpy(f + 16, p, n);
+    return sys_send(D, f, 16 + n) == 16 + n ? 0 : -1;
+}
+/* Reads what has arrived, without waiting. Returns 1 when the answer to `number` was in it, -1 when
+ * the connection is gone. dev_app's own requests get "not supported", so it never waits for us. */
+static int ipc_read(u32 number, int *status) {
+    int r = sys_recv_now(D, ib + ib_n, sizeof ib - ib_n), got = 0;
+    if (r == 0 || (r < 0 && r != -EAGAIN)) return -1;
+    if (r > 0) ib_n += r;
+    for (;;) {
+        if (ib_skip) { int k = ib_skip < ib_n ? ib_skip : ib_n; ib_n -= k; ib_skip -= k; memmove(ib, ib + k, ib_n); if (ib_skip) break; }
+        if (ib_n < 16) break;
+        int type = ib[4] | ib[5] << 8, flags = ib[6], n; u32 nr;
+        memcpy(&nr, ib + 8, 4); memcpy(&n, ib + 12, 4);
+        if (ib[0] != 0xc0 || ib[1] != 0xa4 || ib[2] != 2 || ib[3] != 16 || n < 0 || n > 0x40000) return -1;
+        int need = 16 + (n < 12 ? n : 12); /* the interesting part of any frame */
+        if (ib_n < need) break;
+        if (flags & 2) { if (nr == number) { got = 1; *status = -1; if (n >= 4) memcpy(status, ib + 16, 4); } }
+        else if (flags & 1) { int no[3] = {-38, 0, 0}; if (ipc_send(type, 2, nr, no, 12) < 0) return -1; }
+        ib_skip = 16 + n;
+    }
+    return got;
+}
+static int ipc_do(int type, const void *p, int n) {
+    int status = -1, r = 0;
+    for (int tries = 0; tries < 2; tries++) {
+        if (ipc_open() < 0) return E_CONTROL;
+        u32 number = ++ipc_number;
+        if (ipc_send(type, 0x41, number, p, n) == 0)
+            for (int i = 0; i < 40 && (r = ipc_read(number, &status)) == 0; i++) nap_ms(100);
+        if (r > 0) { ipc_until = now() + 30; return status; }
+        ipc_close(); /* the camera program was restarted, or does not answer: once more from the start */
+    }
+    return E_CONTROL;
+}
+static int light(int on) {
+    u32 v = 2; int e = on ? ipc_do(OP_LIGHT, &v, 4) : ipc_do(OP_LIGHT_AUTO, 0, 0);
+    if (e == 0) { g_light = on; light_until = now() + LIGHT_SECONDS; }
+    return e;
+}
+/* Called about once a second, also during live video. */
+static void ipc_tend(void) {
+    int s;
+    if (D < 0) return;
+    if (ipc_read(0, &s) < 0) { ipc_close(); return; }
+    if (g_light && now() >= light_until) light(0);
+    if (!g_light && now() >= ipc_until) ipc_close();
+}
+
+/* list: name=value,name=value ... Checked again here, although it comes from a signed answer. */
+static int store_settings(const char *list) {
+    struct sockaddr_un a; char c[96]; int s = unix_socket(CMDLINE, &a), e = 0;
+    if (s < 0) return s;
+    if (sys_connect(s, &a, sizeof a) < 0) { sys_close(s); return E_CONTROL; }
+    while (*list && !e) {
+        struct buf b = {c, 0, sizeof c}; int eq = 0, digits = 0;
+        put(&b, "protobufcfg ");
+        for (; *list && *list != ','; list++) {
+            char k = *list, t[2] = {k, 0};
+            if (k == '=' && !eq && b.n > 12) { eq = 1; t[0] = ' '; }
+            else if (eq ? !digit(k) : !((k >= 'a' && k <= 'z') || (k >= 'A' && k <= 'Z'))) { e = -22; break; }
+            else digits += eq;
+            put(&b, t);
+        }
+        if (*list == ',') list++;
+        if (e || !digits || b.n > 80) { e = -22; break; }
+        put(&b, " ");
+        if (sys_send(s, c, b.n) != b.n) e = E_CONTROL;
+        nap_ms(700); /* one command per read, and it saves to flash in between */
+    }
+    sys_close(s);
+    return e;
+}
+
 /* ---- updates --------------------------------------------------------------------------- */
 static struct { char id[17], kind; int size, at, bad; u8 sha[32]; } U; /* kind: 'a'gent, 'f'irmware, 0 none */
 static char g_note[96];      /* "<id> <what happened>", reported to Roost */
@@ -593,6 +715,7 @@ static void fetch_part(void) {
     if (U.kind == 'a') { /* start.sh tries it and comes back to this version if it cannot reach Roost */
         if (slurp(NEW_AGENT, (char *)R, 32) < 20 || memcmp(R, "\x7f" "ELF\x01\x01", 6) || R[18] != 8) { update_failed("failed: not a camera program"); return; }
         spit(UPDATE_NOTE, U.id, len(U.id));
+        if (g_light) light(0); /* the next copy would not know about it */
         hangup(); sys_exit(42);
     }
     /* The stock updater looks for upgrade.fw when the card is mounted, so restart. See firmware_state(). */
@@ -624,6 +747,27 @@ static void firmware_state(void) {
     note(id, first ? "failed: the camera did not start the update (battery too low?)" : "finished");
 }
 
+/* do=<id> <light|siren|set> [argument]. Roost repeats it until it has seen the answer. */
+static char g_done[64]; static int g_now;
+static void act(void) {
+    char v[1200], *w, *arg; int e, later = 0;
+    if (!field("do", v, sizeof v) || !(w = strchr(v, ' ')) || w - v > 16) return;
+    *w++ = 0; g_now = 1; /* report back right away */
+    if (starts(g_done, v) && g_done[len(v)] == ' ') return;
+    if ((arg = strchr(w, ' '))) *arg++ = 0; else arg = w + len(w);
+    if (!C.block) e = E_CONTROL - 1;
+    else if (same(w, "light")) e = light(arg[0] == '1');
+    else if (same(w, "siren")) e = ipc_do(OP_SIREN, 0, 0);
+    else if (same(w, "set")) {
+        e = store_settings(arg);
+        /* Going back to the night setting reads it again, so this one works without a restart. */
+        if (!e && strstr(arg, "nightVisionMode=") && !g_light) later = ipc_do(OP_LIGHT_AUTO, 0, 0) != 0;
+    }
+    else e = -38;
+    struct buf b = {g_done, 0, sizeof g_done}; put(&b, v);
+    put(&b, e == 0 ? later ? " ok later" : " ok" : e == E_CONTROL ? " failed: the camera program does not answer" : e == E_CONTROL - 1 ? " failed: VicoHome is switched on (block_internet=0)" : " failed: the camera program refused it");
+}
+
 /* ---- polling ------------------------------------------------------------------------------ */
 static int g_wake = -1, g_hello, g_sent, g_live, g_next = 5;
 static char g_system[33] = "stock";
@@ -638,6 +782,7 @@ static void order(void) { /* act on a signed answer to a poll or to live video *
         if (t > 1700000000 && (off > 2 || off < -2)) { if (sys_settimeofday(&tv) < 0) g_skew = off; }
     }
     consider_update();
+    act();
     if (field("command", v, sizeof v) && same(v, "restart")) { hangup(); sys_sync(); run("/usr/bin/reboot"); nap(60); }
 }
 
@@ -651,6 +796,8 @@ static int poll_roost(void) {
     put(&b, ",\"internet_blocked\":"); put(&b, g_blocked ? "true" : "false");
     put(&b, ",\"card\":"); put(&b, exists(CARD "/roost") ? "true" : "false");
     if (g_ip) { put(&b, ",\"ip\":\""); putip(&b, g_ip); put(&b, "\""); }
+    put(&b, ",\"controls\":"); put(&b, C.block ? "true" : "false"); put(&b, ",\"light\":"); put(&b, g_light ? "true" : "false");
+    if (g_done[0]) { put(&b, ",\"done\":\""); put(&b, g_done); put(&b, "\""); }
     if (g_note[0]) { put(&b, ",\"update\":\""); put(&b, g_note); put(&b, "\""); }
     if (U.kind) { put(&b, ",\"update_at\":"); putu(&b, U.at); }
     if (slurp("/proc/net/wireless", w, sizeof w) > 0) { /* third line: iface status link level ... */
@@ -662,6 +809,7 @@ static int poll_roost(void) {
         if (digit(*p)) { while (digit(*p)) v = v * 10 + (*p++ - '0'); put(&b, ",\"rssi\":"); puti(&b, neg ? -v : v); }
     }
     put(&b, "}");
+    g_now = 0;
     int e = ask("/api/camera/poll", t, b.n, -1);
     if (e == 200) {
         g_hello = 1;
@@ -733,9 +881,10 @@ static void live(void) {
         if (n < (int)sizeof v && (now() == sent || !n)) continue; /* about once a second */
         LIVE_PATH;
         if (ask(path, v, n, -1) != 200) break;
-        n = 0; sent = now(); guard();
-        if (sent - beat >= 10) { beat = sent; if (poll_roost() != 200) break; }
-        else { char f[4]; if (!field("live", f, sizeof f) || f[0] != '1') g_live = 0; }
+        char f[4]; int asked = field("poll", f, sizeof f); /* Roost has something for us right now */
+        n = 0; sent = now(); guard(); ipc_tend();
+        if (asked || g_now || sent - beat >= 10) { beat = sent; if (poll_roost() != 200) break; }
+        else { if (!field("live", f, sizeof f) || f[0] != '1') g_live = 0; }
         if (!g_live || U.kind) break;
     }
 out:
@@ -878,12 +1027,12 @@ static int main_(int argc, char **argv) {
     for (;;) {
         long t = now();
         if (t >= reread) { load_conf(argc, argv); reread = t + 10; }
-        guard();
+        guard(); ipc_tend();
         if (!g_trial) firmware_state();
         if (C.haskey && t >= beat) {
             int was = g_http, e = reach_roost();
             if (e == 200) wait = 2; else if ((wait *= 2) > (g_hello ? 60 : 8)) wait = g_hello ? 60 : 8; /* hurry at start, while Wi-Fi comes up */
-            beat = now() + (e == 200 ? g_next : wait);
+            beat = now() + (e == 200 ? g_now ? 0 : g_next : wait);
             status(g_http != was);
         } else status(0);
         if (g_http == 200 && !g_trial) {

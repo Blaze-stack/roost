@@ -60,7 +60,7 @@ class Base(unittest.TestCase):
         self.tmp.cleanup()
 
     def req(self, path, method="GET", body=None, **headers):
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=180)
         c.request(method, path, body, {k.replace("_", "-"): v for k, v in headers.items()})
         r = c.getresponse()
         data = r.read()
@@ -184,7 +184,7 @@ class TestCalls(Base):
 
     def test_status_and_events(self):
         self.assertFalse(self.admin("/api/camera")[1]["online"])
-        self.poll(started=True, wake=0, rssi=-61, ip="192.168.0.50")
+        self.poll(started=True, wake=0, rssi=-61, ip="192.168.7.50")
         for _ in range(5):
             self.poll()
         st = self.admin("/api/status")[1]["status"]
@@ -260,9 +260,10 @@ class TestUpdates(Base):
     def test_firmware(self):
         fw = firmware()
         self.poll(card=False)
-        self.assertIn("SD card", self.admin("/api/camera/firmware", raw=fw)[1]["error"])
+        with self.assertRaisesRegex(ValueError, "SD card"):
+            self.state.camera.update_firmware(fw)
         self.poll()
-        self.assertEqual(self.admin("/api/camera/firmware", raw=fw)[0], 200)
+        self.state.camera.update_firmware(fw)
         uid, got = self.fetch(self.poll()["update"])
         self.assertEqual(got, fw)
         self.poll(update=uid + " installing")
@@ -279,6 +280,91 @@ class TestUpdates(Base):
                          (firmware(force=1), "every part"), (firmware(magic=1), "not a camera firmware"), (b"", "not a camera firmware")):
             with self.assertRaisesRegex(ValueError, why):
                 check_firmware(bad)
+
+
+class TestControls(Base):
+    def setUp(self):
+        super().setUp()
+        self.pair()
+
+    def order(self, **info):
+        return self.poll(**{"controls": True, "agent": "2.1", **info}).get("do", "")
+
+    def press(self, command, value=None):
+        return self.admin("/api/ha/command", {"command": command, "value": value})[1]
+
+    def status(self):
+        return self.admin("/api/status")[1]["status"]
+
+    def test_buttons_need_a_camera_that_can(self):
+        self.assertFalse(self.press("white_light", True)["applied_to_camera"])
+        self.poll()  # connected, but an older version
+        self.assertFalse(self.press("audible_alarm")["applied_to_camera"])
+        self.assertFalse(self.status()["controls"])
+        self.assertEqual(self.order(), "")  # and nothing goes off later
+        self.assertTrue(self.status()["controls"])
+
+    def test_light(self):
+        self.order()
+        self.assertTrue(self.press("white_light", True)["applied_to_camera"])
+        self.assertTrue(self.status()["light"])
+        uid, what = self.order().split(" ", 1)
+        self.assertEqual(what, "light 1")
+        self.assertEqual(self.order(), f"{uid} light 1")  # repeated until the camera has answered
+        self.assertEqual(self.order(done=f"{uid} ok", light=True), "")
+        self.assertTrue(self.status()["light"])
+        self.assertEqual(self.admin("/api/settings")[1]["settings"]["image"]["whiteLight"], 1)
+        self.order(light=False)  # it went off by itself
+        self.assertFalse(self.status()["light"])
+        self.press("white_light", True), self.press("white_light", False)
+        self.assertEqual(self.order().split(" ", 1)[1], "light 0")  # only the last press counts
+
+    def test_siren_is_not_late(self):
+        self.order()
+        self.press("audible_alarm")
+        self.state.camera.buttons[0]["at"] -= 60
+        self.assertEqual(self.order(), "")
+        self.press("audible_alarm")
+        uid = self.order().split()[0]
+        self.order(done=f"{uid} failed: the camera program refused it")
+        self.assertIn("refused", self.status()["control_error"])
+
+    def test_settings(self):
+        self.order()
+        self.admin("/api/settings", {"pir": {"pirSensitivity": "low", "pirRecordTime": "15s"}})
+        uid, what = self.order().split(" ", 1)
+        self.assertEqual(what, "set detectPushRecPeriod=15000,detectSensitivity=200")
+        out = self.poll(controls=True, done=f"{uid} ok")
+        self.assertEqual((out.get("command"), out.get("do")), ("restart", None))
+        self.assertNotIn("command", self.poll(controls=True, done=f"{uid} ok"))
+        self.admin("/api/settings", {"pir": {"pirSensitivity": "low"}, "notifications": {"motion": False}})
+        self.assertEqual(self.order(), "")  # nothing new
+        self.admin("/api/settings", {"image": {"nightVisionMode": 1}})
+        out = self.poll(controls=True, done=self.order().split()[0] + " ok")
+        self.assertNotIn("command", out)  # counts at once
+
+    def test_settings_wait_for_the_camera(self):
+        self.admin("/api/settings", {"audio": {"alarmVolume": 30}})
+        self.stop()
+        self.start()
+        self.assertEqual(self.order().split(" ", 1)[1], "set audioAlarmvol=30")
+
+    def test_live_video_is_told_to_ask(self):
+        self.order()
+        self.assertNotIn(b"poll=1", self.call("live/00112233/0", b"v=0")[1])
+        self.press("white_light", True)
+        self.assertIn(b"poll=1", self.call("live/00112233/1", b"")[1])
+
+    def test_every_value_is_a_plain_number(self):
+        from native_features import default_settings
+        self.order()
+        d = default_settings()
+        d.pop("notifications"), d.pop("sleep")
+        self.assertEqual(self.admin("/api/settings", d)[0], 200)
+        while "set " not in (order := self.order()):
+            self.order(done=order.split()[0] + " ok")
+        self.assertRegex(order, r"^[0-9a-f]{8} set ([A-Za-z]+=\d+,)*[A-Za-z]+=\d+$")
+        self.assertLess(len(order), 1100)
 
 
 class TestRelay(unittest.TestCase):

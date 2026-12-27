@@ -365,7 +365,7 @@
     const parts = h.split("/").filter(Boolean);
     let tab = parts[0] || "home";
     let sub = parts[1] || "";
-    if (!["home", "birds", "library", "user", "settings"].includes(tab)) tab = "home";
+    if (!["home", "birds", "library", "user", "settings", "firmware"].includes(tab)) tab = "home";
     if (tab === "birds" && !BIRD_VIEWS.some((v) => v.id === sub)) sub = "overview";
     return { tab, sub };
   }
@@ -398,6 +398,10 @@
     if (r.ok && r.data && typeof r.data === "object") {
       S.status = r.data;
       S.events = Array.isArray(r.data.events) ? r.data.events : S.events;
+      const st = r.data.status || {}, bad = st.control_error || "";
+      S.link = st.link || null;
+      if (bad && bad !== S.controlError) toast("The camera could not do that (" + bad.replace(/^failed: /, "") + ")", true);
+      S.controlError = bad;
     } else if (r.status === 401) {
       // The session ended (expired, revoked, or the token changed). render() shows the sign-in card.
       S.auth = { enabled: true, authenticated: false, role: null };
@@ -475,7 +479,7 @@
     if (r.ok && r.data) {
       S.settings = r.data.settings || S.settings;
       if ("applied_to_camera" in r.data) S.applied = r.data.applied_to_camera;
-      if (!quiet) toast(S.applied === false ? "Saved on Roost server" : "Settings saved");
+      if (!quiet) toast(!patch.pir && !patch.audio && !patch.image && !patch.power ? "Saved" : S.applied ? "Saved. If needed, the camera restarts to use it" : "Saved. The camera gets it when it is connected");
       return true;
     }
     toast(r.error || "Could not save settings", true);
@@ -489,7 +493,7 @@
     const before = S.settings[group][key];
     S.settings[group][key] = value;
     paintCamera();
-    if (await saveSettings({ [group]: { [key]: value } }, true)) toast(message + (S.applied === false ? " — saved on Roost server" : ""));
+    if (await saveSettings({ [group]: { [key]: value } }, true)) toast(message + (S.applied ? "" : ". The camera gets it when it is connected"));
     else if (S.settings) S.settings[group][key] = before;
     paintCamera();
   }
@@ -580,7 +584,7 @@
         '<button class="icon-btn filled" data-action="add-camera" type="button" aria-label="Add camera">' + icon("plus") + "</button>" +
         "</div>";
     }
-    const titles = { birds: "Birds", library: "Library", user: "" };
+    const titles = { birds: "Birds", library: "Library", user: "", firmware: "Firmware" };
     return '<div class="topbar-inner">' + (titles[r.tab] ? "<h1>" + titles[r.tab] + "</h1>" : "") + '<span class="spacer"></span>' + bell + themeBtn + "</div>";
   }
 
@@ -768,17 +772,23 @@
       "</div>";
   }
 
-  /* Whether Roost can really drive the camera. Until it can, saved settings are only a
-     wish list, so controls that promise an immediate effect stay disabled. */
-  function controlReady() { return S.applied === true; }
+  /* Whether Roost can really drive the camera right now. While it cannot, controls that promise
+     an immediate effect stay disabled; settings are kept and sent when the camera is back. */
+  function controlReady() { return cam().controls === true; }
+  function controlNote() {
+    const link = S.link || {};
+    if (!link.paired) return "Light, Color night and Alarm work once the camera is connected to Roost under Camera Settings.";
+    if (link.online && link.new_version) return 'Update the camera software to use the light, night color and alarm. <button class="btn sm" data-action="camera-link" type="button">Update</button>';
+    return link.online ? "" : "The camera is not connected right now, so its buttons are off.";
+  }
 
   function camQuickHtml() {
     const ready = controlReady();
     const quick = (action, ico, label, title, on, needsCamera) =>
-      '<button class="quick" data-action="' + action + '" type="button" title="' + title + (needsCamera && !ready ? " (camera control not connected)" : "") + '"' + (needsCamera && !ready ? " disabled" : on == null ? "" : ' aria-pressed="' + on + '"') + '><span class="q-ico">' + icon(ico) + "</span><span>" + label + "</span></button>";
+      '<button class="quick" data-action="' + action + '" type="button" title="' + title + (needsCamera && !ready ? " (camera not connected)" : "") + '"' + (needsCamera && !ready ? " disabled" : on == null ? "" : ' aria-pressed="' + on + '"') + '><span class="q-ico">' + icon(ico) + "</span><span>" + label + "</span></button>";
     return quick("sound", S.muted ? "mute" : "sound", "Sound", "Live sound", !S.muted) +
-      quick("light", "bulb", "Light", "White light", Number(setting("image", "whiteLight", 0)) === 1, true) +
-      quick("magicpix", "magic", "MagicPix", "Low-light night vision", Number(setting("image", "nightVisionMode", 0)) === 1, true) +
+      quick("light", "bulb", "Light", "White light, for up to 10 minutes", cam().light === true, true) +
+      quick("magicpix", "magic", "Color night", "Color at night with the white light instead of infrared", Number(setting("image", "nightVisionMode", 0)) === 1, true) +
       quick("alarm", "alarm", "Alarm", "Sound the audible alarm", null, true) +
       quick("more", "more", "More", "More actions");
   }
@@ -788,8 +798,8 @@
     setHtml($("#cam-quick"), camQuickHtml());
     setHtml($("#stage-state"), liveStatePill());
     const talk = $("#talk-btn"), note = $("#cam-note");
-    if (talk) talk.disabled = !controlReady();
-    if (note) note.hidden = S.applied !== false;
+    if (talk) talk.disabled = true; // the camera's speaker is not connected to Roost yet
+    if (note) { const why = controlReady() ? "" : controlNote(); note.hidden = !why; setHtml($("span", note), why); }
   }
 
   function cameraCardHtml() {
@@ -811,10 +821,10 @@
         "</div>" +
       "</div>" +
       '<div class="quick-row" id="cam-quick"></div>' +
-      '<p class="cam-note" id="cam-note" hidden>' + icon("info") + "<span>Camera control isn't connected yet, so Light, MagicPix, Alarm and talk are off.</span></p>" +
+      '<p class="cam-note" id="cam-note" hidden>' + icon("info") + "<span></span></p>" +
       '<div class="talk">' +
         '<button class="talk-btn" id="talk-btn" type="button" aria-label="Press to speak">' + icon("mic") + "</button>" +
-        '<div class="talk-label" id="talk-label">Press to speak</div>' +
+        '<div class="talk-label" id="talk-label">Talking through the camera is not available yet</div>' +
         '<div class="talk-status" id="talk-status"></div>' +
       "</div>" +
     "</section>";
@@ -1057,11 +1067,22 @@
   }
 
   async function audibleAlarm() {
-    const ok = await confirmDialog({ title: "Sound the audible alarm?", message: "This asks the camera to play its alarm sound through the speaker.", confirm: "Sound alarm", danger: true });
+    const ok = await confirmDialog({ title: "Sound the audible alarm?", message: "The camera plays its loud alarm through the speaker for a few seconds. It cannot be stopped early.", confirm: "Sound alarm", danger: true });
     if (!ok) return;
     const r = await sendCommand("audible_alarm");
-    const m = commandMessage(r, "Alarm command sent", "Alarm request recorded by Roost, but the camera's local control link isn't connected yet");
+    const m = commandMessage(r, "Alarm sent", "The camera is not connected right now");
     toast(m[0], m[1]);
+  }
+
+  async function toggleLight() {
+    const on = cam().light === true;
+    if (S.status) S.status.status.light = !on;
+    paintCamera();
+    const r = await sendCommand("white_light", { value: !on });
+    const m = commandMessage(r, on ? "Light off" : "Light on. It goes off by itself after 10 minutes", "The camera is not connected right now");
+    toast(m[0], m[1]);
+    await loadStatus();
+    paintCamera();
   }
 
   async function toggleImageSetting(key, label) {
@@ -1074,7 +1095,7 @@
     openSheet({
       title: "More",
       body:
-        '<button class="menu-item" data-more="sleep" type="button"' + (controlReady() ? "" : " disabled") + ">" + icon("moonSleep") + "<span>Sleep Now<small>" + (controlReady() ? "Ask the camera to enter its sleep mode" : "Camera control isn't connected yet") + "</small></span></button>" +
+        '<button class="menu-item" data-more="sleep" type="button" disabled>' + icon("moonSleep") + "<span>Sleep Now<small>Not available: the camera stays awake to keep in touch with Roost</small></span></button>" +
         '<button class="menu-item" data-more="refresh" type="button">' + icon("refresh") + "<span>Refresh<small>Reload status and latest snapshot</small></span></button>" +
         '<button class="menu-item" data-more="settings" type="button">' + icon("gear") + "<span>Camera Settings</span></button>",
       onMount: (el) => {
@@ -1794,6 +1815,160 @@
   /* ------------------------------------------------------------------ */
   /* USER                                                                */
   /* ------------------------------------------------------------------ */
+  /* ---------- firmware: stored files, builder and remote updates ---------- */
+  const JOB_TEXT = { pending: "Waiting for the camera", requested: "Waiting for the camera", downloading: "Downloading", rebooting: "Installing", succeeded: "Installed", failed: "Failed", cancelled: "Cancelled" };
+  const jobKind = (s) => (s === "succeeded" ? "ok" : s === "failed" ? "danger" : s === "cancelled" ? "" : "warn");
+  let fwTimer = null, fwPicked = null, fwMode = "remote";
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    return n < 1048576 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  }
+
+  const fwTitle = (fw) => fw.build ? "Roost " + fw.version : fw.version;
+
+  function fwCameraHtml(cam, builds) {
+    const job = cam.current_job, last = cam.history[0], file = builds.find((f) => f.build && f.build === cam.system);
+    const pct = job && job.total ? Math.min(100, Math.round(job.progress * 100 / job.total)) : 0;
+    const runs = !cam.last_seen ? "Unknown until the camera connects" : file ? fwTitle(file) + " (" + cam.system + ")" : cam.system === "stock" ? "Stock VicoHome firmware" : cam.system || "Unknown";
+    return '<div class="card-title"><h3>' + esc(cam.id) + '</h3><span class="pill ' + (cam.online ? "ok" : "warn") + '">' + (cam.online ? "Connected" : "Not connected") + "</span></div>" +
+      '<div class="kv"><span class="muted small">Runs</span><strong>' + esc(runs) + "</strong></div>" +
+      (cam.last_seen ? '<div class="kv"><span class="muted small">Last seen</span><strong>' + ago(cam.last_seen) + "</strong></div>" : "") +
+      (job
+        ? '<div class="kv"><span class="muted small">Update</span><strong>' + esc(job.filename || "") + ' <span class="pill warn">' + JOB_TEXT[job.status] + (job.status === "downloading" ? " " + pct + "%" : "") + "</span></strong></div>" +
+          '<div class="ota-progress" role="progressbar" aria-label="Download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '"><i style="width:' + pct + '%"></i></div>' +
+          (job.status === "rebooting" ? '<p class="muted small">The camera restarts by itself. Do not switch it off.</p>' : '<button class="btn" data-fw-cancel type="button">Cancel update</button>')
+        : last ? '<div class="kv"><span class="muted small">Last update</span><strong>' + esc(last.filename || "") + ' <span class="pill ' + jobKind(last.status) + '">' + JOB_TEXT[last.status] + "</span></strong></div>" + (last.error ? '<p class="muted small">' + esc(last.error) + "</p>" : "") : "") +
+      (!cam.last_seen ? '<p class="muted small">Connect the camera first: <button class="btn sm" data-fw-link type="button">Camera Connection</button></p>'
+        : cam.online && cam.card === false ? '<p class="muted small">Put the SD card back in the camera to update its firmware.</p>' : "");
+  }
+
+  async function renderFirmware() {
+    clearTimeout(fwTimer);
+    const view = $("#view"), admin = !S.auth.enabled || S.auth.role === "admin";
+    const r = await api("/api/ota/firmware");
+    if (!showing("firmware")) return;
+    if (!r.ok) {
+      view.innerHTML = '<div class="card"><div class="empty">' + icon("info") + "<strong>Could not load firmware</strong><span>" + esc(r.error) + "</span></div></div>";
+      return;
+    }
+    const builds = r.data.firmware, cam = r.data.cameras[0], busy = !!cam.current_job;
+    const remote = await api("/api/remote"), away = remote.ok ? remote.data : {};
+    if (!showing("firmware")) return;
+    const home = cam.home || (/^\d+(\.\d+){3}(:\d+)?$/.test(location.host) ? location.host : "");
+    const rows = builds.map((fw) => {
+      const runs = fw.build && fw.build === cam.system;
+      return '<tr><td data-label="Firmware"><strong>' + esc(fwTitle(fw)) + "</strong>" + (runs ? ' <span class="pill ok">Installed</span>' : "") + (fw.old_key ? ' <span class="pill danger">Old key</span>' : "") +
+        '<div class="muted small">' + esc(fw.target ? (fw.mode === "local" ? "Home network only, " : "") + fw.target.replace(/^https?:\/\//, "") : fw.filename) + (fw.scrubbed ? " · addresses removed" : "") + "</div>" + (fw.notes ? '<div class="muted small">' + esc(fw.notes) + "</div>" : "") +
+        '</td><td data-label="Added">' + ago(fw.uploaded_at) + '</td><td class="num" data-label="Size">' + fmtBytes(fw.size) + "</td><td>" +
+        (admin ? '<button class="btn soft" data-fw-install="' + esc(fw.id) + '" type="button"' + (cam.online && !busy && !runs && !fw.old_key ? "" : " disabled") + '>Install</button> <a class="btn" href="/api/ota/firmware/' + esc(fw.id) + '/file" download>Download</a> <button class="btn" data-fw-del="' + esc(fw.id) + '" type="button">Delete</button>' : "") + "</td></tr>";
+    }).join("");
+    const bases = builds.filter((f) => !f.build).map((f) => '<option value="' + esc(f.id) + '">' + esc(f.filename) + "</option>").join("");
+
+    view.innerHTML =
+      '<div class="card pad ota-cam" id="fw-cam" role="status">' + fwCameraHtml(cam, builds) + "</div>" +
+      '<div class="card pad ota-cam"><div class="card-title"><h3>Stored firmware</h3>' + (admin ? '<button class="btn" id="fw-add" type="button">' + icon("upload") + "Add a .fw file</button>" : "") + "</div>" +
+        (rows ? '<div class="table-wrap"><table class="data fw-table"><thead><tr><th>Firmware</th><th>Added</th><th>Size</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div>" : '<p class="muted small">Nothing here yet. ' + (admin ? "Add your stock .fw file, so you can always go back to it." : "") + "</p>") +
+        '<input type="file" id="fw-file" accept=".fw" hidden><p class="form-error" id="fw-error" role="alert" hidden></p></div>' +
+      (admin ? '<form class="card pad stack" id="fw-build-form" style="gap:14px"><div class="card-title"><h3>Build Roost firmware</h3></div>' +
+        '<p class="muted small">Made from your own stock file. The camera then starts Roost by itself at every boot and blocks the rest of the internet.</p>' +
+        '<div class="seg" id="fw-mode"><button data-mode="remote" type="button">From anywhere</button><button data-mode="local" type="button">Home network only</button></div>' +
+        '<label class="field" id="fw-url-field">Roost from anywhere<input name="url" value="' + esc(cam.url || away.url || "") + '" placeholder="https://roost.example.com" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
+        '<label class="field">Roost at home<input name="home" value="' + esc(home) + '" placeholder="192.168.1.20:8787" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
+        '<label class="field">Stock firmware<select name="base">' + bases + '<option value="">Choose a file…</option></select></label>' +
+        '<div class="row" id="fw-stock-row"><button class="btn" id="fw-stock" type="button">Choose stock .fw</button><span class="muted small" id="fw-stock-name"></span></div><input type="file" id="fw-stock-file" accept=".fw" hidden>' +
+        '<label class="check"><input name="scrub" type="checkbox"> Also remove VicoHome\'s addresses from the camera program</label>' +
+        '<p class="muted small">Extra protection on top of the internet block. It changes the camera\'s main program, so install a normal build first and see that it works.</p>' +
+        '<p class="form-error" id="fw-build-error" role="alert" hidden></p>' +
+        '<div class="row"><button class="btn primary" type="submit">Build</button><span class="muted small" id="fw-build-status" role="status"></span></div>' +
+        '<p class="muted small">The result holds this camera\'s private key. Do not share it. If Roost was set up on the camera from an SD card, the settings on that card are used first.</p></form>' : "");
+    bindFirmware(builds, cam, away);
+    fwPoll(builds, cam);
+  }
+
+  /* Keeps the camera card current; a finished update or a camera that comes back redraws the page. */
+  function fwPoll(builds, cam) {
+    const state = (c) => [c.online, c.system, !!c.current_job, c.history.length].join();
+    fwTimer = setTimeout(async () => {
+      const now = await api("/api/cameras/" + encodeURIComponent(cam.id) + "/ota/status");
+      if (!showing("firmware")) return;
+      if (now.ok) {
+        setHtml($("#fw-cam"), fwCameraHtml(now.data, builds));
+        const typing = $("#fw-build-form") && ($("#fw-build-form").contains(document.activeElement) || fwPicked || $("#fw-build-form").dataset.busy);
+        if (state(now.data) !== state(cam) && !typing) return renderFirmware();
+      }
+      fwPoll(builds, cam);
+    }, cam.current_job ? 2000 : 5000);
+  }
+
+  function bindFirmware(builds, cam, away) {
+    const fail = (sel, msg) => { const el = $(sel); el.textContent = msg || ""; el.hidden = !msg; };
+    const camApi = "/api/cameras/" + encodeURIComponent(cam.id) + "/ota/";
+    $("#fw-cam").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-fw-link]")) return openCameraLink();
+      if (!e.target.closest("[data-fw-cancel]")) return;
+      const r = await api(camApi + "cancel", { method: "POST" });
+      if (!r.ok) toast(r.error, true);
+      renderFirmware();
+    });
+    $$("[data-fw-del]").forEach((b) => b.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Delete this firmware?", message: "The stored file is removed from Roost. The camera is not changed.", confirm: "Delete", danger: true }))) return;
+      const r = await api("/api/ota/firmware/" + b.dataset.fwDel, { method: "DELETE" });
+      toast(r.ok ? "Deleted" : r.error, !r.ok);
+      if (r.ok) renderFirmware();
+    }));
+    $$("[data-fw-install]").forEach((b) => b.addEventListener("click", async () => {
+      const fw = builds.find((f) => f.id === b.dataset.fwInstall);
+      if (!(await confirmDialog({ title: "Install " + fwTitle(fw) + "?", message: "The camera downloads it, checks it and restarts. It needs its SD card, a charged battery and a few minutes without losing power. A failed firmware update can leave the camera unusable until someone gets to it, so do the first one at home.", confirm: "Install" }))) return;
+      const r = await api(camApi + "deploy?firmware=" + fw.id, { method: "POST" });
+      toast(r.ok ? "The camera is getting the update" : r.error, !r.ok);
+      renderFirmware();
+    }));
+    if (!$("#fw-add")) return;
+    $("#fw-add").addEventListener("click", () => $("#fw-file").click());
+    $("#fw-file").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      fail("#fw-error");
+      $("#fw-add").disabled = true;
+      const r = await api("/api/ota/firmware?filename=" + encodeURIComponent(f.name), { method: "POST", body: f, headers: { "Content-Type": "application/octet-stream" } });
+      if (!showing("firmware")) return;
+      $("#fw-add").disabled = false;
+      if (r.ok) { toast("Added"); renderFirmware(); } else fail("#fw-error", r.error);
+    });
+
+    const form = $("#fw-build-form"), base = form.elements.base;
+    const show = () => {
+      $$("[data-mode]", form).forEach((b) => { const on = b.dataset.mode === fwMode; b.classList.toggle("on", on); b.setAttribute("aria-pressed", on); });
+      $("#fw-url-field").hidden = fwMode === "local";
+      $("#fw-stock-row").hidden = !!base.value;
+      $("#fw-stock-name").textContent = fwPicked ? fwPicked.name : "";
+    };
+    show();
+    $("#fw-mode").addEventListener("click", (e) => { const b = e.target.closest("[data-mode]"); if (b) { fwMode = b.dataset.mode; show(); } });
+    base.addEventListener("change", show);
+    $("#fw-stock").addEventListener("click", () => $("#fw-stock-file").click());
+    $("#fw-stock-file").addEventListener("change", (e) => { fwPicked = e.target.files[0] || null; show(); });
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      fail("#fw-build-error");
+      if (!base.value && !fwPicked) return fail("#fw-build-error", "Choose your stock .fw file first");
+      const button = $("[type=submit]", form), q = new URLSearchParams({ mode: fwMode, home: form.elements.home.value.trim(), url: form.elements.url.value.trim(), scrub: form.elements.scrub.checked ? "1" : "", base: base.value });
+      button.disabled = true;
+      form.dataset.busy = "1";
+      $("#fw-build-status").textContent = "Building. This can take a minute.";
+      const r = await api("/api/ota/build?" + q, { method: "POST", body: base.value ? null : fwPicked, headers: { "Content-Type": "application/octet-stream" } });
+      if (!form.isConnected) { if (r.ok) toast("Firmware built"); return; }
+      button.disabled = false;
+      delete form.dataset.busy;
+      $("#fw-build-status").textContent = "";
+      if (!r.ok) return fail("#fw-build-error", r.error);
+      fwPicked = null;
+      toast(fwMode === "remote" && !away.enabled ? "Built. Turn on Remote Access too, or Roost refuses the camera away from home" : "Firmware built");
+      renderFirmware();
+    });
+  }
+
   function renderUser() {
     const view = $("#view");
     const row = (action, ico, label, value, sub) => '<button class="list-row" data-user="' + action + '" type="button"><span class="li-ico">' + icon(ico) + '</span><span class="li-label">' + label + (sub ? "<small>" + sub + "</small>" : "") + "</span>" + (value ? '<span class="li-value">' + esc(value) + "</span>" : "") + '<span class="chev">' + icon("chevRight") + "</span></button>";
@@ -1803,6 +1978,7 @@
       '<div class="list">' +
         row("devices", "device", "Device Management", S.cameraHidden ? "0 cameras" : "1 camera") +
         row("friend", "friend", "Add Friend's Device", "", "Open a camera shared with you") +
+        row("firmware", "cloud", "Firmware", "", "Build, store and send updates to the camera") +
         row("ha", "ha", "Home Assistant &amp; MQTT", S.status && S.status.mqtt_enabled ? "MQTT on" : "") +
       "</div>" +
       '<div class="list">' +
@@ -1821,6 +1997,7 @@
   function userAction(a) {
     if (a === "devices") return openDevices();
     if (a === "friend") return openFriend();
+    if (a === "firmware") return go("firmware");
     if (a === "ha") return openHA();
     if (a === "theme") return openAppearance();
     if (a === "location") return openLocation();
@@ -1922,7 +2099,7 @@
         "</form>" +
         '<ol class="steps"><li>Format a microSD card as <strong>FAT32</strong>.</li><li>Unzip the download and copy what is inside to the top level of the card. <code>debug.sh</code> must not be in a folder.</li><li>Switch the camera off, put the card in and switch it on.</li></ol>' +
         '<p class="muted small">The download holds this camera\'s private key. Do not share it.</p>' +
-        '<details class="tunnel-help"><summary>Install a firmware file</summary><p class="muted small">For a <code>.fw</code> file made for this camera. Roost checks the file, and the camera needs its SD card, a charged battery and a few minutes. A failed firmware update can leave the camera unusable until someone gets to it, so try it at home first.</p><div class="row"><input type="file" id="fw-file" accept=".fw" aria-label="Firmware file"><button class="btn" data-fw type="button">Send to camera</button></div></details>' +
+        '<div class="row"><button class="btn" data-close data-goto-fw type="button">Firmware and updates</button></div>' +
         (m.paired ? '<details class="tunnel-help"><summary>Lost the SD card?</summary><p class="muted small">Make a new key. The camera is refused until you put the new files on it.</p><button class="btn danger" data-newkey type="button">Make a new key</button></details>' : ""),
       onMount: (el) => {
         const show = (d) => { m = d; setHtml($("#link-state", el), top(d)); };
@@ -1949,17 +2126,7 @@
           if (e.target.closest("[data-newkey]") && confirm("Make a new key? The camera stays disconnected until you put new files on its SD card.")) {
             if (await send("setup", { new_key: true })) toast("New key made. Download the SD card files again");
           }
-          const fw = e.target.closest("[data-fw]");
-          if (fw) {
-            const f = $("#fw-file", el).files[0];
-            if (!f) { toast("Choose a .fw file first", true); return; }
-            if (!confirm("Install " + f.name + " on the camera?\n\nIt restarts and must not lose power. If this goes wrong, someone has to get to the camera.")) return;
-            fw.disabled = true;
-            const res = await api("/api/camera/firmware", { method: "POST", body: f, headers: { "Content-Type": "application/octet-stream" } });
-            fw.disabled = false;
-            if (!res.ok) { toast(res.error, true); return; }
-            show(res.data);
-          }
+          if (e.target.closest("[data-goto-fw]")) go("firmware");
         });
         $("#link-form", el).addEventListener("submit", async (e) => {
           e.preventDefault();
@@ -2242,7 +2409,7 @@
     const cs = cameraState();
     const row = (panelId, ico, label, value) => '<button class="list-row" data-panel="' + panelId + '" type="button"><span class="li-ico">' + icon(ico) + '</span><span class="li-label">' + label + '</span>' + (value ? '<span class="li-value">' + esc(value) + "</span>" : "") + '<span class="chev">' + icon("chevRight") + "</span></button>";
     view.innerHTML = '<div class="settings-layout">' +
-      (S.applied === false ? '<div class="banner info">' + icon("info") + "<div>Saved on Roost server — camera sync activates once local control is connected.</div></div>" : "") +
+      (S.applied === false ? '<div class="banner info">' + icon("info") + "<div>" + (controlNote() || "The camera is not ready for settings yet.") + " Settings you save are sent when it is ready.</div></div>" : "") +
       (!S.settings ? '<div class="banner">' + icon("info") + "<div>Camera settings could not be loaded from the server.</div></div>" : "") +
       '<section class="card cam-status"><div class="cs-top"><h2>' + esc(cameraName()) + '</h2><span class="batt" style="display:inline-flex;align-items:center;gap:3px;color:var(--text-2);font-weight:600">' + batteryIcon() + "<span>" + esc(batteryText()) + "</span>" + (isCharging() ? '<span style="color:#7ccf3f">' + icon("bolt") + "</span>" : "") + "</span></div>" +
         '<div class="cs-body"><div class="feeder-art">' + FEEDER + '</div><div class="cs-lines">' +
@@ -2291,6 +2458,8 @@
     return '<div class="range-line"><div class="rl-top"><span>' + label + '</span><b id="' + id + '-v">' + esc(value) + (unit || "") + '</b></div><input type="range" id="' + id + '" min="' + min + '" max="' + max + '" value="' + esc(value) + '" data-unit="' + (unit || "") + '"></div>';
   }
 
+  /* Stored by Roost, but the camera does not get them yet. */
+  const NOT_YET = ["p-recResolution", "p-videoResolution", "p-imageQuality", "p-nightVisionSensitivity", "p-pirRecordingImageQuality", "p-dormancyPlanSwitch", "p-chargingMode", "p-resumeChargeCapacity", "p-quantityCharge", "p-sdCardVideoMode"];
   const DURATIONS = ["10s", "15s", "20s", "60s", "120s", "180s"];
   const COOLDOWNS = ["10s", "30s", "60s", "180s", "300s", "600s", "1200s", "1800s"];
   const QUALITY = ["auto", "low", "medium", "high"];
@@ -2349,8 +2518,8 @@
     }
     if (panel === "lights") {
       return panelShell("Indicator Light Settings",
-        line("White light", switchHtml("p-whiteLight", Number(setting("image", "whiteLight", 0)) === 1), "Illuminates the feeder in color at night") +
-        line("Night vision", selectHtml("p-nightVisionMode", setting("image", "nightVisionMode", 0), [[0, "Off / Auto"], [1, "On"]])) +
+        line("White light", switchHtml("p-whiteLight", Number(setting("image", "whiteLight", 0)) === 1), "On now, for up to 10 minutes") +
+        line("Night vision", selectHtml("p-nightVisionMode", setting("image", "nightVisionMode", 0), [[0, "Infrared (black and white)"], [1, "Color, with the white light"]]), "What the camera does by itself in the dark") +
         line("Night vision sensitivity", selectHtml("p-nightVisionSensitivity", String(setting("image", "nightVisionSensitivity", "20")), [["50", "Low (50)"], ["20", "Medium (20)"], ["8", "High (8)"]])) +
         '<p class="muted small">The status LED is controlled by the camera firmware and has no separate Roost setting yet.</p>',
         "save-lights");
@@ -2406,6 +2575,10 @@
     if (!root) return;
     $$('input[type="range"]', root).forEach((r) => r.addEventListener("input", () => { const v = $("#" + r.id + "-v"); if (v) v.textContent = r.value + (r.dataset.unit || ""); }));
     $$("#p-days [data-day]", root).forEach((b) => b.addEventListener("click", () => b.classList.toggle("on")));
+    NOT_YET.forEach((id) => {
+      const el = $("#" + id, root), text = el && el.closest(".setting-line") && $(".sl-text", el.closest(".setting-line"));
+      if (text) text.insertAdjacentHTML("beforeend", "<small>Not connected to the camera yet</small>");
+    });
     if (panel === "install") bindSdGuide(root);
     const save = $('[id^="save-"]', root);
     if (!save) return;
@@ -2463,6 +2636,7 @@
       if (r.tab === "home") await renderHome();
       else if (r.tab === "birds") await renderBirds();
       else if (r.tab === "library") await renderLibrary();
+      else if (r.tab === "firmware") await renderFirmware();
       else if (r.tab === "user") {
         renderUser();
         if (!S.status) { await loadStatus(); if (showing("user")) renderUser(); }
@@ -2545,8 +2719,9 @@
     }
     else if (a === "alarm") audibleAlarm();
     else if (a === "install-guide") openLive();
-    else if (a === "magicpix") toggleImageSetting("nightVisionMode", "MagicPix (low-light night vision)");
-    else if (a === "light") toggleImageSetting("whiteLight", "White light");
+    else if (a === "magicpix") toggleImageSetting("nightVisionMode", "Color night");
+    else if (a === "light") toggleLight();
+    else if (a === "camera-link") openCameraLink();
     else if (a === "gallery-more") loadGallery(true);
     else if (a === "library-more") showMoreLibrary();
     else if (a === "more") openMore();

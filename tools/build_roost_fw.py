@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Build a flashable Roost firmware from YOUR OWN stock VicoHome .fw.
 
-    python tools/build_roost_fw.py stock.fw [-o roost.fw] [--card roost-sd-card.zip]
+    python tools/build_roost_fw.py stock.fw [-o roost.fw] [--card roost-sd-card.zip] [--scrub]
 
+Roost's own page does the same: User > Firmware.
 Standard library only, so it runs on Windows, Linux and macOS without squashfs-tools or zip.
 Checked against T23ZN-Aiw4211L 1.19.900. It refuses other images unless --any-version is given.
 
 What changes, and only this:
   * system.bin: adds /roost and two small scripts in /bin. The stock dev_app is moved to
     /roost/dev_app; its compressed bytes and everybody else's are kept exactly as they were.
+    With --scrub, VicoHome's addresses are taken out of dev_app as well (see scrub_dev_app.py).
   * FW.md5: the new checksum of system.bin.
   * header: length of the upgrade archive, and the build number of "system".
 
@@ -38,7 +40,11 @@ import zlib
 from io import BytesIO
 from pathlib import Path
 
-FILES = Path(__file__).resolve().parent.parent / "server" / "camera_files"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scrub_dev_app import scrub as scrub_dev_app  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+FILES = next((p for p in (REPO / "server" / "camera_files", REPO / "camera_files") if p.is_dir()), REPO / "server" / "camera_files")
 PASSWORD = b"cg121~20"  # literal in the stock updater: miniunz -p cg121~20
 HEADER = 200
 MAGIC = 0x11AB6689
@@ -127,6 +133,18 @@ class Squash:
         return node
 
 
+    def content(self, node: dict) -> bytes:
+        """A file's contents. Only for files that do not share their last block with others."""
+        if node["frag"] != NONE:
+            raise SystemExit("unexpected layout of system.bin")
+        out, at = b"", node["start"]
+        for size in node["blocks"]:
+            raw = self.raw[at:at + (size & 0xFFFFFF)]
+            out += raw if size >> 24 else lzma.decompress(raw)
+            at += size & 0xFFFFFF
+        return out[:node["size"]]
+
+
 def meta_blocks(data: bytes) -> tuple[bytes, list[int]]:
     """Pack bytes into 8 KiB metadata blocks. Returns the packed bytes and each block's offset."""
     out, offs = bytearray(), []
@@ -136,6 +154,29 @@ def meta_blocks(data: bytes) -> tuple[bytes, list[int]]:
         offs.append(len(out))
         out += struct.pack("<H", len(c)) + c if len(c) < len(part) else struct.pack("<H", 0x8000 | len(part)) + part
     return bytes(out), offs
+
+
+def drop_data(sq: Squash, root: dict, old: dict) -> None:
+    """Cut the blocks of a file that is being replaced out of the image, so its new version fits."""
+    start, size = old["start"], sum(b & 0xFFFFFF for b in old["blocks"])
+
+    def shift(node):
+        for k in node.get("kids", {}).values():
+            shift(k)
+        if node.get("blocks") and node is not old:
+            if start <= node["start"] < start + size:
+                raise SystemExit("unexpected layout of system.bin")
+            if node["start"] > start:
+                node["start"] -= size
+    shift(root)
+    frags = bytearray(sq.frags)
+    for i in range(0, len(frags), 16):
+        at = struct.unpack_from("<Q", frags, i)[0]
+        if at > start:
+            struct.pack_into("<Q", frags, i, at - size)
+    sq.frags = bytes(frags)
+    sq.raw = sq.raw[:start] + sq.raw[start + size:sq.inot]
+    sq.inot = len(sq.raw)
 
 
 def write_squash(sq: Squash, root: dict) -> bytes:
@@ -332,7 +373,7 @@ exit 0
 """
 
 
-def add_roost(sq: Squash, conf: bytes) -> tuple[dict, str]:
+def add_roost(sq: Squash, conf: bytes, scrub: bool = False) -> tuple[dict, str]:
     root = sq.root
     bin_ = root["kids"].get("bin", {}).get("kids", {})
     if "dev_app" not in bin_ or "roost" in root["kids"]:
@@ -352,11 +393,19 @@ def add_roost(sq: Squash, conf: bytes) -> tuple[dict, str]:
         "roost.conf": file(conf, 0o600),
         "hardware_test.conf": file(text(FILES / "hardware_test.conf"), 0o644),
     }
+    stock_app = bin_["dev_app"]
+    if scrub:
+        try:
+            clean = scrub_dev_app(sq.content(stock_app))
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        drop_data(sq, root, stock_app)
+        stock_app = file(clean)
     # Shown in Roost, and changes whenever something in here changes.
-    mark = hashlib.sha256(b"".join(files[k]["data"] for k in sorted(files)) + DEV_APP).hexdigest()[:8]
+    mark = hashlib.sha256(b"".join(files[k]["data"] for k in sorted(files)) + DEV_APP + b"scrub" * scrub).hexdigest()[:8]
     files["build"] = file(f"roost-{mark}".encode(), 0o644)
     root["kids"]["roost"] = {"mode": 0o755, "uid": 0, "gid": 0, "mtime": sq.mtime,
-                             "kids": {"dev_app": bin_["dev_app"], **files}}
+                             "kids": {"dev_app": stock_app, **files}}
     bin_["dev_app"] = file(DEV_APP)
     bin_["addx_webrtc_run"] = file(NO_WEBRTC)  # /system/bin comes first in PATH, so this one wins
     return root, f"roost-{mark}"
@@ -369,30 +418,14 @@ def split(fw: bytes) -> tuple[bytes, bytes, bytes]:
     return fw[:HEADER], fw[HEADER:HEADER + rec], fw[HEADER + rec:]
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("stock", type=Path)
-    ap.add_argument("-o", "--out", type=Path)
-    ap.add_argument("--card", type=Path, help="roost-sd-card.zip from Roost: build its settings and key in")
-    ap.add_argument("--any-version", action="store_true", help="accept an image this tool was not checked against")
-    a = ap.parse_args()
-    if a.card:
-        with zipfile.ZipFile(a.card) as z:
-            conf = z.read("roost/roost.conf").replace(b"\r\n", b"\n")
-        if not re.search(rb"(?m)^key=[0-9a-f]{64}$", conf):
-            raise SystemExit("that zip file has no camera key in it")
-    else:
-        conf = (FILES / "roost" / "roost.conf").read_bytes().replace(b"\r\n", b"\n")
-    out = a.out or a.stock.with_name("roost-firmware.fw")
-    if out.resolve() == a.stock.resolve():
-        raise SystemExit("refusing to overwrite the stock firmware")
-    fw = a.stock.read_bytes()
-    if hashlib.md5(fw).hexdigest() != KNOWN_MD5 and not a.any_version:
-        raise SystemExit("this is not the 1.19.900 image this tool was checked against (see --any-version)")
+def build(fw: bytes, conf: bytes, scrub: bool = False, any_version: bool = False) -> tuple[bytes, dict]:
+    """Returns the finished firmware and a short report. Raises SystemExit with the reason if it cannot."""
+    if hashlib.md5(fw).hexdigest() != KNOWN_MD5 and not any_version:
+        raise SystemExit("this is not the stock 1.19.900 firmware file this builder was checked against")
     header, recovery, upgrade = split(fw)
     stock = read_zip(upgrade)
     sq = Squash(stock["upgrade/system.bin"])
-    tree, build = add_roost(sq, conf)
+    tree, name = add_roost(sq, conf, scrub)
     system = write_squash(sq, tree)
     if len(system) > SYSTEM_PARTITION:
         raise SystemExit("system.bin does not fit the partition")
@@ -417,10 +450,31 @@ def main() -> int:
     if (r != recovery or bad or changed != ["upgrade/FW.md5", "upgrade/system.bin"] or back.keys() != stock.keys()
             or any(not (0x84 <= i < 0x88 or 0x9C <= i < 0xA0) for i in diff) or h[0xA4]):
         raise SystemExit("self-check failed, nothing written")
+    return result, {"md5": hashlib.md5(result).hexdigest(), "size": len(result), "system_bytes": len(system),
+                    "system_free": SYSTEM_PARTITION - len(system), "changed": changed, "build": name, "scrubbed": scrub}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stock", type=Path)
+    ap.add_argument("-o", "--out", type=Path)
+    ap.add_argument("--card", type=Path, help="roost-sd-card.zip from Roost: build its settings and key in")
+    ap.add_argument("--scrub", action="store_true", help="also take VicoHome's addresses out of the camera program")
+    ap.add_argument("--any-version", action="store_true", help="accept an image this tool was not checked against")
+    a = ap.parse_args()
+    if a.card:
+        with zipfile.ZipFile(a.card) as z:
+            conf = z.read("roost/roost.conf").replace(b"\r\n", b"\n")
+        if not re.search(rb"(?m)^key=[0-9a-f]{64}$", conf):
+            raise SystemExit("that zip file has no camera key in it")
+    else:
+        conf = (FILES / "roost" / "roost.conf").read_bytes().replace(b"\r\n", b"\n")
+    out = a.out or a.stock.with_name("roost-firmware.fw")
+    if out.resolve() == a.stock.resolve():
+        raise SystemExit("refusing to overwrite the stock firmware")
+    result, report = build(a.stock.read_bytes(), conf, a.scrub, a.any_version)
     out.write_bytes(result)
-    print(json.dumps({"output": str(out), "md5": hashlib.md5(result).hexdigest(), "size": len(result),
-                      "system_bytes": len(system), "system_free": SYSTEM_PARTITION - len(system),
-                      "changed": changed, "build": build, "contains_key": bool(a.card)}, indent=2))
+    print(json.dumps({"output": str(out), **report, "contains_key": bool(a.card)}, indent=2))
     return 0
 
 

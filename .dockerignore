@@ -1,0 +1,11 @@
+.git
+data
+**/__pycache__
+**/*.pyc
+.env
+*.fw
+*.bin
+*.lzo
+work
+build
+out
