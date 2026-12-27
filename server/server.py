@@ -1542,7 +1542,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body_limit(self) -> int:
         path = urlparse(self.path).path
-        if path == "/api/ota/firmware" or path.startswith("/api/dc/video/"):
+        if path in ("/api/ota/firmware", "/api/ota/build") or path.startswith("/api/dc/video/"):
             return 64 * 1024 * 1024
         return 32 * 1024 * 1024
 

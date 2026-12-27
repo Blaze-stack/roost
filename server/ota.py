@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from fw_builder import BuilderError, build_custom_fw, validate_request
 from fw_validate import FwValidationError, validate_fw
 from ota_pb import (
     decode_ota_finish,
@@ -49,7 +50,10 @@ CREATE TABLE IF NOT EXISTS firmware (
     sha256 TEXT NOT NULL,
     external_url TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
-    uploaded_at REAL NOT NULL
+    uploaded_at REAL NOT NULL,
+    mode TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    base_version TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS cameras (
     id TEXT PRIMARY KEY,
@@ -110,7 +114,9 @@ def camera_cloud_path(path: str) -> bool:
 
 
 def ota_admin_path(path: str) -> bool:
-    if path == "/api/ota/firmware" or path.startswith("/api/ota/firmware/"):
+    if path in ("/api/ota/firmware", "/api/ota/build"):
+        return True
+    if path.startswith("/api/ota/firmware/"):
         return True
     return bool(re.fullmatch(r"/api/cameras/[^/]+/ota/(deploy|status|cancel)", path))
 
@@ -154,6 +160,15 @@ class OtaHub:
         self._conn.row_factory = sqlite3.Row
         with self.lock:
             self._conn.executescript(SCHEMA)
+            for column, decl in (
+                ("mode", "TEXT NOT NULL DEFAULT ''"),
+                ("target", "TEXT NOT NULL DEFAULT ''"),
+                ("base_version", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                try:
+                    self._conn.execute("ALTER TABLE firmware ADD COLUMN %s %s" % (column, decl))
+                except sqlite3.OperationalError:
+                    pass
             self._conn.commit()
         self._ensure_default_camera()
 
@@ -310,7 +325,18 @@ class OtaHub:
             row = self._conn.execute("SELECT * FROM firmware WHERE id = ?", (fw_id,)).fetchone()
         return dict(row) if row else None
 
-    def save_firmware(self, blob: bytes, filename: str, notes: str = "", external_url: str = "") -> dict:
+    def firmware_file(self, fw_id: str) -> Path | None:
+        if not re.fullmatch(r"[A-Za-z0-9]{8,32}", fw_id or ""):
+            return None
+        path = self.fw_dir / (fw_id + ".fw")
+        return path if path.is_file() else None
+
+    def firmware_bytes(self, fw_id: str) -> bytes | None:
+        path = self.firmware_file(fw_id)
+        return path.read_bytes() if path else None
+
+    def save_firmware(self, blob: bytes, filename: str, notes: str = "", external_url: str = "",
+                      extra: dict | None = None) -> dict:
         if len(blob) > MAX_FW_BYTES:
             raise FwValidationError("firmware is too large")
         info = validate_fw(blob)
@@ -332,13 +358,18 @@ class OtaHub:
             "external_url": (external_url or "").strip(),
             "notes": notes or "",
             "uploaded_at": time.time(),
+            "mode": str((extra or {}).get("mode") or ""),
+            "target": str((extra or {}).get("target") or ""),
+            "base_version": str((extra or {}).get("base_version") or ""),
         }
         with self.lock:
             self._conn.execute(
                 """INSERT INTO firmware(id, filename, version, build_date, system_build, size, md5, sha256,
-                   external_url, notes, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   external_url, notes, uploaded_at, mode, target, base_version)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (rec["id"], rec["filename"], rec["version"], rec["build_date"], rec["system_build"], rec["size"],
-                 rec["md5"], rec["sha256"], rec["external_url"], rec["notes"], rec["uploaded_at"]),
+                 rec["md5"], rec["sha256"], rec["external_url"], rec["notes"], rec["uploaded_at"],
+                 rec["mode"], rec["target"], rec["base_version"]),
             )
             self._conn.commit()
         return rec
@@ -772,12 +803,27 @@ def handle_admin(handler, method: str, path: str, body: bytes) -> bool:
     if not ota_admin_path(path):
         return False
     hub: OtaHub = handler.state_ota()
-    needed = "viewer" if method in ("GET", "HEAD") else "admin"
+    admin_only = path == "/api/ota/build" or path.endswith("/file")
+    needed = "admin" if admin_only or method not in ("GET", "HEAD") else "viewer"
     if handler._require(needed) is None:
         return True
 
     if path == "/api/ota/firmware" and method == "GET":
         handler._json(200, {"firmware": hub.list_firmware(), "cameras": hub.list_cameras()})
+        return True
+
+    if path == "/api/ota/build" and method == "POST":
+        handle_build(handler, hub, body)
+        return True
+
+    file_match = re.fullmatch(r"/api/ota/firmware/([A-Za-z0-9]{8,32})/file", path)
+    if file_match and method in ("GET", "HEAD"):
+        fw = hub.get_firmware(file_match.group(1))
+        file_path = hub.firmware_file(file_match.group(1))
+        if fw is None or file_path is None:
+            handler._json(404, {"error": "firmware not found"})
+            return True
+        handler._send_file(file_path, "no-store")
         return True
 
     if path == "/api/ota/firmware" and method == "POST":
@@ -809,6 +855,9 @@ def handle_admin(handler, method: str, path: str, body: bytes) -> bool:
 
     if path.startswith("/api/ota/firmware/") and method == "DELETE":
         fw_id = path[len("/api/ota/firmware/"):]
+        if "/" in fw_id:
+            handler._json(404, {"error": "not found"})
+            return True
         result = hub.delete_firmware(fw_id)
         if result == "missing":
             handler._json(404, {"error": "firmware not found"})
@@ -860,6 +909,53 @@ def handle_admin(handler, method: str, path: str, body: bytes) -> bool:
         return True
     handler._json(405, {"error": "method not allowed"})
     return True
+
+
+def handle_build(handler, hub: OtaHub, body: bytes) -> None:
+    ctype = handler.headers.get("Content-Type") or ""
+    stock = b""
+    payload: dict = {}
+    if "multipart/form-data" in ctype:
+        parsed = parse_multipart(body, ctype)
+        stock = parsed.get("file") or b""
+        payload = {k: v for k, v in parsed.items() if k not in ("file",)}
+    elif body[:1] == b"{":
+        payload = _json_obj(body)
+    else:
+        handler._json(400, {"error": "send multipart form data or JSON with firmware_id"})
+        return
+    try:
+        spec = validate_request(payload)
+    except BuilderError as exc:
+        handler._json(400, {"error": str(exc)})
+        return
+    if not stock and spec["firmware_id"]:
+        stock = hub.firmware_bytes(spec["firmware_id"]) or b""
+        stored = hub.get_firmware(spec["firmware_id"])
+        if stored and not payload.get("filename"):
+            spec["filename"] = stored.get("filename") or spec["filename"]
+    if not stock:
+        handler._json(400, {"error": "upload a stock .fw or choose a stored firmware build"})
+        return
+    try:
+        built, info = build_custom_fw(stock, spec)
+        rec = hub.save_firmware(
+            built,
+            "roost-%s-%s.fw" % (spec["mode"], spec["host"].replace(".", "-")),
+            notes="Built in %s mode for %s" % (spec["mode"], spec["origin"]),
+            extra=info,
+        )
+    except BuilderError as exc:
+        handler._json(400, {"error": str(exc)})
+        return
+    except FwValidationError as exc:
+        handler._json(400, {"error": str(exc)})
+        return
+    except FileNotFoundError as exc:
+        handler._json(500, {"error": str(exc)})
+        return
+    rec["download_path"] = "/api/ota/firmware/%s/file" % rec["id"]
+    handler._json(200, {"ok": True, "firmware": rec})
 
 
 def parse_multipart(body: bytes, content_type: str) -> dict:

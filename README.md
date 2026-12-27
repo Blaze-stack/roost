@@ -153,6 +153,8 @@ bypass, Range downloads, and the `recovery_app` CA note.
 | GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
 | GET / POST | `/api/ota/firmware` | List or upload validated `.fw` builds (admin) |
 | DELETE | `/api/ota/firmware/<id>` | Delete an unused firmware build |
+| POST | `/api/ota/build` | Build a custom `.fw` from a stock image (admin) |
+| GET | `/api/ota/firmware/<id>/file` | Download a stored `.fw` for SD-card flashing |
 | POST | `/api/cameras/<id>/ota/deploy` | Queue a remote firmware update |
 | GET | `/api/cameras/<id>/ota/status` | Camera firmware version and OTA job status |
 | POST | `/api/cameras/<id>/ota/cancel` | Cancel a pending OTA job |

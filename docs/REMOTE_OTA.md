@@ -77,6 +77,22 @@ Deploy is refused when the package `system_build` matches the camera's
 installed `system_build`, unless you pass `force: true`. `recovery_app`
 silently skips flashing `system.bin` when those three bytes match.
 
+## Web firmware builder
+
+**User > Firmware & OTA Updates** can build a custom `.fw` from your own stock
+image. Choose **Remote URL** to point the camera at a public HTTPS hostname
+behind Cloudflare Tunnel or a reverse proxy, or **Local LAN only** to keep
+traffic on a LAN IPv4 address. The builder writes a unique `system_build`,
+validates the result, and stores it for Download or Deploy via OTA.
+
+`POST /api/ota/build` accepts multipart form data or JSON with `firmware_id`.
+`GET /api/ota/firmware/<id>/file` downloads a stored build for SD-card flashing.
+Both routes require the same admin auth as the other OTA management APIs.
+
+The Docker image installs `squashfs-tools`, `zip`, `unzip`, `ca-certificates`
+and `openssl`, and copies the firmware tools and overlay so the builder works
+inside the container.
+
 ## Using the dashboard
 
 Open **User > Firmware & OTA Updates** to:

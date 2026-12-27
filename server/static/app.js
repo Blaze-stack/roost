@@ -354,6 +354,7 @@
     library: { type: "all", clips: [], snaps: [], items: [], shown: 0 },
     patterns: null,
     trendDays: 7,
+    lastFwBuild: null,
   };
   const PATTERN_DAYS = 30;
   const GALLERY_PAGE = 60;
@@ -1798,6 +1799,12 @@
     }
     const builds = (r.data && r.data.firmware) || [];
     const cameras = (r.data && r.data.cameras) || [];
+    let remoteUrl = "";
+    try {
+      const remote = await api("/api/remote");
+      if (remote.ok && remote.data && remote.data.url) remoteUrl = remote.data.url;
+    } catch (e) { remoteUrl = ""; }
+    if (!remoteUrl && location.protocol === "https:") remoteUrl = location.origin;
     const cameraCards = cameras.map((cam) => {
       const job = cam.current_job || {};
       const active = ["pending", "requested", "downloading", "rebooting"].includes(job.status);
@@ -1819,10 +1826,11 @@
     }).join("") || '<div class="card pad"><p class="muted">No camera has checked in yet. After a flashed camera reaches this Roost, it appears here.</p></div>';
 
     const rows = builds.map((fw) =>
-      '<tr><td data-label="Version">' + esc(fw.version) + '</td><td data-label="SystemBuild"><code>' + esc(fw.system_build) + '</code></td><td class="num" data-label="Size">' + esc(fmtBytes(fw.size)) +
+      '<tr><td data-label="Version">' + esc(fw.version) + (fw.mode ? '<div class="muted small">' + esc(fw.mode) + (fw.target ? " · " + fw.target : "") + "</div>" : "") + '</td><td data-label="SystemBuild"><code>' + esc(fw.system_build) + '</code></td><td class="num" data-label="Size">' + esc(fmtBytes(fw.size)) +
       '</td><td data-label="MD5"><code>' + esc((fw.md5 || "").slice(0, 12)) + '…</code></td><td data-label="Uploaded">' + esc(fmtWhen(fw.uploaded_at)) +
-      "</td><td>" + (admin ? '<button class="btn" data-del-fw="' + esc(fw.id) + '" type="button">Delete</button>' : "") + "</td></tr>"
+      "</td><td>" + (admin ? '<a class="btn" href="/api/ota/firmware/' + esc(fw.id) + '/file">Download .fw</a> <button class="btn" data-del-fw="' + esc(fw.id) + '" type="button">Delete</button>' : "") + "</td></tr>"
     ).join("") || '<tr><td colspan="6" class="muted">No firmware uploaded yet.</td></tr>';
+    const storedOpts = builds.map((fw) => '<option value="' + esc(fw.id) + '">' + esc(fw.version || fw.filename) + " · " + esc(fw.system_build) + "</option>").join("");
 
     view.innerHTML =
       '<div class="banner info">' + icon("shield") + "<div>Cameras download firmware over HTTPS. <code>recovery_app</code> only trusts Amazon/DigiCert CAs, so paste an S3/CloudFront URL if this Roost certificate is Let's Encrypt or Google Trust Services. Local token URLs still work for the <code>dev_app</code> Range prefetch.</div></div>" +
@@ -1833,7 +1841,28 @@
           '<label class="field">Release notes<textarea id="fw-notes" rows="2" placeholder="Optional notes for this build"></textarea></label>' +
           '<label class="field">External HTTPS download URL<input id="fw-url" placeholder="https://cdn.example.com/camera.fw" inputmode="url" autocapitalize="none"></label>' +
           '<p class="muted small">Leave the URL empty to serve the file from Roost at a token-gated <code>/api/ota/download/…</code> address.</p>' +
-          '<p class="form-error" id="fw-error" hidden></p></div>'
+          '<p class="form-error" id="fw-error" hidden></p></div>' +
+          '<div class="card pad"><div class="card-title"><h3>Build Custom Firmware</h3></div>' +
+          '<p class="muted small">Build a Roost-ready <code>.fw</code> from your own stock image. Remote URL mode uses public CAs, DNS <code>1.1.1.1</code> and NTP <code>pool.ntp.org</code>. Local LAN mode stays on your network.</p>' +
+          '<div class="seg" id="fw-mode">' +
+            '<button data-mode="remote" class="on" aria-pressed="true" type="button">Remote URL</button>' +
+            '<button data-mode="local" aria-pressed="false" type="button">Local LAN only</button>' +
+          "</div>" +
+          '<label class="field" id="fw-remote-field">Public HTTPS URL or hostname<input id="fw-target-remote" value="' + esc(remoteUrl) + '" placeholder="https://roost.example.com" inputmode="url" autocapitalize="none"></label>' +
+          '<label class="field" id="fw-local-field" hidden>Local LAN IPv4<input id="fw-target-local" placeholder="192.168.1.20" inputmode="decimal"></label>' +
+          '<label class="field" id="fw-port-field" hidden>Port<input id="fw-port" type="number" min="1" max="65535" value="8787"></label>' +
+          '<label class="field">Base stock firmware<select id="fw-base"><option value="">Upload a stock .fw below</option>' + storedOpts + "</select></label>" +
+          '<div class="dropzone" id="fw-stock-drop" tabindex="0" role="button" aria-label="Choose or drop a stock .fw file">' + icon("upload") + "<strong>Drop a stock .fw here</strong><span>or click to choose the base image</span></div>" +
+          '<input type="file" id="fw-stock-file" accept=".fw,application/octet-stream" hidden>' +
+          '<p class="muted small" id="fw-stock-name">No stock file selected.</p>' +
+          '<details class="tunnel-help"><summary>Advanced settings</summary>' +
+            '<label class="field">DNS<input id="fw-dns" value="1.1.1.1" autocapitalize="none"></label>' +
+            '<label class="field">NTP<input id="fw-ntp" value="pool.ntp.org" autocapitalize="none"></label>' +
+            '<label class="field">Custom CA PEM<textarea id="fw-ca" rows="4" placeholder="Optional PEM certificate for Local LAN mode"></textarea></label>' +
+          "</details>" +
+          '<p class="form-error" id="fw-build-error" hidden></p>' +
+          '<div class="row"><button class="btn primary" id="fw-build" type="button">Build firmware</button><span class="muted small" id="fw-build-status"></span></div>' +
+          '<div id="fw-build-result">' + (S.lastFwBuild ? ('<p class="muted small">Built ' + esc(S.lastFwBuild.version || "") + " · SystemBuild " + esc(S.lastFwBuild.system_build || "") + '</p><div class="row"><a class="btn primary" href="/api/ota/firmware/' + esc(S.lastFwBuild.id) + '/file">Download .fw</a><button class="btn" data-deploy-built="' + esc(S.lastFwBuild.id) + '" type="button">Deploy via OTA</button></div>') : "") + "</div></div>"
         : '<div class="banner">' + icon("key") + "<div>Sign in as an admin to upload or deploy firmware.</div></div>") +
       '<div class="section-title">Cameras</div>' + cameraCards +
       '<div class="card pad"><div class="card-title"><h3>Stored builds</h3></div><div class="table-wrap"><table class="data fw-table"><thead><tr><th>Version</th><th>SystemBuild</th><th>Size</th><th>MD5</th><th>Uploaded</th><th></th></tr></thead><tbody>' +
@@ -1897,6 +1926,84 @@
       toast(r.ok ? "OTA cancelled" : r.error, !r.ok);
       if (r.ok) renderFirmware();
     }));
+    bindFirmwareBuilder();
+  }
+
+  function bindFirmwareBuilder() {
+    const modeBox = $("#fw-mode");
+    if (!modeBox) return;
+    let mode = "remote";
+    let stockFile = null;
+    const setMode = (next) => {
+      mode = next;
+      $$("[data-mode]", modeBox).forEach((b) => {
+        const on = b.dataset.mode === mode;
+        b.classList.toggle("on", on);
+        b.setAttribute("aria-pressed", on);
+      });
+      const remote = $("#fw-remote-field"), local = $("#fw-local-field"), port = $("#fw-port-field");
+      if (remote) remote.hidden = mode !== "remote";
+      if (local) local.hidden = mode !== "local";
+      if (port) port.hidden = mode !== "local";
+    };
+    $$("[data-mode]", modeBox).forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+    const dz = $("#fw-stock-drop"), input = $("#fw-stock-file");
+    const pick = (file) => {
+      stockFile = file || null;
+      const name = $("#fw-stock-name");
+      if (name) name.textContent = stockFile ? stockFile.name : "No stock file selected.";
+    };
+    if (dz && input) {
+      dz.addEventListener("click", () => input.click());
+      dz.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } });
+      ["dragenter", "dragover"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("over"); }));
+      ["dragleave", "drop"].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("over"); }));
+      dz.addEventListener("drop", (e) => { const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if (f) pick(f); });
+      input.addEventListener("change", () => { if (input.files && input.files[0]) pick(input.files[0]); });
+    }
+    const buildBtn = $("#fw-build");
+    if (!buildBtn) return;
+    buildBtn.addEventListener("click", async () => {
+      const err = $("#fw-build-error"), status = $("#fw-build-status"), result = $("#fw-build-result");
+      if (err) err.hidden = true;
+      const baseId = ($("#fw-base") && $("#fw-base").value) || "";
+      if (!stockFile && !baseId) {
+        if (err) { err.hidden = false; err.textContent = "Upload a stock .fw or choose a stored build."; }
+        return;
+      }
+      const fd = new FormData();
+      fd.set("mode", mode);
+      fd.set("target", mode === "remote" ? (($("#fw-target-remote") && $("#fw-target-remote").value.trim()) || "") : (($("#fw-target-local") && $("#fw-target-local").value.trim()) || ""));
+      if (mode === "local" && $("#fw-port")) fd.set("port", $("#fw-port").value);
+      if ($("#fw-dns")) fd.set("dns", $("#fw-dns").value.trim());
+      if ($("#fw-ntp")) fd.set("ntp", $("#fw-ntp").value.trim());
+      if ($("#fw-ca") && $("#fw-ca").value.trim()) fd.set("ca_pem", $("#fw-ca").value);
+      if (baseId) fd.set("firmware_id", baseId);
+      if (stockFile) fd.set("file", stockFile, stockFile.name);
+      buildBtn.disabled = true;
+      if (status) status.textContent = "Building firmware… this can take a minute.";
+      const r = await api("/api/ota/build", { method: "POST", body: fd });
+      buildBtn.disabled = false;
+      if (!r.ok) {
+        if (status) status.textContent = "";
+        if (err) { err.hidden = false; err.textContent = r.error || "Build failed"; }
+        toast(r.error || "Build failed", true);
+        return;
+      }
+      const fw = r.data.firmware;
+      S.lastFwBuild = fw;
+      toast("Firmware built and stored");
+      renderFirmware();
+    });
+    const dep = $("[data-deploy-built]");
+    if (dep) dep.addEventListener("click", async () => {
+      const cam = ((await api("/api/ota/firmware")).data || {}).cameras || [];
+      const target = cam[0] && cam[0].id;
+      if (!target) { toast("No camera has checked in yet", true); return; }
+      const deployed = await api("/api/cameras/" + encodeURIComponent(target) + "/ota/deploy", { method: "POST", json: { firmware_id: dep.dataset.deployBuilt } });
+      toast(deployed.ok ? "OTA job queued" : deployed.error, !deployed.ok);
+      if (deployed.ok) renderFirmware();
+    });
   }
 
   function renderUser() {

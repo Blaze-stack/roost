@@ -1,6 +1,8 @@
 services:
   roost:
-    build: .
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
     container_name: roost
     restart: unless-stopped
     ports:
