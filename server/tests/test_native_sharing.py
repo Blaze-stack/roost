@@ -103,6 +103,22 @@ class NativeFeatureTests(unittest.TestCase):
         status, body = call(self.base + "/api/settings", {"pir": {"pirSensitivity": "extreme"}}, method="PUT")
         self.assertEqual(status, 400)
 
+    def test_battery_saver_hours(self):
+        from native_features import default_settings, may_sleep, merge_settings
+        s = default_settings()
+        thursday = 0  # 1 January 1970, 00:00 UTC
+        self.assertTrue(may_sleep(s, thursday))
+        night = [{"startHour": 22, "startMinute": 0, "endHour": 6, "endMinute": 30}]
+        s = merge_settings(s, {"power": {"batterySaver": "schedule"}, "sleep": {"plans": [{"weekday": 4, "periods": night}], "utcOffset": 0}})
+        at = lambda hours: may_sleep(s, thursday + hours * 3600)
+        self.assertEqual([at(h) for h in (5, 21.9, 22, 29, 30.4, 30.6, 46)], [False, False, True, True, True, False, False])
+        s = merge_settings(s, {"sleep": {"utcOffset": -360}})  # six hours behind
+        self.assertEqual([at(h) for h in (22, 28.1, 36, 37)], [False, True, True, False])
+        s = merge_settings(s, {"power": {"batterySaver": "never"}})
+        self.assertFalse(at(23))
+        with self.assertRaises(ValueError):
+            merge_settings(s, {"power": {"batterySaver": "sometimes"}})
+
     def test_power_and_sd_telemetry(self):
         status, body = call(self.base + "/api/events", {
             "event": "status",

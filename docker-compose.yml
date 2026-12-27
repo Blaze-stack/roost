@@ -7,6 +7,7 @@ services:
     restart: unless-stopped
     ports:
       - "8787:8787"
+      - "8788:8788" # for the Wi-Fi chip of a sleeping camera
     # Copy .env.example to .env if you want environment overrides.
     environment:
       ROOST_CONFIG: /app/config.yaml

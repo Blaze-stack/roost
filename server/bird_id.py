@@ -7,6 +7,7 @@ Backends, tried when configured and installed:
     iNaturalist-style checkpoints when transformers can load them
   - speciesnet: the optional SpeciesNet package, if installed
   - openai: an OpenAI-compatible vision chat endpoint
+  - roost: the classifier that comes with Roost (bird_look.py). It needs only NumPy
   - pending: no model is available; visits stay in pending review
 
 Missing libraries, missing weights, and backend errors never raise out of
@@ -21,6 +22,8 @@ import json
 import os
 import urllib.request
 from pathlib import Path
+
+import bird_look
 
 
 def _load_labels(path: str) -> list[str]:
@@ -73,6 +76,7 @@ class BirdIdentifier:
         self._hf = None
         self._onnx = None
         self._tflite = None
+        self._own = bird_look.Looker(str(self.cfg.get("timezone") or ""))
 
     def requested_backend(self) -> str:
         return str(self.cfg.get("bird_backend") or os.environ.get("ROOST_BIRD_BACKEND") or "auto").strip().lower()
@@ -85,7 +89,7 @@ class BirdIdentifier:
             "active": active,
             "available": available,
             "mode": "pending-review" if active == "pending" else "classify",
-            "supports": ["onnx", "tflite", "huggingface", "speciesnet", "openai", "pending"],
+            "supports": ["onnx", "tflite", "huggingface", "speciesnet", "openai", "roost", "pending"],
             "note": (
                 "No classifier weights are installed. Visits are saved for manual review."
                 if active == "pending"
@@ -105,6 +109,8 @@ class BirdIdentifier:
             found.append("speciesnet")
         if self._openai_ready():
             found.append("openai")
+        if bird_look.available():
+            found.append("roost")
         found.append("pending")
         return found
 
@@ -112,7 +118,7 @@ class BirdIdentifier:
         requested = self.requested_backend()
         available = self.available_backends()
         if requested in ("", "auto"):
-            for name in ("onnx", "tflite", "huggingface", "speciesnet", "openai"):
+            for name in ("onnx", "tflite", "huggingface", "speciesnet", "openai", "roost"):
                 if name in available:
                     return name
             return "pending"
@@ -177,6 +183,8 @@ class BirdIdentifier:
         backend = self.active_backend()
         if not image_bytes:
             return self._pending(backend, "no image")
+        if backend == "roost":
+            return self._look(lambda: self._own.picture(image_bytes))
         try:
             if backend == "onnx":
                 return self._identify_onnx(image_bytes)
@@ -191,6 +199,20 @@ class BirdIdentifier:
         except Exception as exc:
             return self._pending(backend, "%s: %s" % (type(exc).__name__, exc))
         return self._pending("pending", "no classifier configured")
+
+    def looks_at_recordings(self) -> bool:
+        return self.active_backend() == "roost"
+
+    def identify_recording(self, path: Path, still: Path) -> dict:
+        """Look at a whole recording, and save the frame that shows the visitor best."""
+        return self._look(lambda: self._own.recording(path, still))
+
+    def _look(self, look) -> dict:
+        try:
+            ranked = look()
+        except Exception as exc:
+            return self._pending("roost", "%s: %s" % (type(exc).__name__, exc))
+        return self._result("roost", ranked) if ranked else self._pending("roost", "no bird found")
 
     def _pending(self, backend: str, reason: str) -> dict:
         return {

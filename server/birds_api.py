@@ -48,7 +48,7 @@ except Exception:  # pragma: no cover - db always ships with Roost
 
 JSON_TYPE = "application/json"
 MODEL_FILE = "birds_model.json"
-BACKENDS = ["auto", "onnx", "tflite", "huggingface", "speciesnet", "openai", "pending"]
+BACKENDS = ["auto", "onnx", "tflite", "huggingface", "speciesnet", "openai", "roost", "pending"]
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
 DEFAULT_AUTO_VERIFY_THRESHOLD = 0.9
 MAX_BULK = 5000  # visits confirmed or reopened by one bulk request

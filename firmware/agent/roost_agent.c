@@ -6,9 +6,11 @@
  *  2. Talks to Roost: directly on the home network when Roost answers there, otherwise through
  *     Roost's own web address (url=) over HTTPS. Every request and every answer is signed with
  *     the camera's key, so orders and updates are only taken from the real Roost.
- *  3. Uploads new recordings, sends live video while somebody is watching, restarts the camera
- *     and installs updates when Roost says so.
- *  4. Switches the light, sounds the siren and changes camera settings, by talking to the stock
+ *  3. Uploads new recordings, sends live video with sound while somebody is watching, plays what
+ *     they say, restarts the camera and installs updates when Roost says so.
+ *  4. Lets the camera sleep when nobody needs it, with its Wi-Fi chip waiting for Roost's call,
+ *     tells Roost when the motion sensor sees something, and shows it what is on the SD card.
+ *  5. Switches the light, sounds the siren and changes camera settings, by talking to the stock
  *     camera program on the camera itself (see "the stock camera program" below).
  *
  * usage: roost-agent [--trial] roost.conf [fallback.conf ...]   (the first readable file wins)
@@ -23,7 +25,7 @@
 #include <mbedtls/ssl.h>
 #include "certs.h"
 
-#define VERSION "2.1"
+#define VERSION "3.4"
 #define CARD "/tmp/sdcard"
 #define DCIM CARD "/DCIM"
 #define SEEN_FILE CARD "/roost/uploaded.txt"
@@ -93,6 +95,7 @@ static int slurp(const char *path, char *b, int cap) {
     return n;
 }
 static long now(void) { struct timespec t = {0, 0}; sys_clock_gettime(1, &t); return t.sec; }
+static u32 now_ms(void) { struct timespec t = {0, 0}; sys_clock_gettime(1, &t); return (u32)t.sec * 1000u + (u32)(t.nsec / 1000000); }
 static void nap_ms(int ms) { struct timespec t = {ms / 1000, ms % 1000 * 1000000L}; sys_nanosleep(&t); }
 static void nap(int s) { struct timespec t = {s, 0}; sys_nanosleep(&t); }
 
@@ -191,10 +194,10 @@ static int load_conf(int n, char **paths) {
 #define RTF_REJECT 0x200
 #define HALF 0x80u /* 128.0.0.0 in network order */
 #define ALL 0xffffffffu
-static u32 g_gw, g_cloud, g_dns, g_open[8]; static int g_blocked;
+static u32 g_gw, g_cloud, g_cloud2, g_kept, g_dns, g_open[8]; /* g_kept: the web address the chip has */ static int g_blocked;
 
-static int route(int add, u32 dst, u32 mask, u32 gw, int flags) {
-    struct rtentry r; memset(&r, 0, sizeof r);
+static int route_dev(int add, u32 dst, u32 mask, u32 gw, int flags, char *dev) {
+    struct rtentry r; memset(&r, 0, sizeof r); r.dev = dev;
     r.dst.family = r.gateway.family = r.genmask.family = AF_INET;
     r.dst.addr = dst; r.genmask.addr = mask; r.gateway.addr = gw; r.flags = (u16)flags;
     int s = sys_socket(AF_INET, SOCK_DGRAM, 0);
@@ -206,12 +209,36 @@ static int route(int add, u32 dst, u32 mask, u32 gw, int flags) {
 
 /* Puts the block in place and opens single addresses: Roost at home, Roost's web address, and a
  * name server while one is being asked. Addresses no longer needed are closed again. */
+static int route(int add, u32 dst, u32 mask, u32 gw, int flags) { return route_dev(add, dst, mask, gw, flags, 0); }
+
+/* The stock video server answers anyone on the same network, without a password. This program asks it from
+ * inside the camera, so nobody else needs it: refuse to answer the network, except for the router, Roost and
+ * the name server. Two halves again, because they win over the network's own route. If the connection
+ * to Roost is lost with it, it is opened again. */
+static u32 swap(u32 a) { return a << 24 | (a & 0xff00) << 8 | (a >> 8 & 0xff00) | a >> 24; }
+static int g_shut, shut_done; static u32 shut_net, shut_mask; static long shut_retry; /* g_shut: Roost wants it */
+static u32 upper_half(void) { u32 m = swap(shut_mask); return swap(swap(shut_net) | (m & (~m + 1))); }
+static void lan_open(void) {
+    if (!shut_done) return;
+    route(0, shut_net, shut_mask, 0, RTF_UP | RTF_REJECT); route(0, upper_half(), shut_mask, 0, RTF_UP | RTF_REJECT);
+    shut_done = 0;
+}
+static void lan_shut(u32 net, u32 mask, char *dev, const u32 *keep, int n) {
+    u32 half = swap(mask); half |= half >> 1; half = swap(half);
+    if (shut_done && (shut_net != net || shut_mask != half)) lan_open();
+    for (int i = 0; i < n; i++) if (keep[i] && (keep[i] & mask) == net) route_dev(1, keep[i], ALL, 0, RTF_UP | RTF_HOST, dev);
+    if (shut_done) return;
+    shut_net = net; shut_mask = half; shut_done = 1;
+    if (route(1, shut_net, half, 0, RTF_UP | RTF_REJECT) | route(1, upper_half(), half, 0, RTF_UP | RTF_REJECT)) { lan_open(); shut_retry = now() + 600; }
+}
+
 static void guard(void) {
-    static char t[8192];
-    u32 want[3], via[3]; int nw = 0, lo = 0, hi = 0, onlan[3];
+    static char t[8192], dev[16]; u32 net[4], mask[4]; char devs[4][16]; int nets = 0;
+    u32 want[4], via[4]; int nw = 0, lo = 0, hi = 0, onlan[4];
     if (slurp("/proc/net/route", t, sizeof t) < 0) return;
     if (C.server) want[nw++] = C.server;
     if (g_cloud) want[nw++] = g_cloud;
+    if (g_cloud2) want[nw++] = g_cloud2;
     if (g_dns) want[nw++] = g_dns;
     for (int i = 0; i < nw; i++) via[i] = 0, onlan[i] = 0;
     g_gw = 0;
@@ -229,6 +256,10 @@ static void guard(void) {
         u32 d = parse_hex(f[1]), g = parse_hex(f[2]), fl = parse_hex(f[3]), m = parse_hex(f[7]);
         if (fl & RTF_REJECT) { if (m == HALF) { if (d == 0) lo = 1; if (d == HALF) hi = 1; } continue; }
         if (!m) { if (fl & RTF_GATEWAY) g_gw = g; continue; }
+        if (!g && m != ALL && m != HALF && nets < 4) {
+            int k = 0; while (k < 15 && f[0][k] > 32) { devs[nets][k] = f[0][k]; k++; }
+            devs[nets][k] = 0; net[nets] = d; mask[nets++] = m;
+        }
         for (int i = 0; i < nw; i++) {
             if (m == ALL && d == want[i] && g) via[i] = g;
             else if ((want[i] & m) == d && m != HALF) onlan[i] = 1;
@@ -257,6 +288,11 @@ static void guard(void) {
             g_open[j] = want[i];
         }
     }
+    if (!C.block || !g_shut || now() < shut_retry) lan_open();
+    else for (int i = 0; i < nets; i++) if (g_gw && (g_gw & mask[i]) == net[i] && swap(mask[i]) < 0xfffffffcu) {
+        u32 keep[5] = {g_gw}; memcpy(keep + 1, want, (unsigned)nw * 4); memcpy(dev, devs[i], 16);
+        lan_shut(net[i], mask[i], dev, keep, nw + 1);
+    }
 }
 
 /* ---- finding Roost's web address ---------------------------------------------- */
@@ -271,7 +307,12 @@ static int dial(int type, u32 ip, int port, int wait) {
     return s;
 }
 
-static u32 ask_dns(u32 server, const char *name) {
+/* A web address often has several. This program always uses the lowest one and leaves the highest to the
+ * camera's Wi-Fi chip (*last): the chip keeps everything that comes from the address and port it was
+ * given for itself, so sharing one would cut this program off. */
+#define order_of swap
+static u32 ask_dns(u32 server, const char *name, u32 *last) {
+    u32 low = 0, high = 0;
     u8 q[512]; int n = 12, r;
     memset(q, 0, 12); randoms(q, 2); q[2] = 1; q[5] = 1;
     for (const char *p = name; *p; ) {
@@ -294,10 +335,18 @@ static u32 ask_dns(u32 server, const char *name) {
         int type = q[n] << 8 | q[n + 1], l = q[n + 8] << 8 | q[n + 9];
         n += 10;
         if (n + l > r) return 0;
-        if (type == 1 && l == 4) { u32 a; memcpy(&a, q + n, 4); return a; }
+        if (type == 1 && l == 4) {
+            u32 a; memcpy(&a, q + n, 4);
+            if (!low || order_of(a) < order_of(low)) low = a;
+            if (!high || order_of(a) > order_of(high)) high = a;
+        }
         n += l;
     }
-    return 0;
+    if (!low) return 0;
+    if (high == low) high = 0;
+    if (high && low == g_kept) { low = high; high = g_kept; } /* the chip has this one already */
+    *last = high;
+    return low;
 }
 
 static void find_cloud(void) {
@@ -311,7 +360,7 @@ static void find_cloud(void) {
         }
     if (g_gw) s[n++] = g_gw;
     parse_ip("1.1.1.1", &s[n++]); parse_ip("8.8.8.8", &s[n++]);
-    for (int i = 0; i < n && !a; i++) { g_dns = s[i]; guard(); a = ask_dns(s[i], C.host); }
+    for (int i = 0; i < n && !a; i++) { g_dns = s[i]; guard(); a = ask_dns(s[i], C.host, &g_cloud2); }
     g_dns = 0; if (a) g_cloud = a;
     guard();
 }
@@ -466,6 +515,7 @@ static int answer(char sig[65]) {
 /* Sends one request. The body is `size` bytes at `body`, or from the open file `file`.
  * Returns the HTTP status only if the answer was signed by Roost; otherwise a negative error,
  * or the plain status of an unsigned refusal, in which case the content of R must not be used. */
+static int file_from; /* where in the file to start */
 static int ask_once(const char *path, const void *body, int size, int file) {
     static char io[16384], line[512];
     u8 d[32]; char sum[65], sig[65], nonce[33], ok[65]; int e, r, left;
@@ -474,13 +524,13 @@ static int ask_once(const char *path, const void *body, int size, int file) {
     mbedtls_sha256_init(&s); mbedtls_sha256_starts(&s, 0);
     if (file < 0) mbedtls_sha256_update(&s, body, size);
     else {
-        sys_lseek(file, 0, SEEK_SET);
+        sys_lseek(file, file_from, SEEK_SET);
         for (left = size; left > 0; left -= r) {
             r = sys_read(file, io, left < (int)sizeof io ? left : (int)sizeof io);
             if (r <= 0) return -5;
             mbedtls_sha256_update(&s, (u8 *)io, r);
         }
-        sys_lseek(file, 0, SEEK_SET);
+        sys_lseek(file, file_from, SEEK_SET);
     }
     mbedtls_sha256_finish(&s, d); hex(d, 32, sum);
     struct buf b = {line, 0, sizeof line};
@@ -629,6 +679,14 @@ static void ipc_tend(void) {
     if (!g_light && now() >= ipc_until) ipc_close();
 }
 
+static int command(const char *text) { /* one line to the maintenance socket, for example "ss " */
+    struct sockaddr_un a; int s = unix_socket(CMDLINE, &a), e = E_CONTROL;
+    if (s < 0) return s;
+    if (sys_connect(s, &a, sizeof a) >= 0 && sys_send(s, text, len(text)) == len(text)) { e = 0; nap_ms(500); }
+    sys_close(s);
+    return e;
+}
+
 /* list: name=value,name=value ... Checked again here, although it comes from a signed answer. */
 static int store_settings(const char *list) {
     struct sockaddr_un a; char c[96]; int s = unix_socket(CMDLINE, &a), e = 0;
@@ -653,6 +711,241 @@ static int store_settings(const char *list) {
     sys_close(s);
     return e;
 }
+
+/* ---- a look inside the stock program ------------------------------------------------------
+ *
+ * The battery level and the "may I sleep" switch only exist as variables inside dev_app 1.19.900.
+ * They are read from there, never written. Two instructions of the code are compared first, so
+ * another version of the program is left alone.
+ */
+#define APP_BATTERY 0x96b79c   /* u8 percent, u8 flags: bits 4-5 are 0 while power comes in */
+#define APP_VOLTAGE 0x96b79f   /* u16 millivolts. The percentage is worked out from it slowly, and starts over with the camera */
+#define APP_STANDBY 0x9211ec   /* u8: 1 = go to sleep when idle. longlive=1 starts it as 0 */
+static int g_app = -1; static long app_at; /* /proc/<pid>/mem */
+
+static int app_get(u32 at, void *b, int n) {
+    if (g_app < 0 || sys_lseek(g_app, (long)at, SEEK_SET) < 0) return -1;
+    return sys_read(g_app, b, n) == n ? 0 : -1;
+}
+static void app_open(void) {
+    static char d[2048]; char p[32], w[64]; long r; u32 a, b;
+    if (now() < app_at) return;
+    app_at = now() + 5;
+    if (g_app >= 0) sys_close(g_app);
+    g_app = -1;
+    int f = sys_open("/proc", O_RDONLY, 0);
+    if (f < 0) return;
+    while (g_app < 0 && (r = sys_getdents64(f, d, sizeof d)) > 0)
+        for (long at = 0; at < r && g_app < 0; ) {
+            char *name = d + at + 19; at += *(u16 *)(d + at + 16);
+            if (!digit(name[0]) || len(name) > 9) continue;
+            struct buf s = {p, 0, sizeof p}; put(&s, "/proc/"); put(&s, name); int k = s.n;
+            put(&s, "/stat");
+            if (slurp(p, w, sizeof w) <= 0 || !strstr(w, "(dev_app)")) continue;
+            s.n = k; put(&s, "/mem");
+            g_app = (int)sys_open(p, O_RDONLY, 0);
+            if (app_get(0x75692c, &a, 4) || app_get(0x477fb0, &b, 4) || a != 0x906211ec || b != 0x9043b79c) {
+                if (g_app >= 0) sys_close(g_app);
+                g_app = -1;
+            }
+        }
+    sys_close(f);
+}
+static int app_byte(u32 at) {
+    u8 v;
+    if (app_get(at, &v, 1)) { app_open(); if (app_get(at, &v, 1)) return -1; }
+    return v;
+}
+
+/* ---- sleep --------------------------------------------------------------------------------
+ *
+ * The camera's Wi-Fi chip is a small computer of its own. It stays on while the rest of the camera
+ * is off, and keeps one web socket open to the address in /config/websocket_info.json: VicoHome's,
+ * as delivered. A WAKE_UP on that connection switches the camera on. Here the address is Roost's.
+ *
+ * The file is a link into /tmp, so nothing is written to flash, a restart forgets it, and the
+ * saved VicoHome session (websocket_info.json.vico) is never overwritten.
+ *
+ * hardware_test.conf starts the camera with longlive=1: awake until told otherwise. Letting it
+ * sleep flips the switch in memory only, so every start is a start that stays reachable.
+ */
+#define WAKE_FILE "/config/websocket_info.json"
+#define WAKE_REAL "/tmp/roost-wake.json"
+#define SAVER_FILE "/config/roost/saver"   /* there while Roost wants the camera to save its battery */
+#define DAEMON "/tmp/dbus-addx.mcu.daemon"
+#define LOST_SLEEP 300                     /* no Roost for this long after a start: sleep anyway */
+#define LOST_ALARM 1800
+static int g_sleep, g_alone, g_chip = -1, g_down; static long heard; /* g_down: the switch is on */
+
+static u8 chip_msg[0x20f4];
+static void chip_say(const char *what, int question, const void *p, int n) { /* fills in chip_msg */
+    u8 *m = chip_msg;
+    memset(m, 0, sizeof chip_msg);
+    memcpy(m, "\xa5\x5a\xa5\x5a", 4); randoms(m + 4, 3);
+    memcpy(m + 8, "roost", 5); memcpy(m + 0x48, "addx.mcu.daemon", 15); m[0x88] = (u8)question;
+    memcpy(m + 0x8c, what, len(what)); memcpy(m + 0xd0, &n, 4); if (n) memcpy(m + 0xd4, p, n);
+}
+static int chip_send(const char *what, const void *p, int n) { /* a message to the chip's service */
+    u8 *m = chip_msg; struct sockaddr_un a; int s = unix_socket(DAEMON, &a), e = E_CONTROL;
+    if (s < 0) return s;
+    chip_say(what, 0, p, n);
+    if (sys_connect(s, &a, sizeof a) >= 0 && sys_send(s, m, sizeof chip_msg) == (long)sizeof chip_msg) { e = 0; nap_ms(300); }
+    sys_close(s);
+    return e;
+}
+
+static int chip_there(void) { /* whether the service runs. Asked until it does, at most every ten seconds */
+    static int there; static long at; struct sockaddr_un a;
+    if (there || now() < at) return there;
+    at = now() + 10;
+    int s = unix_socket(DAEMON, &a);
+    if (s >= 0) { there = sys_connect(s, &a, sizeof a) >= 0; sys_close(s); }
+    return there;
+}
+
+/* What the chip notices while the camera is on: motion, the button, power. The service keeps a list
+ * of its own for everybody who asks by name, so the stock program misses nothing. Each entry has its
+ * kind at 9 (0 = the motion sensor), a size at 16 and that many bytes from 20. */
+static int g_kinds[32]; static int g_pir = -1; /* whether Roost wants the motion sensor on */
+static int g_moves; /* how often the motion sensor has seen something since this program started */
+static void chip_events(void) {
+    static int s = -1; static long at, retry; struct sockaddr_un a; u8 *m = chip_msg; int n, r, code;
+    if (now() == at || !chip_there()) return;
+    at = now();
+    if (s < 0) {
+        if (now() < retry || (s = unix_socket(DAEMON, &a)) < 0) return;
+        retry = now() + 10;
+        if (sys_connect(s, &a, sizeof a) < 0) { sys_close(s); s = -1; return; }
+    }
+    for (int i = 0; i < 32; i++) {
+        chip_say("method.addx.mcu.get.event.info", 1, 0, 0);
+        n = sys_send(s, m, sizeof chip_msg) == (long)sizeof chip_msg ? 0 : -1;
+        while (n >= 0 && n < (int)sizeof chip_msg) { r = sys_recv(s, m + n, (int)sizeof chip_msg - n); n = r > 0 ? n + r : -1; }
+        if (n < 0 || memcmp(m, "\xa5\x5a\xa5\x5a", 4)) { sys_close(s); s = -1; return; }
+        memcpy(&code, m + 0xcc, 4);
+        if (code < 20 || code > 0x2020) return; /* no more */
+        if (m[0xd4 + 9] < 32) g_kinds[m[0xd4 + 9]]++;
+        if (m[0xd4 + 9] == 0) g_moves++;
+    }
+}
+
+/* The stock program switches the motion sensor off now and then, and counts on VicoHome to have it on again. */
+static void motion_on(void) {
+    static long next; static int moves; u8 on = 1;
+    if (!next) next = now() + 40;
+    if (g_moves != moves) { moves = g_moves; next = now() + 300; }
+    if (g_pir != 1) return;
+    if (now() < next || !chip_there()) return;
+    next = now() + 300;
+    chip_send("signal.addx.mcu.set.pir.switch", &on, 1);
+}
+
+static int json_text(const char *j, const char *name, char *out, int cap) {
+    const char *p = strstr(j, name); int n = 0;
+    if (!p || p[len(name)] != '"' || p[-1] != '"') return 0;
+    for (p += len(name) + 1; *p == ':' || *p == ' ' || *p == '\t'; p++);
+    if (*p++ != '"') return 0;
+    while (*p && *p != '"' && n < cap - 1) if (*p != '\\') out[n++] = *p++; else p++;
+    out[n] = 0;
+    return n;
+}
+/* How the address is written is not documented. Try the way VicoHome's is written, then the others.
+ * Roost says which one the chip answered to. Ways 0-4 lead to Roost on the home network, 5-8 to its
+ * web address, for a camera on another network. */
+#define WAY_WEB 5
+static int chip_web_port(void) { return g_cloud2 || C.cport != 443 ? C.cport : 8443; } /* Cloudflare answers there as well */
+static void wake_address(int way, char *out, int cap) {
+    static char t[1024]; char old[64]; struct buf b = {out, 0, cap}; const char *scheme = "ws://"; int port = 1;
+    if (way == 0 || way == WAY_WEB) {
+        scheme = "wss://"; if (way) port = 0;
+        if (slurp(WAKE_FILE ".vico", t, sizeof t) > 0 && json_text(t, "signalServer", old, sizeof old)) {
+            if (starts(old, "ws://")) scheme = "ws://"; else if (!strstr(old, "://")) scheme = "";
+            const char *h = strstr(old, "://"); h = h ? h + 3 : old;
+            port = strchr(h, ':') != 0;
+        }
+    } else if (way == 2 || way == 6) scheme = "wss://";
+    else if (way == 3) scheme = "";
+    else if (way == 4 || way == 8) { scheme = ""; port = 0; }
+    else if (way == 7) port = 0;
+    put(&b, scheme);
+    if (way < WAY_WEB) putip(&b, C.server); else put(&b, C.host);
+    /* At home Roost has a port of its own for the chip, the next one. See ask_dns() for why. */
+    if (port || (way >= WAY_WEB && way != 7 && chip_web_port() != 443)) { put(&b, ":"); putu(&b, way < WAY_WEB ? C.port + 1 : chip_web_port()); }
+}
+static void wake_token(char out[33]) {
+    u8 h[32]; char x[65];
+    mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), C.key, 32, (const u8 *)"wake", 4, h);
+    hex(h, 32, x); memcpy(out, x, 32); out[32] = 0;
+}
+static void wake_forget(void) {
+    char l[40]; long n = sys_readlink(WAKE_FILE, l, sizeof l - 1);
+    if (n > 0) { l[n] = 0; if (same(l, WAKE_REAL)) sys_unlink(WAKE_FILE); }
+    sys_unlink(WAKE_REAL); g_chip = -1; g_kept = 0;
+}
+static int wake_file(void) { /* puts VicoHome's address aside */
+    char l[40]; long n = sys_readlink(WAKE_FILE, l, sizeof l - 1);
+    if (n >= 0 && (l[n] = 0, same(l, WAKE_REAL))) return 0;
+    if (exists(WAKE_FILE)) { if (exists(WAKE_FILE ".vico")) sys_unlink(WAKE_FILE); else sys_rename(WAKE_FILE, WAKE_FILE ".vico"); }
+    else sys_unlink(WAKE_FILE);
+    return sys_symlink(WAKE_REAL, WAKE_FILE);
+}
+static int chip_link(int way) { /* tell the Wi-Fi chip where Roost is; it connects right away */
+    static struct { char server[64], ip[64], path[64], token[256], sn[64]; u16 every, port; u32 x; u8 more[32]; } w;
+    static char t[640]; struct buf b = {t, 0, sizeof t}, i = {w.ip, 0, sizeof w.ip};
+    int web = way >= WAY_WEB, port = !web ? C.port + 1 : way == 7 ? 80 : chip_web_port();
+    if (!C.block || way < 0 || way > 8 || (web ? !C.host[0] || !g_cloud || !g_cloudy : !C.server || g_cloudy)) return -1;
+    memset(&w, 0, sizeof w);
+    wake_address(way, w.server, sizeof w.server); putip(&i, !web ? C.server : g_cloud2 ? g_cloud2 : g_cloud);
+    memcpy(w.path, "/roost-wake", 11); wake_token(w.token); memcpy(w.sn, "roost-", 6); memcpy(w.sn + 6, w.token, 12);
+    w.every = 60; w.port = (u16)port;
+    put(&b, "{\"keepAliveInterval\":60,\"signalServer\":\""); put(&b, w.server); put(&b, "\",\"address\":\""); put(&b, w.ip);
+    put(&b, "\",\"websocketPath\":\""); put(&b, w.path); put(&b, "\",\"accessToken\":\""); put(&b, w.token);
+    put(&b, "\",\"port\":"); putu(&b, port); put(&b, "}");
+    if (wake_file() < 0) return -1;
+    if (spit(WAKE_REAL, t, b.n) < 0) return -1;
+    if (chip_send("signal.addx.mcu.set.websocket.info", &w, sizeof w)) return -1;
+    g_chip = way; g_kept = web ? g_cloud2 : 0;
+    return 0;
+}
+
+/* Takes the address away from the chip again, in case it is what keeps this program from Roost. */
+static void chip_unlink(void) {
+    static u8 none[552];
+    if (!C.block || chip_send("signal.addx.mcu.set.websocket.info", none, sizeof none)) return;
+    wake_forget();
+}
+
+/* For a chip that cannot get through to Roost: no address at all, so it does not keep trying. Motion, a
+ * button and the timer still wake the camera. */
+static int chip_alone(void) {
+    static u8 none[552];
+    if (!C.block || wake_file() < 0) return -1;
+    sys_unlink(WAKE_REAL); g_chip = -1; g_kept = 0;
+    return chip_send("signal.addx.mcu.set.websocket.info", none, sizeof none);
+}
+
+static int standby(int on) { /* "ss" flips the switch, so look before and after */
+    int v = app_byte(APP_STANDBY);
+    if (v != 0 && v != 1) return -1;
+    if (v != on) { if (command("ss ")) return -1; v = app_byte(APP_STANDBY); }
+    return v == on ? 0 : -1;
+}
+/* seconds: the camera starts by itself after that long, whatever happens to the connection. */
+static int g_now, g_alarm;
+static int set_alarm(int seconds) {
+    u8 a[7] = {1, (u8)seconds, (u8)(seconds >> 8), (u8)(seconds >> 16), (u8)(seconds >> 24), 0, 3};
+    return chip_send("signal.addx.mcu.set.alarm", a, sizeof a);
+}
+/* On its way down the stock program misses the chip's connection and sets the timer itself: to 15 seconds,
+ * and twice as long each time it wakes up for nothing. So keep saying ours until the power goes. */
+static void hold_alarm(void) { for (int i = 0; i < 4; i++) if (set_alarm(g_alarm)) { nap(1); return; } }
+static void let_sleep(int seconds) {
+    if (g_down || (g_alone ? chip_alone() : !exists(WAKE_REAL))) return;
+    if (set_alarm(g_alarm = seconds)) return;
+    sys_sync();
+    if (standby(1) == 0) g_down = g_now = 1; /* tell Roost before it happens */
+}
+static void stay_awake(void) { if (g_down && standby(0) == 0) g_down = 0; }
 
 /* ---- updates --------------------------------------------------------------------------- */
 static struct { char id[17], kind; int size, at, bad; u8 sha[32]; } U; /* kind: 'a'gent, 'f'irmware, 0 none */
@@ -748,7 +1041,7 @@ static void firmware_state(void) {
 }
 
 /* do=<id> <light|siren|set> [argument]. Roost repeats it until it has seen the answer. */
-static char g_done[64]; static int g_now;
+static char g_done[64];
 static void act(void) {
     char v[1200], *w, *arg; int e, later = 0;
     if (!field("do", v, sizeof v) || !(w = strchr(v, ' ')) || w - v > 16) return;
@@ -769,8 +1062,12 @@ static void act(void) {
 }
 
 /* ---- polling ------------------------------------------------------------------------------ */
+static int g_main = -1; /* 1 = the big picture for live video, 0 = the small one, -1 = as in roost.conf */
 static int g_wake = -1, g_hello, g_sent, g_live, g_next = 5;
 static char g_system[33] = "stock";
+
+static char g_why[64]; /* how the last live video went */
+static char card_job[420], card_id[17], card_last[17]; /* what Roost wants to know about the SD card */
 
 static void order(void) { /* act on a signed answer to a poll or to live video */
     char v[48];
@@ -781,23 +1078,82 @@ static void order(void) { /* act on a signed answer to a poll or to live video *
         struct timeval tv = {t, 0};
         if (t > 1700000000 && (off > 2 || off < -2)) { if (sys_settimeofday(&tv) < 0) g_skew = off; }
     }
+    if (field("quality", v, sizeof v)) g_main = v[0] == 'h';
+    g_sleep = field("sleep", v, sizeof v) ? parse_int(v, 0) : 0;
+    g_alone = field("alone", v, sizeof v) && v[0] == '1';
+    g_shut = field("lan", v, sizeof v) && v[0] == '0';
+    g_pir = field("pir", v, sizeof v) ? v[0] == '1' : -1;
+    if (field("saver", v, sizeof v)) { /* 0, or 1 + the way of writing the address that works, or a: sleep without a connection */
+        char old[8]; if (slurp(SAVER_FILE, old, sizeof old) <= 0) old[0] = '0';
+        if (v[0] == '0' && old[0] != '0') { sys_unlink(SAVER_FILE); wake_forget(); }
+        else if (((v[0] >= '1' && v[0] <= '9') || v[0] == 'a') && v[0] != old[0]) { sys_mkdir("/config/roost", 0755); spit(SAVER_FILE, v, 1); }
+    }
+    if (field("chip", v, sizeof v)) chip_link(parse_int(v, 0));
+    { static char j[sizeof card_job + 20]; char *w;
+      if (field("card", j, sizeof j) && (w = strchr(j, ' ')) && w - j <= 16) {
+        *w++ = 0;
+        if (!same(j, card_last)) { memcpy(card_id, j, len(j) + 1); memcpy(card_job, w, len(w) + 1); }
+      } }
+    heard = now();
     consider_update();
     act();
     if (field("command", v, sizeof v) && same(v, "restart")) { hangup(); sys_sync(); run("/usr/bin/reboot"); nap(60); }
 }
 
+/* Now and then a line on the card about what the camera is doing. After an unexplained restart the last one
+ * tells what it was doing before. */
+#define TRAIL_FILE CARD "/roost/last.txt"
+static char g_before[100];
+static int clips_open = -1; /* a recording is still growing or waiting to be sent; -1: not looked yet */
+static void trail(void) {
+    static long at; static int was = -1; static char m[1024]; int is = g_live | g_down << 1; char l[100], *k; struct buf b = {l, 0, sizeof l};
+    if (g_trial || !exists(CARD "/roost") || (is == was && now() < at)) return;
+    if (was < 0 && slurp(TRAIL_FILE, g_before, sizeof g_before) < 0) g_before[0] = 0;
+    for (char *p = g_before; *p; p++) if (*p < 32 || *p > 126 || *p == '"' || *p == '\\') *p = 0;
+    was = is; at = now() + 60;
+    put(&b, g_down ? "going to sleep" : g_live ? "sending live video" : "awake"); put(&b, " after "); putu(&b, now()); put(&b, " s, woken by "); puti(&b, g_wake);
+    if (slurp("/proc/meminfo", m, sizeof m) > 0 && ((k = strstr(m, "MemAvailable:")) || (k = strstr(m, "MemFree:")))) {
+        while (*k && *k != ' ') k++;
+        while (*k == ' ') k++;
+        put(&b, ", "); putu(&b, (u32)parse_long(k)); put(&b, " kB free");
+    }
+    spit(TRAIL_FILE, l, b.n);
+}
+
 static int poll_roost(void) {
-    static char t[1024], w[512];
+    static char t[1400], w[512];
     struct buf b = {t, 0, sizeof t};
     put(&b, "{\"agent\":\"" VERSION "\",\"build\":\""); put(&b, g_build); put(&b, "\",\"system\":\""); put(&b, g_system);
     put(&b, "\",\"camera\":\""); put(&b, C.camera); put(&b, "\",\"uptime\":"); putu(&b, now());
     put(&b, ",\"trial\":"); put(&b, g_trial ? "true" : "false");
-    if (!g_hello) { put(&b, ",\"started\":true"); if (g_wake >= 0) { put(&b, ",\"wake\":"); putu(&b, g_wake); } }
+    if (!g_hello) put(&b, ",\"started\":true");
+    if (g_wake >= 0) { put(&b, ",\"wake\":"); putu(&b, g_wake); }
     put(&b, ",\"internet_blocked\":"); put(&b, g_blocked ? "true" : "false");
+    put(&b, ",\"can_rest\":true,\"lan_closed\":"); put(&b, shut_done ? "true" : "false");
     put(&b, ",\"card\":"); put(&b, exists(CARD "/roost") ? "true" : "false");
     if (g_ip) { put(&b, ",\"ip\":\""); putip(&b, g_ip); put(&b, "\""); }
     put(&b, ",\"controls\":"); put(&b, C.block ? "true" : "false"); put(&b, ",\"light\":"); put(&b, g_light ? "true" : "false");
     if (g_done[0]) { put(&b, ",\"done\":\""); put(&b, g_done); put(&b, "\""); }
+    int p = app_byte(APP_BATTERY), f = app_byte(APP_BATTERY + 1), z = app_byte(APP_STANDBY);
+    if (p > 0 && p <= 100) { put(&b, ",\"battery\":"); putu(&b, p); if (f >= 0) { put(&b, ",\"charging\":"); put(&b, f & 0x30 ? "false" : "true"); } }
+    put(&b, ",\"can_sleep\":"); put(&b, (z == 0 || z == 1) && C.block && (g_cloudy ? C.host[0] != 0 : C.server != 0) && chip_there() ? "true" : "false");
+    { int lo = app_byte(APP_VOLTAGE), hi = app_byte(APP_VOLTAGE + 1); /* millivolts, straight from the battery */
+      if (lo >= 0 && hi >= 0 && (lo | hi << 8) > 1000) { put(&b, ",\"millivolts\":"); putu(&b, lo | hi << 8); }
+      if (f >= 0) { put(&b, ",\"power_flags\":"); putu(&b, f); } }
+    put(&b, ",\"moves\":"); putu(&b, g_moves);
+    put(&b, ",\"signals\":\""); /* what else the chip has told, by kind */
+    for (int i = 0, first = 1; i < 32; i++) if (g_kinds[i]) { if (!first) put(&b, " "); first = 0; putu(&b, i); put(&b, "x"); putu(&b, g_kinds[i]); }
+    put(&b, "\"");
+    {
+        static u32 f[32]; static long at; static int ok; /* struct statfs64: size of a block at 4, blocks at 16, free ones at 24 */
+        if (now() >= at) { at = now() + 60; ok = exists(DCIM) && sys_statfs64(DCIM, f) == 0 && f[1] >= 512; }
+        if (ok) { u32 k = f[1] / 512; put(&b, ",\"card_mb\":"); putu(&b, f[4] / 2048 * k); put(&b, ",\"card_free_mb\":"); putu(&b, f[6] / 2048 * k); }
+    }
+    put(&b, ",\"sleeping\":"); put(&b, z == 1 ? "true" : "false");
+    if (g_chip >= 0) { put(&b, ",\"chip\":"); putu(&b, g_chip); }
+    if (g_why[0]) { put(&b, ",\"video\":\""); put(&b, g_why); put(&b, "\""); }
+    if (clips_open >= 0) { put(&b, ",\"recording\":"); put(&b, clips_open ? "true" : "false"); }
+    if (g_before[0]) { put(&b, ",\"before\":\""); put(&b, g_before); put(&b, "\""); }
     if (g_note[0]) { put(&b, ",\"update\":\""); put(&b, g_note); put(&b, "\""); }
     if (U.kind) { put(&b, ",\"update_at\":"); putu(&b, U.at); }
     if (slurp("/proc/net/wireless", w, sizeof w) > 0) { /* third line: iface status link level ... */
@@ -824,70 +1180,238 @@ static int poll_roost(void) {
     return e;
 }
 
+static long lan_at; /* when to look for the home network again */
 /* Home network first. Away from home, look for it again now and then. */
 static int reach_roost(void) {
-    static long lan_at; static int misses;
+    static int misses;
     if (g_cloudy && C.server && now() >= lan_at) {
         hangup(); g_cloudy = 0; int e = poll_roost();
         if (e == 200) return e;
         hangup(); g_cloudy = 1; lan_at = now() + LAN_RETRY;
     }
     int e = poll_roost();
-    if (e == 200) { misses = 0; return e; }
+    if (e == 200) {
+        misses = 0;
+        if (g_chip >= 0 && (g_chip >= WAY_WEB) != g_cloudy) { g_chip = -1; g_now = 1; } /* on another network now: the chip needs the other address */
+        return e;
+    }
     if (!g_cloudy && C.host[0] && (++misses >= 2 || !C.server)) { hangup(); g_cloudy = 1; lan_at = now() + LAN_RETRY; e = poll_roost(); }
     if (e != 200 && g_cloudy && lan_at > now() + 10) lan_at = now() + 10; /* neither works: try both in turn */
     return e;
 }
 
-/* ---- live video: hand the camera's own RTSP stream on to Roost --------------------------------- */
+static int g_other; /* the camera does not serve the picture that was asked for, so take the other one */
 static int rtsp(int s, const char *what, const char *more, char *out, int cap) {
     static int seq; static char t[512]; struct buf b = {t, 0, sizeof t}; int n = 0, r;
-    put(&b, what); put(&b, " rtsp://127.0.0.1/"); put(&b, C.sub ? "SubStream" : "MainStream");
+    put(&b, what); put(&b, " rtsp://127.0.0.1/"); put(&b, (g_main < 0 ? C.sub : !g_main) != g_other ? "SubStream" : "MainStream");
     if (starts(what, "SETUP")) put(&b, "/streamid=0");
     put(&b, " RTSP/1.0\r\nCSeq: "); putu(&b, ++seq); put(&b, "\r\nUser-Agent: roost\r\n"); put(&b, more); put(&b, "\r\n");
     if (sys_send(s, t, b.n) != b.n) return -1;
     for (;;) {
-        if (n >= cap - 1 || (r = sys_recv(s, out + n, starts(what, "PLAY") ? 1 : cap - 1 - n)) <= 0) return -1; /* video follows PLAY at once */
+        if (n >= cap - 1) return -2;
+        if ((r = sys_recv(s, out + n, starts(what, "PLAY") ? 1 : cap - 1 - n)) <= 0) return r ? r : -3; /* video follows PLAY at once */
         n += r; out[n] = 0;
         char *e = strstr(out, "\r\n\r\n");
         if (!e) continue;
         const char *v = header(out, "content-length:"); int l = 0;
         if (v) while (digit(*v)) l = l * 10 + *v++ - '0';
-        if (n >= (int)(e - out) + 4 + l) return strstr(out, " 200 ") ? (int)(e - out) + 4 : -1;
+        if (n >= (int)(e - out) + 4 + l) return strstr(out, " 200 ") ? (int)(e - out) + 4 : -1000 - (int)parse_long(out + 9);
     }
 }
 
+/* ---- sound -------------------------------------------------------------------------------
+ *
+ * The stock RTSP server has no sound. dev_app keeps its newest video and sound in shared memory,
+ * which VicoHome's viewer read. This only looks, and takes no part in the locking: a frame is
+ * complete before the number of the next free place moves past it.
+ *
+ *   0x1c4  u32 next free place            0x2f0  8196 places of 38 bytes:
+ *   0x98710  2.5 MB of data                      u32 kind (1 = AAC with its ADTS header), u32,
+ *                                                u32 size, u32 offset, u64 microseconds, ...
+ */
+#define RING_SIZE 0x418710
+#define RING_DATA 0x98710
+#define RING_ROOM 0x280000
+#define RING_PLACES 0x2004
+static u8 *ring; static u32 ring_at;
+
+static int ring_open(void) {
+    static char t[4096];
+    if (ring) return 1;
+    if (slurp("/proc/sysvipc/shm", t, sizeof t) <= 0) return 0;
+    for (char *p = strchr(t, '\n'); p && *++p; p = strchr(p, '\n')) {
+        long v[4] = {0, 0, 0, 0}; char *q = p; /* key shmid perms size */
+        for (int i = 0; i < 4; i++) { while (*q == ' ') q++; int neg = *q == '-'; if (neg) q++; while (digit(*q)) v[i] = (long)((u32)v[i] * 10u + (u32)(*q++ - '0')); if (neg) v[i] = -v[i]; }
+        if ((u32)v[0] >> 24 == 16 && v[3] == RING_SIZE && sys_shmat((int)v[1], &ring) < 0) ring = 0;
+        if (ring) return 1;
+    }
+    return 0;
+}
+static u32 ring_next(void) { u32 n = *(volatile u32 *)(ring + 0x1c4); return n < RING_PLACES ? n : 0; }
+
+/* Copies the sound that is new into the RTSP stream, as channel 2: 8 bytes of time, then the frame. */
+static int sound(u8 *out, int cap) {
+    int n = 0; u32 end = ring_next();
+    for (int i = 0; ring_at != end && i < RING_PLACES; i++, ring_at = (ring_at + 1) % RING_PLACES) {
+        const u8 *e = ring + 0x2f0 + ring_at * 38; u32 f[6];
+        memcpy(f, e, sizeof f);
+        if (f[0] != 1 || f[2] < 8 || f[2] > 2048 || f[3] > RING_ROOM - f[2]) continue;
+        int size = 8 + (int)f[2];
+        if (n + 4 + size > cap) break;
+        const u8 *d = ring + RING_DATA + f[3];
+        if (d[0] != 0xff || (d[1] & 0xf6) != 0xf0) continue;
+        out[n] = '$'; out[n + 1] = 2; out[n + 2] = (u8)(size >> 8); out[n + 3] = (u8)size;
+        for (int k = 0; k < 4; k++) { out[n + 4 + k] = (u8)(f[5] >> (24 - 8 * k)); out[n + 8 + k] = (u8)(f[4] >> (24 - 8 * k)); }
+        memcpy(out + n + 12, d, f[2]); n += 4 + size;
+    }
+    return n;
+}
+
+/* ---- talking -----------------------------------------------------------------------------
+ *
+ * dev_app plays what it finds in a ring in /dev/shm, 16 kHz, 16 bit: a 64-byte head, then
+ * records of { u32 size, u32 0, samples }. VicoHome's viewer used to fill it. A message with an
+ * eventfd attached starts the playing, another one ends it.
+ */
+#define TALK_FILE "/dev/shm/addx_audio_play"
+#define TALK_ROOM 0x10000
+#define OP_TALK 0x601
+#define OP_TALK_END 0x602
+static int talk_file = -1, talk_event = -1; static u32 talk_at; static long talk_until;
+
+static int talk_open(void) {
+    static const char name[32] = "/addx_audio_play";
+    u32 head[16] = {0xa4ad, 1, TALK_ROOM + 64, TALK_ROOM, 0, 0, 1}; u8 f[16 + 48];
+    static u8 zero[4096];
+    if (talk_file >= 0) return 0;
+    if (ipc_open() < 0) return -1;
+    sys_unlink(TALK_FILE); sys_mkdir("/dev/shm", 0777);
+    int m = (int)sys_open(TALK_FILE, O_RDWR | O_CREAT, 0600), ev = (int)sys_eventfd();
+    if (m < 0 || ev < 0 || sys_write(m, head, 64) != 64) goto bad;
+    for (int i = 0; i < TALK_ROOM; i += (int)sizeof zero) if (sys_write(m, zero, sizeof zero) != (long)sizeof zero) goto bad;
+    memset(f, 0, sizeof f);
+    memcpy(f, "\xc0\xa4\x02\x10\x01\x06\x14\x00", 8); u32 v[4] = {1, TALK_ROOM + 64, TALK_ROOM, 16}, size = 48;
+    memcpy(f + 12, &size, 4); memcpy(f + 16, v, 16); memcpy(f + 32, name, 32);
+    { /* the eventfd travels with the message */
+        struct { u32 len; int level, type, fd; } c = {16, SOL_SOCKET, 1, ev};
+        struct { void *p; u32 n; } io = {f, sizeof f};
+        struct { void *name; u32 namelen; void *iov; u32 iovlen; void *control; u32 controllen; int flags; } h = {0, 0, &io, 1, &c, sizeof c, 0};
+        if (sys_sendmsg(D, &h) != (long)sizeof f) goto bad;
+    }
+    talk_file = m; talk_event = ev; talk_at = 0;
+    return 0;
+bad:
+    if (m >= 0) sys_close(m);
+    if (ev >= 0) sys_close(ev);
+    return -1;
+}
+static void talk_close(void) {
+    u32 off = 0;
+    if (talk_file < 0) return;
+    sys_lseek(talk_file, 24, SEEK_SET); sys_write(talk_file, &off, 4);
+    if (D >= 0) ipc_send(OP_TALK_END, 4, 0, 0, 0);
+    sys_close(talk_file); sys_close(talk_event); sys_unlink(TALK_FILE); talk_file = talk_event = -1;
+}
+static void talk_put(const void *p, u32 n) {
+    u32 first = TALK_ROOM - talk_at < n ? TALK_ROOM - talk_at : n;
+    sys_lseek(talk_file, 64 + talk_at, SEEK_SET); sys_write(talk_file, p, first);
+    if (first < n) { sys_lseek(talk_file, 64, SEEK_SET); sys_write(talk_file, (const u8 *)p + first, n - first); }
+    talk_at = (talk_at + n) % TALK_ROOM;
+}
+static int base64(char c) { return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : digit(c) ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1; }
+
+/* talk=<base64 of 8 kHz mu-law>, up to about a second at a time */
+static void talk(const char *v) {
+    static short last; short pcm[320]; int n = 0, have = 0; u32 bits = 0, rp = 0; u64 tick = 1;
+    if (!C.block || talk_open() < 0) return;
+    talk_until = now() + 3; ipc_until = now() + 30;
+    for (int c; (c = base64(*v)) >= 0; v++) {
+        bits = bits << 6 | (u32)c; have += 6;
+        if (have < 8) continue;
+        have -= 8;
+        int u = ~(bits >> have) & 0xff, s = (((u & 15) << 3) + 0x84) << (u >> 4 & 7); s = u & 0x80 ? 0x84 - s : s - 0x84;
+        pcm[n++] = (short)((last + s) / 2); pcm[n++] = last = (short)s; /* 8 to 16 kHz */
+        if (n < 320) continue;
+        n = 0;
+        sys_lseek(talk_file, 20, SEEK_SET); sys_read(talk_file, &rp, 4);
+        if (((rp - talk_at - 1) & (TALK_ROOM - 1)) < 648) continue; /* full */
+        u32 h[2] = {640, 0};
+        talk_put(h, 8); talk_put(pcm, 640);
+        sys_lseek(talk_file, 16, SEEK_SET); sys_write(talk_file, &talk_at, 4);
+        sys_write(talk_event, &tick, 8);
+    }
+}
+
+/* ---- live video: hand the camera's own RTSP stream on to Roost, with the sound --------------------- */
+#define LIVE_EVERY 350 /* ms */
+static int card_run(void);
+static void why(const char *what, int n) { struct buf b = {g_why, 0, sizeof g_why}; put(&b, what); put(&b, " "); puti(&b, n); }
+/* The stock program only starts its video server when hardware_test.conf on the card or in /config says so.
+ * With a new or emptied card and no copy on the camera it is missing: write it, and start again once. */
+static void no_server(int e) {
+    static const char T[] = "[hardware_test]\nlonglive=1\nrtsp=1\n", *const at[] = {CARD "/hardware_test.conf", "/config/hardware_test.conf"};
+    static char t[2048]; int have = 0;
+    for (int i = 0; i < 2; i++) if (slurp(at[i], t, sizeof t) > 0) { have = strstr(t, "rtsp=1") ? 1 : 2; break; } /* the card's counts */
+    why(have == 1 ? "no video server, although it is switched on" : have ? "the video server is switched off on the SD card" : "no video server", e);
+    if (have || !C.block || !exists("/config/roost/start.sh") || g_trial) return;
+    if (spit(at[1], T, sizeof T - 1)) return;
+    sys_sync(); why("no video server, so the camera starts again with one", e); poll_roost();
+    hangup(); run("/usr/bin/reboot"); nap(60);
+}
 static void live(void) {
-    static char t[4096]; static u8 v[PART]; char path[64], id[9]; u8 r4[4]; int s, at, n = 0, r, seq = 0; long beat = now(), sent;
-    if ((s = dial(SOCK_STREAM, 0x0100007f, 554, 3)) < 0) return;
-    if ((at = rtsp(s, "DESCRIBE", "Accept: application/sdp\r\n", t, sizeof t)) < 0) goto out;
+    static char t[4096]; static u8 v[PART]; char path[64], id[9]; u8 r4[4]; int s = -1, at, n = 0, whole = 0, r, seq = 0; long beat = now();
+    /* Right after a start the video server may still be starting. */
+    for (int k = 0; ; k++) {
+        for (int i = 0; i < 20 && (s = dial(SOCK_STREAM, i & 1 && g_ip ? g_ip : 0x0100007f, 554, 10)) < 0; i++) nap_ms(300);
+        if (s < 0) { no_server(s); return; }
+        if ((at = rtsp(s, "DESCRIBE", "Accept: application/sdp\r\n", t, sizeof t - 40)) >= 0) break;
+        why(g_other ? "no answer to DESCRIBE for the other picture" : "no answer to DESCRIBE", at);
+        sys_close(s); g_other = !g_other;
+        if (k) return;
+        if (reach_roost() != 200 || !g_live) return; /* this takes a while, so ask whether it is still wanted */
+    }
     randoms(r4, 4); hex(r4, 4, id);
     struct buf b = {path, 0, sizeof path};
 #define LIVE_PATH b.n = 0; put(&b, "/api/camera/live/"); put(&b, id); put(&b, "/"); putu(&b, seq++)
     LIVE_PATH;
-    if (ask(path, t + at, len(t + at), -1) != 200) goto out;
-    if (rtsp(s, "SETUP", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n", t, sizeof t) < 0) goto out;
+    { struct buf d = {t, len(t), sizeof t}; if (ring_open()) put(&d, "\r\na=roost-sound:aac\r\n"); }
+    if ((r = ask(path, t + at, len(t + at), -1)) != 200) { why("Roost did not take the video", r); goto out; }
+    if ((r = rtsp(s, "SETUP", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n", t, sizeof t)) < 0) { why("no answer to SETUP", r); goto out; }
     const char *ses = header(t, "session:"); char m[96]; struct buf q = {m, 0, sizeof m};
     put(&q, "Session: ");
     if (ses) for (char c[2] = {0, 0}; *ses > 32 && *ses != ';' && q.n < 80; ses++) { c[0] = *ses; put(&q, c); }
     put(&q, "\r\nRange: npt=0.000-\r\n");
-    if (rtsp(s, "PLAY", m, t, sizeof t) < 0) goto out;
-    struct timeval to = {1, 0}; sys_setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
-    int quiet = 0;
-    for (sent = now(); ; ) {
-        r = sys_recv(s, v + n, (int)sizeof v - n);
-        if (r == 0 || (r < 0 && r != -EAGAIN) || (r < 0 && ++quiet > 10)) break;
-        if (r > 0) { n += r; quiet = 0; }
-        if (n < (int)sizeof v && (now() == sent || !n)) continue; /* about once a second */
+    if ((r = rtsp(s, "PLAY", m, t, sizeof t)) < 0) { why("no answer to PLAY", r); goto out; }
+    struct timeval to = {0, 50000}; sys_setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof to);
+    if (ring) ring_at = ring_next();
+    u32 sent = now_ms(), got = sent;
+    for (;;) {
+        r = sys_recv(s, v + n, (int)sizeof v - n - 8192);
+        if (r == 0 || (r < 0 && r != -EAGAIN) || (r < 0 && now_ms() - got > 10000)) { why(seq < 3 ? "the camera sent no video" : "the video ended", r); break; }
+        if (r > 0) { n += r; got = now_ms(); }
+        /* `whole` is where the last complete packet ends. Sound may only go in there. */
+        while (n - whole >= 4 && v[whole] == '$') { int k = 4 + (v[whole + 2] << 8 | v[whole + 3]); if (n - whole < k) break; whole += k; }
+        if (n - whole >= 4 && v[whole] != '$') whole = n;
+        if (ring && whole < (int)sizeof v - 24576) {
+            static u8 a[8192]; int k = sound(a, sizeof a);
+            if (k) { memmove(v + whole + k, v + whole, n - whole); memcpy(v + whole, a, k); whole += k; n += k; }
+        }
+        if (n < (int)sizeof v - 24576 && (now_ms() - sent < LIVE_EVERY || !whole)) continue;
+        if (!whole) whole = n;
         LIVE_PATH;
-        if (ask(path, v, n, -1) != 200) break;
-        char f[4]; int asked = field("poll", f, sizeof f); /* Roost has something for us right now */
-        n = 0; sent = now(); guard(); ipc_tend();
-        if (asked || g_now || sent - beat >= 10) { beat = sent; if (poll_roost() != 200) break; }
-        else { if (!field("live", f, sizeof f) || f[0] != '1') g_live = 0; }
+        if ((r = ask(path, v, whole, -1)) != 200) { why("Roost stopped taking the video", r); break; }
+        if (seq == 3) why("sending", 0);
+        n -= whole; memmove(v, v + whole, n); whole = 0; sent = now_ms();
+        char f[4], *w = strstr((char *)R, "\ntalk="); int asked = field("poll", f, sizeof f); /* Roost has something for us right now */
+        if (!field("live", f, sizeof f) || f[0] != '1') g_live = 0;
+        if (w) talk(w + 6); else if (talk_file >= 0 && now() >= talk_until) talk_close();
+        guard(); ipc_tend(); chip_events(); trail();
+        if (card_run()) g_now = 1;
+        if (asked || g_now || now() - beat >= 10) { beat = now(); if (poll_roost() != 200) break; }
         if (!g_live || U.kind) break;
     }
 out:
+    talk_close();
     sys_close(s);
 }
 
@@ -922,7 +1446,8 @@ static int load_seen(void) { /* returns 1 if there was a list */
     sys_close(f); return 1;
 }
 
-/* Calls found() for each .mp4 below DCIM; stops when found() returns nonzero. */
+/* Calls found() for each recording below DCIM, and each picture if asked; stops when found() returns nonzero. */
+static int walk_pictures;
 static int walk(const char *dir, int depth, int (*found)(const char *, u32)) {
     char path[256]; int f = sys_open(dir, O_RDONLY, 0), r, stop = 0;
     char ents[2048] __attribute__((aligned(8)));
@@ -935,12 +1460,25 @@ static int walk(const char *dir, int depth, int (*found)(const char *, u32)) {
             if (d->name[0] == '.' || len(dir) + n + 2 > (int)sizeof path) continue;
             struct buf b = {path, 0, sizeof path}; put(&b, dir); put(&b, "/"); put(&b, d->name);
             if (d->type == 4) { if (depth < 4) stop = walk(path, depth + 1, found) > 0; }
-            else if (n > 4 && same(d->name + n - 4, ".mp4")) stop = found(path, hash(path + sizeof DCIM - 1));
+            else if (n > 4 && (same(d->name + n - 4, ".mp4") || (walk_pictures && same(d->name + n - 4, ".jpg")))) stop = found(path, hash(path + sizeof DCIM - 1));
         }
     }
     sys_close(f); return stop;
 }
 static int note_old(const char *p, u32 h) { (void)p; if (!is_seen(h)) remember(h); return 0; }
+
+/* A recording cannot be played before its index ("moov") is written, which the camera does at the end. */
+static int has_index(int f, int size) {
+    u8 b[8]; u32 at = 0;
+    for (int i = 0; i < 4000 && at + 8 <= (u32)size; i++) {
+        if (sys_lseek(f, at, SEEK_SET) < 0 || sys_read(f, b, 8) != 8) return 0;
+        u32 n = (u32)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+        if (n < 8 || n > (u32)size - at) return 0;
+        if (b[4] == 'm' && b[5] == 'o' && b[6] == 'o' && b[7] == 'v') return 1;
+        at += n;
+    }
+    return 0;
+}
 
 static int consider(const char *path, u32 h) {
     if (is_seen(h)) return 0;
@@ -955,9 +1493,17 @@ static int consider(const char *path, u32 h) {
     }
     pend[i].live = 1;
     if (!ok || size != pend[i].size) { pend[i].size = size; pend[i].steady = 0; sys_close(f); return 0; }
-    if (++pend[i].steady < 3) { sys_close(f); return 0; }
+    /* Without one, a restart has cut it short. Roost gets it after a minute and decides. */
+    if (++pend[i].steady < 3 || (pend[i].steady < 12 && !has_index(f, size))) { sys_close(f); return 0; }
+    sys_lseek(f, 0, SEEK_SET);
     int code = 413;
-    if (size > 0 && size <= MAX_CLIP) { code = ask("/api/camera/clip", 0, size, f); }
+    if (size > 0 && size <= MAX_CLIP) { /* the name says when it was recorded */
+        char to[128]; struct buf b = {to, 0, sizeof to}; const char *n = path; int fine = 1;
+        for (const char *p = path; *p; p++) if (*p == '/') n = p + 1;
+        for (const char *p = n; *p; p++) if (!digit(*p) && !(*p >= 'A' && *p <= 'Z') && !(*p >= 'a' && *p <= 'z') && !strchr("-+._", *p)) fine = 0;
+        put(&b, "/api/camera/clip"); if (fine && len(n) < 80) { put(&b, "/"); put(&b, n); }
+        code = ask(to, 0, size, f);
+    }
     sys_close(f);
     if (code == 200 || code == 400 || code == 413) { /* done, or Roost will never take it */
         remember(h); pend[i].h = 0; if (code == 200) g_sent++;
@@ -983,6 +1529,51 @@ static void clips(void) {
     for (int i = 0; i < 16; i++) pend[i].live = 0;
     if (walk(DCIM, 0, consider) == 0) /* a full pass: forget files that were deleted */
         for (int i = 0; i < 16; i++) if (!pend[i].live) pend[i].h = 0;
+    clips_open = 0;
+    for (int i = 0; i < 16; i++) if (pend[i].h) clips_open = 1;
+}
+
+/* ---- looking at the SD card from Roost ------------------------------------------------------
+ *
+ * card=<id> list                          names and sizes, in pages; the last line is "."
+ * card=<id> read <from> <bytes> <name>    part of one file
+ * Answers go to /api/camera/card/<id>/<page>, or .../no when it did not work.
+ */
+static char page[16384]; static struct buf pg = {page, 0, sizeof page}; static int page_no, page_bad;
+static const char *card_path(const char *what) {
+    static char p[64]; struct buf b = {p, 0, sizeof p};
+    put(&b, "/api/camera/card/"); put(&b, card_id); put(&b, "/"); if (what) put(&b, what); else putu(&b, page_no++);
+    return p;
+}
+static int list_one(const char *path, u32 h) {
+    int f = sys_open(path, O_RDONLY, 0); (void)h;
+    if (f < 0) return 0;
+    int size = sys_lseek(f, 0, SEEK_END); sys_close(f);
+    if (size <= 0) return 0;
+    if (pg.n > (int)sizeof page - 300) { if (ask(card_path(0), page, pg.n, -1) != 200) return page_bad = 1; pg.n = 0; guard(); }
+    putu(&pg, size); put(&pg, " "); put(&pg, path + sizeof DCIM); put(&pg, "\n");
+    return 0;
+}
+static int card_run(void) { /* 1 if there was something to do */
+    char *p = card_job; int from, n, f = -1, size;
+    if (!card_id[0]) return 0;
+    memcpy(card_last, card_id, sizeof card_id);
+    if (same(p, "list")) {
+        pg.n = page_no = page_bad = 0; walk_pictures = 1;
+        int r = walk(DCIM, 0, list_one); walk_pictures = 0;
+        if (r < 0) ask(card_path("no"), "no card", 7, -1);
+        else if (!page_bad) { put(&pg, ".\n"); ask(card_path(0), page, pg.n, -1); }
+    } else if (starts(p, "read ") && !strstr(p, "..")) {
+        char to[300]; struct buf b = {to, 0, sizeof to};
+        from = (int)parse_long(p + 5); p = strchr(p + 5, ' '); n = p ? (int)parse_long(p + 1) : -1; p = p ? strchr(p + 1, ' ') : 0;
+        put(&b, DCIM "/"); if (p && len(p) < 256) { put(&b, p + 1); f = sys_open(to, O_RDONLY, 0); }
+        size = f < 0 ? -1 : (int)sys_lseek(f, 0, SEEK_END);
+        if (from < 0 || n <= 0 || from >= size) ask(card_path("no"), "no such file", 12, -1);
+        else { page_no = 0; file_from = from; ask(card_path(0), 0, n < size - from ? n : size - from, f); file_from = 0; }
+        if (f >= 0) sys_close(f);
+    } else ask(card_path("no"), "?", 1, -1);
+    card_id[0] = 0;
+    return 1;
 }
 
 /* ---- status.txt on the card, for when there is no other way to see in ----------- */
@@ -1012,7 +1603,7 @@ static void status(int force) {
 }
 
 static int main_(int argc, char **argv) {
-    char w[40]; u8 h[32]; long beat = 0, reread = 0, scan = 0; int wait = 2;
+    char w[40]; u8 h[32]; long beat = 0, reread = 0, scan = 0, born = now(); int wait = 2;
     int lock = sys_open("/tmp/roost-agent.lock", O_WRONLY | O_CREAT, 0600);
     if (lock >= 0 && sys_flock(lock, LOCK_EX_NB) < 0) return 3; /* already running */
     argc--; argv++;
@@ -1024,23 +1615,42 @@ static int main_(int argc, char **argv) {
     else memcpy(g_system, "stock", 6);
     if (!g_trial && slurp(UPDATE_NOTE, w, 17) > 0) { note(w, "failed: the new version could not reach Roost, so the old one is back"); sys_unlink(UPDATE_NOTE); }
     tls_setup();
+    /* It slept away from home, so it has most likely woken up there: save the seconds of looking for home first. */
+    if (slurp(SAVER_FILE, w, sizeof w) > 0 && w[0] - '1' >= WAY_WEB) { g_cloudy = 1; lan_at = now() + 30; }
+    if (app_byte(APP_STANDBY) == 1) g_down = 1; /* an earlier copy of this program allowed it */
     for (;;) {
         long t = now();
         if (t >= reread) { load_conf(argc, argv); reread = t + 10; }
         guard(); ipc_tend();
+        { int m = g_moves; chip_events(); if (g_moves != m) g_now = 1; }
+        if (!g_trial && g_http == 200 && !g_down) motion_on();
         if (!g_trial) firmware_state();
-        if (C.haskey && t >= beat) {
+        if (C.haskey && (t >= beat || (g_now && g_http == 200))) {
             int was = g_http, e = reach_roost();
             if (e == 200) wait = 2; else if ((wait *= 2) > (g_hello ? 60 : 8)) wait = g_hello ? 60 : 8; /* hurry at start, while Wi-Fi comes up */
+            { static long lost, cut; /* no connection for a while: make sure the chip is not in the way */
+              if (e == 200) lost = 0; else if (!lost) lost = now();
+              if (lost && shut_done && now() - lost > 15) { shut_retry = now() + 1800; guard(); }
+              if (lost && now() - lost > 45 && now() >= cut && !g_down) { cut = now() + 600; chip_unlink(); g_cloud = 0; } }
             beat = now() + (e == 200 ? g_now ? 0 : g_next : wait);
             status(g_http != was);
         } else status(0);
         if (g_http == 200 && !g_trial) {
             if (U.kind) { fetch_part(); beat = U.at % (PART * 8) ? beat : 0; continue; }
-            if (g_live) { live(); beat = 0; }
+            if (card_run()) { beat = 0; continue; }
+            if (g_live) { stay_awake(); live(); beat = 0; }
             if (C.clips && now() >= scan) { clips(); scan = now() + 5; }
         }
-        nap(1);
+        /* Sleep when Roost says so. Without Roost, sleep too: motion wakes the camera, and a timer. */
+        if (g_trial || U.kind || g_light) stay_awake();
+        else if (g_http == 200) { if (g_sleep && !g_live && clips_open < 1) let_sleep(g_sleep); else stay_awake(); }
+        else if (!g_down && now() - heard > LOST_SLEEP && now() - born > LOST_SLEEP && slurp(SAVER_FILE, w, sizeof w) > 0) {
+            g_cloudy = w[0] - '1' >= WAY_WEB; if (g_cloudy && !g_cloud) find_cloud();
+            g_alone = w[0] == 'a';
+            if (g_alone || g_chip >= 0 || chip_link(w[0] - '1') == 0) let_sleep(LOST_ALARM);
+        }
+        trail();
+        if (g_down && g_alone && g_alarm && !g_now) hold_alarm(); else nap(1);
     }
 }
 

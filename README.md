@@ -11,12 +11,16 @@ is independent and starts empty.
 ## Features
 
 - **Local camera hub.** Accepts event, snapshot, and clip uploads, serves the
-  latest snapshot, and can republish the camera's stock RTSP stream as HLS.
+  latest snapshot, and shows live video with sound on demand: press Connect and
+  the camera wakes up, talk through it, and it goes back to sleep afterwards.
 - **Native VicoHome features preserved.** Night sleep schedules, charge
   auto power-on, solar and battery telemetry, PIR sensitivity and cooldowns,
   SD card recording, live audio and speaker volume, white light, night vision,
   mirror/flip, and resolution are represented in the local settings model.
   The firmware overlay only adds files; stock partitions stay untouched.
+- **Several cameras.** Each with its own key, settings, live video and SD card files.
+- **The camera's SD card from the browser.** Look through all recordings and pictures on it, play, download
+  or add them to the library, without taking the card out.
 - **VicoHome-style dashboard.** A responsive four-tab layout (Home, Birds,
   Library, User) with light and dark themes, a live view, alerts, and a full
   Camera Settings area for the native VicoHome options.
@@ -150,6 +154,13 @@ own stock file, stores it and sends updates to the camera.
 | GET | `/api/version` | Server version |
 | GET / POST | `/api/camera` | Camera connection, SD card files, restart and updates (admin only). See [CAMERA_CONNECTION.md](docs/CAMERA_CONNECTION.md) |
 | GET / PUT | `/api/live` | Live video: camera address, on/off and connection state (admin only) |
+| POST | `/api/live/connect`, `/api/live/disconnect` | Start or stop watching; repeat `connect` with the same `id` every few seconds |
+| GET | `/live/pieces?id=&stream=&after=` | Live video and sound as MP4 pieces for the page's player |
+| POST | `/api/live/record` | Record 15 seconds of live video into the library (operator) |
+| GET / POST / DELETE | `/api/cameras`, `/api/cameras/<id>` | List, add, rename or remove cameras. Other calls take `?cam=<id>`; without it they mean the first camera |
+| GET | `/api/card`, `/api/card/file?path=` | What is on the SD card, and files that have been fetched |
+| POST | `/api/card/refresh`, `/fetch`, `/save` | Read the card again, fetch a file, add it to the library (operator) |
+| POST | `/api/live/talk` | Speech for the camera's speaker, 8 kHz mu-law (operator) |
 | GET | `/live.jpg` | Newest frame of the live video, for browsers without HLS |
 | GET / PUT | `/api/remote` | Remote access: on/off, tunnel address and password (admin only) |
 | GET / POST | `/api/ota/firmware` | Stored firmware and the camera's state, or add a `.fw` file |

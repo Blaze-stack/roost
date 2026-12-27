@@ -86,7 +86,7 @@ class StreamTests(unittest.TestCase):
         cls.media = tempfile.TemporaryDirectory()
         cls.sample = Path(cls.media.name) / "s.mp4"
         subprocess.run([FFMPEG, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=15", "-t", "60",
-                        "-c:v", "mpeg4", "-g", "15", str(cls.sample)], check=True)
+                        "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", str(cls.sample)], check=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -101,7 +101,7 @@ class StreamTests(unittest.TestCase):
 
         class Fake(LiveStream):
             def _input(self, url):
-                return ["-re", "-skip_frame", "nokey", "-i", str(sample)] if "good" in url else ["-i", "/nonexistent"]
+                return ["-re", "-i", str(sample)] if "good" in url else ["-i", "/nonexistent"]
 
         self.live = Fake({}, Path(self.tmp.name))
         self.live.start()
@@ -141,6 +141,50 @@ class StreamTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.live.state == "offline"))
         self.assertTrue(self.live.error)
         self.go_live()
+
+    def test_fetches_the_video_when_the_camera_does_not_send_it(self):
+        self.addCleanup(setattr, live, "DIRECT_AFTER", live.DIRECT_AFTER)
+        live.DIRECT_AFTER = 0.5
+        self.live._reach = lambda: "rtsp://good"
+        self.live.update({"url": live.CAMERA, "enabled": True})
+        self.live.viewers["me"] = time.monotonic()
+        self.live.watched = lambda: bool(self.live.viewers)
+        self.assertTrue(self.live.asked())
+        self.assertTrue(wait_for(lambda: self.live.state == "live"), self.live.info())
+        self.assertTrue(self.live.info()["direct"])
+        self.assertFalse(self.live.asked())  # one viewer at a time is all the camera can do
+        self.live.viewers.clear()
+        self.assertTrue(wait_for(lambda: self.live.state == "idle"))
+        self.assertFalse(self.live.info()["direct"])
+
+    def test_pieces_for_the_page(self):
+        self.go_live()
+        p = self.live.pieces
+        data, after = p.after("", -1, 5)
+        self.assertEqual(data[4:8], b"ftyp")
+        self.assertTrue(p.codecs.startswith("avc1."))
+        more, following = p.after(p.stream, after, 5)
+        self.assertEqual(more[4:8], b"moof")
+        self.assertGreater(following, after)
+        self.assertEqual(p.after("gone", after, 5)[0][4:8], b"ftyp")  # the video started over: from the top
+
+    def test_nobody_is_kept_waiting_forever(self):
+        self.assertEqual(self.live.pieces.after("", -1, 0.1), (b"", 0))
+
+    def test_speech_is_never_late(self):
+        self.assertFalse(self.live.say(b"x" * 100))
+        self.live.cfg["camera_rtsp_url"], self.live.state = "camera", "live"
+        self.live.say(b"a" * 30000)
+        self.assertEqual(len(self.live.speech), live.TALK_ROOM)
+        self.assertEqual([len(self.live.spoken()) for _ in range(4)], [8000, 8000, 8000, 0])
+
+    def test_viewers(self):
+        self.live.connect("one")
+        self.live.connect("two")
+        self.live.disconnect("one")
+        self.assertTrue(self.live.watched())
+        self.live.viewers["two"] -= live.VIEWER_SECONDS
+        self.assertFalse(self.live.watched())
 
     def test_remembers_the_address(self):
         self.live.update({"url": "rtsp://good", "enabled": True})

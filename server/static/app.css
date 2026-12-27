@@ -364,7 +364,19 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .stage .placeholder svg { width: 46px; height: 46px; opacity: .7; }
 /* Nothing to record, save or enlarge until there is a picture. */
 .stage .placeholder:not([hidden]) ~ .stage-tools { display: none; }
-.stage-state { position: absolute; top: 12px; left: 12px; }
+.stage-tools { z-index: 1; }
+.stage-state { position: absolute; top: 12px; left: 12px; z-index: 1; }
+.stage-connect {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  padding: 16px; text-align: center; color: #fff; background: rgba(8, 11, 13, .5);
+}
+.stage-connect[hidden] { display: none; }
+.stage-connect p { font-size: 13.5px; max-width: 34ch; text-shadow: 0 1px 3px rgba(0, 0, 0, .6); }
+.stage-connect .btn.primary { padding: 12px 26px; font-size: 16px; border-radius: 999px; box-shadow: 0 6px 22px rgba(0, 0, 0, .35); }
+.stage-connect .btn.sm { background: rgba(255, 255, 255, .16); color: #fff; border-color: transparent; }
+.spinner { width: 34px; height: 34px; border-radius: 50%; border: 3px solid rgba(255, 255, 255, .28); border-top-color: #fff; animation: spin .9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 3s; } }
 .live-pill {
   display: inline-flex; align-items: center; gap: 6px;
   background: rgba(20, 24, 28, .55); color: #fff; border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 650;
@@ -791,3 +803,22 @@ table.data td.num { font-variant-numeric: tabular-nums; }
   .cam-title { flex-wrap: wrap; row-gap: 3px; }
   .cam-name { max-width: 100%; }
 }
+
+/* several cameras */
+.cam-pick { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 12px; scrollbar-width: none; }
+.cam-pick button { display: inline-flex; align-items: center; gap: 7px; flex: none; min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--text-2); font: inherit; font-weight: 600; cursor: pointer; }
+.cam-pick button svg { width: 18px; height: 18px; }
+.cam-pick button.on { border-color: var(--accent); color: var(--accent-ink); }
+
+/* the SD card */
+.card-head { align-items: center; margin-bottom: 12px; }
+.card-head h2 { margin: 0; font-size: 1.15rem; }
+button.sd-card { width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.sd-file { display: flex; flex-direction: column; justify-content: flex-start; padding: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; width: 100%; }
+.sd-pic { display: grid; width: 100%; place-items: center; aspect-ratio: 16 / 9; background: #10171e; color: #8b98a5; }
+.sd-pic svg { width: 34px; height: 34px; }
+.sd-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.sd-file .cc-body strong, .sd-file .cc-body small { display: block; }
+.sd-view { display: grid; place-items: center; gap: 10px; min-height: 180px; background: #10171e; color: #dfe6ec; border-radius: 12px; overflow: hidden; text-align: center; }
+.sd-view p { padding: 0 16px; }
+.sd-view img, .sd-view video { width: 100%; max-height: 62vh; display: block; object-fit: contain; }

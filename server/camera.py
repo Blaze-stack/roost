@@ -29,6 +29,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from fw_validate import validate_fw
+from wake import WakeLink
 
 CLOCK_SLACK = 120
 INSTALL_LIMIT = 20 * 60
@@ -49,6 +50,7 @@ SETTINGS = {
     ("pir", "pirRecordTime"): ("detectPushRecPeriod", _millis),
     ("pir", "sdCardPirRecordTime"): ("detectLocalRecPeriod", _millis),
     ("pir", "pirCooldown"): ("coolDownSec", _seconds),
+    ("pir", "pirRecordingImageQuality"): ("pirRecordImageQuality", {"auto": 0, "low": 1, "medium": 2, "high": 3}.__getitem__),
     ("pir", "sdCardCooldownSwitch"): ("sdRecordCooldownEnable", _switch),
     ("pir", "sdCardCooldownSeconds"): ("sdRecordCooldownSec", _seconds),
     ("audio", "liveAudioToggleOn"): ("liveVoiceSwitch", _switch),
@@ -65,6 +67,17 @@ SETTINGS = {
 
 
 AT_ONCE = {"nightVisionMode", "audioAlarmvol"}  # all others count from the next start of the camera
+
+
+# ---- sleeping: see SleepKeeper
+SETTLE = 45  # seconds the camera stays awake after a start, a viewer or a button
+HOME_WAYS, WEB_WAYS = range(0, 5), range(5, 9)  # ways the agent can write Roost's address for the Wi-Fi chip
+GONE_AFTER = 12  # allowed to sleep and silent for this long: it is asleep
+SILENT_AFTER = 60
+CHIP_TRY = 25  # how long to wait for the Wi-Fi chip before writing Roost's address another way
+WAKE_GIVE_UP = 75  # the camera should be back this long after the first WAKE_UP
+FIRST_ALARM, ALARM = 600, 6 * 3600  # it starts by itself after this, should the wake-up not work
+FIRST_REST, REST = 120, 900  # the same when its Wi-Fi chip cannot get through to Roost: only then can Connect reach it
 
 
 class BadSignature(Exception):
@@ -96,10 +109,32 @@ class CameraLink:
         self.update: dict | None = None
         self.last_update: dict | None = None
         self.saved: dict = {}
+        self.wake = WakeLink(self.wake_token)
+        self.saver = lambda: False  # whether the camera may sleep right now, set by the server
+        self.watched = lambda: False  # whether somebody wants live video
+        self.big_picture = lambda: self.saved.get("live_quality") == "high"
+        self.card = None  # questions about the SD card, see card.py
+        self.stopped = False
+        self.busy = time.time()  # the last start, viewer or button
+        self.told = False  # the last answer allowed it to sleep
+        self.nap = False  # "Sleep Now"
+        self.chip: tuple[int, float] | None = None  # the way of writing the address being tried, and since when
+        self.chip_given_up = False
+        self.linked_way = -1  # the address the chip was given last, and since when a connection counts for it
+        self.linked_since = 0.0
+        self.waking: tuple[float, int] | None = None  # first WAKE_UP, how many so far
+        self.proving = False  # the first sleep: wake it again to see that it works
+        self.asleep_since = 0.0
+        # Cloudflare's answer to a web socket is some 700 bytes. The camera's Wi-Fi chip has room for 256, and
+        # trying anyway has made the camera start over, so there is no point.
+        self.long_answers = False
+        self.motion = lambda: True  # whether the motion sensor should be on, set by the server
+        self.lan_needed = lambda: False  # whether Roost itself opens the camera's video server, set by the server
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
             if isinstance(saved, dict) and re.fullmatch(r"[0-9a-f]{64}", str(saved.get("key"))):
                 self.saved = saved
+                self.linked_way = (saved.get("wake") or {}).get("way", -1)
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
@@ -118,6 +153,12 @@ class CameraLink:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
             json.dump(self.saved, fh, indent=2)
         os.replace(tmp, self.path)
+
+    def remember(self, **facts) -> None:
+        """Keep something that was learned about this camera."""
+        with self.lock:
+            self.saved = {**self.saved, **facts}
+            self._save()
 
     @staticmethod
     def clean_home(value) -> str:
@@ -142,14 +183,14 @@ class CameraLink:
 
     def setup(self, data: dict) -> None:
         """Save how the camera finds Roost. The key stays the same unless new_key is set."""
-        if not isinstance(data, dict) or set(data) - {"home", "url", "install", "live_quality", "new_key"}:
+        if not isinstance(data, dict) or set(data) - {"home", "url", "install", "live_quality", "auto_update", "lan_feed", "new_key"}:
             raise ValueError("unknown setting")
         saved = dict(self.saved)
         if "home" in data:
             saved["home"] = self.clean_home(data["home"])
         if "url" in data:
             saved["url"] = self.clean_url(data["url"])
-        for name, allowed in (("install", ("no", "yes")), ("live_quality", ("normal", "high"))):
+        for name, allowed in (("install", ("no", "yes")), ("live_quality", ("normal", "high")), ("auto_update", ("no", "yes")), ("lan_feed", ("no", "yes"))):
             if name in data:
                 if data[name] not in allowed:
                     raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
@@ -162,11 +203,18 @@ class CameraLink:
                 self.seen, self.info, self.update, self.command = 0.0, {}, None, None
                 self.buttons, self.setting = [], None
                 saved.pop("applied", None)
+                saved.pop("wake", None)
+                self.wake.close()
+                self._forget_chip()
             self.saved = saved
             self._save()
 
     def paired(self) -> bool:
         return bool(self.saved.get("key"))
+
+    def wake_token(self) -> str:
+        """What the Wi-Fi chip says to prove it is this camera. The agent works it out the same way."""
+        return hmac.new(bytes.fromhex(self.saved["key"]), b"wake", hashlib.sha256).hexdigest()[:32] if self.paired() else ""
 
     def key_id(self) -> str:
         """Tells keys apart without giving anything away."""
@@ -209,6 +257,13 @@ class CameraLink:
     def _sign(self, *parts) -> str:
         return hmac.new(bytes.fromhex(self.saved["key"]), "\n".join(map(str, parts)).encode(), hashlib.sha256).hexdigest()
 
+    def signed_by(self, path: str, headers) -> bool:
+        """Whether this request carries this camera's signature. check() does the rest."""
+        if not self.paired():
+            return False
+        parts = [headers.get(k) or "" for k in ("X-Roost-Time", "X-Roost-Nonce", "X-Roost-Body")]
+        return hmac.compare_digest(self._sign("request", path, *parts).encode(), (headers.get("X-Roost-Sign") or "").encode("utf-8", "replace"))
+
     def check(self, path: str, headers) -> str:
         """Check a request before reading its body. Returns the nonce the answer must be signed with."""
         stamp, nonce = headers.get("X-Roost-Time") or "", headers.get("X-Roost-Nonce") or ""
@@ -232,20 +287,24 @@ class CameraLink:
 
     # ---- calls from the camera ---------------------------------------------
 
-    def called(self, info: dict, tunnelled: bool) -> dict:
+    def called(self, info: dict, tunnelled: bool, long_answers: bool = False) -> dict:
         """Note what a poll reported. Returns the cleaned report."""
         clean = {}
-        for k, kind in (("agent", str), ("build", str), ("system", str), ("camera", str), ("ip", str), ("update", str), ("done", str),
-                        ("uptime", int), ("rssi", int), ("wake", int), ("update_at", int),
-                        ("trial", bool), ("started", bool), ("internet_blocked", bool), ("card", bool), ("controls", bool), ("light", bool)):
+        for k, kind in (("agent", str), ("build", str), ("system", str), ("camera", str), ("ip", str), ("update", str), ("done", str), ("video", str),
+                        ("uptime", int), ("rssi", int), ("wake", int), ("update_at", int), ("moves", int), ("card_mb", int), ("card_free_mb", int),
+                        ("battery", int), ("millivolts", int), ("power_flags", int), ("signals", str), ("before", str), ("chip", int), ("charging", bool), ("can_sleep", bool), ("sleeping", bool),
+                        ("trial", bool), ("started", bool), ("internet_blocked", bool), ("card", bool), ("controls", bool), ("light", bool), ("can_rest", bool), ("recording", bool), ("lan_closed", bool)):
             v = info.get(k)
             if type(v) is kind:
                 clean[k] = v[:120] if kind is str else v
         with self.lock:
             self.seen, self.via = time.time(), "tunnel" if tunnelled else "home"
+            self.long_answers = long_answers
             if "agent" in clean:  # a full report, not just an update note
+                self._back(clean)
                 self.info = clean
             self._answered(clean.get("done", ""))
+            self._keep_up_to_date()
             up = self.update
             if up:
                 uid, _, what = clean.get("update", "").partition(" ")
@@ -259,9 +318,23 @@ class CameraLink:
                     up["at"] = clean.get("update_at", up["at"])
         return clean
 
+    def touch(self) -> None:
+        if self.seen:
+            self.seen = time.time()
+
+    def _keep_up_to_date(self) -> None:
+        """Give the camera the software that came with this Roost. A version it could not start is not tried again."""
+        build = self.info.get("build")
+        if (build and self.agent and build != self.agent_build and not self.update and not self.info.get("trial")
+                and self.saved.get("auto_update") != "no" and self.saved.get("refused") != self.agent_build):
+            self._start("agent", self.agent_build, len(self.agent), hashlib.sha256(self.agent).hexdigest())
+
     def _end_update(self, what: str) -> None:
         up, self.update = self.update, None
         if up:
+            if up["kind"] == "agent" and not what.startswith("finished"):
+                self.saved = {**self.saved, "refused": up["version"]}
+                self._save()
             self.last_update = {"id": up["id"], "kind": up["kind"], "version": up["version"], "result": what, "ended": int(time.time())}
             if up["kind"] == "firmware":
                 self.fw_path.unlink(missing_ok=True)
@@ -271,11 +344,222 @@ class CameraLink:
         if up and up["state"] == "installing" and time.time() - up.get("installing", time.time()) > INSTALL_LIMIT:
             self._end_update("failed: the camera has not come back since it started installing")
 
+    # ---- sleeping and waking ---------------------------------------------------
+    #
+    # The camera only gets to sleep once its Wi-Fi chip is connected to Roost, and it keeps sleeping
+    # only after Roost has seen it wake up again. If that fails, it stays awake like before.
+
+    def asleep(self) -> bool:
+        """It was allowed to sleep and has gone quiet."""
+        if not self.seen:  # Roost has just started, and only the Wi-Fi chip has called
+            return self.wake.connected() and time.monotonic() - self.wake.since > GONE_AFTER
+        silent = time.time() - self.seen
+        if silent > SILENT_AFTER and self.wake.connected():  # it went to sleep without telling: its Wi-Fi chip is still there
+            return True
+        return (self.told or self.info.get("sleeping") is True) and GONE_AFTER < time.time() - self.seen < ALARM + 900
+
+    def _forget_chip(self) -> None:
+        self.chip, self.chip_given_up, self.waking, self.proving = None, False, None, False
+
+    def _proof(self) -> dict:
+        """What is known about waking it on the network it is on now."""
+        proof = self.saved.get("wake")
+        return proof if isinstance(proof, dict) and proof.get("way", self.ways()[0]) in self.ways() else {}
+
+    def alone(self) -> bool:
+        """Its Wi-Fi chip cannot get through to Roost, so Roost cannot wake it."""
+        return bool(self._proof().get("alone"))
+
+    def _prove(self, **proof) -> None:
+        self.saved = {**self.saved, "wake": proof}
+        self._save()
+
+    def retry_sleep(self) -> None:
+        """Forget that waking failed and try again."""
+        with self.lock:
+            saved = dict(self.saved)
+            saved.pop("wake", None)
+            self.saved = saved
+            self._save()
+            self._forget_chip()
+            self.busy = time.time()
+
+    def sleep_now(self) -> bool:
+        """Skip the wait. Returns whether the camera can sleep at all."""
+        with self.lock:
+            self.nap = self.online() and self.info.get("can_sleep") is True and (self.alone() or self._linked()) and not self._proof().get("failed")
+            return self.nap
+
+    def _back(self, clean: dict) -> None:
+        """A full report came in. See whether the camera has just started, and why."""
+        started = clean.get("started") is True
+        was_down = self.info.get("sleeping") is True
+        if started and self.alone() and self.asleep_since and not self._proof().get("proven"):
+            way = self.chip_way()
+            if time.time() - self.asleep_since < FIRST_REST + 180:
+                self._prove(way=way, alone=True, proven=True)
+            else:
+                self._prove(way=way, alone=True, failed="the camera did not wake up by itself")
+        if not started and not (was_down and clean.get("sleeping") is False):
+            return
+        self.busy, self.nap, self.asleep_since = time.time(), False, 0.0
+        if not started:
+            return
+        waking, self.waking, self.proving, self.chip_given_up = self.waking, None, False, False
+        if waking and waking[1] and clean.get("wake") != 0 and not self._proof().get("proven"):  # 0 is motion
+            self._prove(proven=True, way=self.chip_way(), seconds=round(time.time() - waking[0]))
+
+    def ways(self) -> range:
+        """At home the chip gets Roost's home address, elsewhere its web address."""
+        web = self.via == "tunnel" if self.via else (self.saved.get("wake") or {}).get("way") in WEB_WAYS
+        return WEB_WAYS if web else HOME_WAYS
+
+    def chip_way(self) -> int:
+        way = self.info.get("chip", self._proof().get("way"))
+        return way if type(way) is int and way in self.ways() else self.ways()[0]
+
+    def _linked(self) -> bool:
+        return self.wake.connected() and self.wake.since >= self.linked_since
+
+    def _sleep_orders(self, live: bool, waiting: bool) -> list[str]:
+        """Lines for the answer to a poll. Called with the lock held."""
+        allowed, now = bool(self.saver()), time.time()
+        if self.long_answers and self.via == "tunnel" and self.info.get("can_rest") and not self._proof():
+            self._prove(way=self.ways()[0], alone=True)
+        failed = self._proof().get("failed")
+        self.told = False
+        alone = self.alone()
+        lines = [f"saver={('a' if alone else self.chip_way() + 1) if allowed and self._proof().get('proven') else 0}"]
+        if not (allowed or self.nap) or failed or self.info.get("can_sleep") is not True:
+            self.chip = None
+            return lines
+        if alone:
+            self.chip = None
+            rested = self.info.get("wake") == 6 and self._proof().get("proven")  # just the timer: only a look whether something is wanted
+            if live or waiting or self.buttons or self.setting or not (self.nap or now - self.busy > (15 if rested else SETTLE)):
+                return lines
+            self.told = True
+            return lines + ["alone=1", f"sleep={REST if self._proof().get('proven') else FIRST_REST}"]
+        if not self._linked() or "chip" not in self.info:  # the agent has to set it up after every start
+            if self.chip_given_up:
+                return lines
+            if self.chip and self.chip[0] not in self.ways():
+                self.chip = None  # on another network now: from the top
+            way, since = self.chip or (self.chip_way(), 0.0)
+            if self.chip is None or now - since > CHIP_TRY:
+                if self.chip is not None:
+                    way += 1
+                    if way not in self.ways():
+                        way = self.ways()[0]
+                        if not self._proof().get("proven"):
+                            self.chip, self.chip_given_up = None, True
+                            if self.info.get("can_rest"):  # it can still sleep, but only wakes by itself
+                                self._prove(way=way, alone=True)
+                                self.busy = now
+                            return lines
+                self.chip = (way, now)
+                if way != self.linked_way:  # a connection to the old address says nothing about the new one
+                    self.linked_way, self.linked_since = way, time.monotonic() if self.linked_way >= 0 else 0.0
+                lines.append(f"chip={way}")
+            return lines
+        self.chip = None
+        quiet = now - self.busy > SETTLE or self.nap
+        if live or waiting or self.buttons or self.setting or not quiet:
+            return lines
+        self.told = True
+        lines.append(f"sleep={ALARM if self._proof().get('proven') else FIRST_ALARM}")
+        return lines
+
+    def needed(self) -> bool:
+        """Something can only be done while the camera is awake."""
+        self.buttons = [b for b in self.buttons if time.time() < b["until"]]
+        return bool(self.watched() or self.buttons or (self.card and self.card.waiting()) or self.command or self.setting
+                    or (self.update and self.update["state"] != "installing")
+                    or (self._missing() and time.time() > self.retry_settings))
+
+    def tick(self) -> None:
+        """Once a second: wake the camera when it is needed."""
+        with self.lock:
+            if self.watched():
+                self.busy = time.time()
+            if not self.asleep():
+                return
+            now = time.time()
+            if not self.asleep_since:
+                self.asleep_since, self.nap = now, False
+                self.proving = not self._proof().get("proven")
+            if self.alone():  # nothing can be sent to it
+                return
+            if self._proof().get("failed") or not self.needed() and not (self.proving and now - self.asleep_since > 15):
+                self.waking = None
+                return
+            first, count = self.waking or (now, 0)
+            if self.waking and now - first > WAKE_GIVE_UP:
+                if self._proof().get("proven"):  # it has worked before: test it again next time
+                    self._prove(way=self.chip_way())
+                else:
+                    self._prove(failed="the camera did not react to the wake-up signal", way=self.chip_way())
+                self.wake.last = "the camera did not react to the wake-up signal"
+                self.buttons, self.waking, self.proving = [], None, False
+                self.asleep_since = now
+                return
+            if now - first < 3 * count:  # one every three seconds
+                return
+            self.waking = (first, count + 1)
+        self.wake.wake(count)
+
+    def start(self) -> None:
+        def loop():
+            while not self.stopped:
+                time.sleep(1)
+                try:
+                    self.tick()
+                except Exception as exc:  # keep going whatever happens
+                    print(f"roost: sleep keeper: {exc!r}", flush=True)
+        threading.Thread(target=loop, daemon=True, name="roost-sleep").start()
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.wake.close()
+
+    def sleep_state(self) -> dict:
+        """For the page: what the camera is doing and, if it cannot sleep, why."""
+        proof = self._proof()
+        if self.asleep():
+            state = "waking" if self.waking and (self.needed() or self.proving) else "asleep"
+        elif self.online():
+            state = "falling_asleep" if self.info.get("sleeping") else "awake"
+        else:
+            state = "offline"
+        why, alone = "", self.alone()
+        if alone and state in ("asleep", "waking"):
+            state, why = "asleep", f"It is asleep. Motion or a button wakes it, and it looks in every {REST // 60} minutes. Connect starts then."
+        if self.saver() and state == "awake":
+            if proof.get("failed"):
+                why = proof["failed"][0].upper() + proof["failed"][1:] + ", so it stays awake."
+            elif self.info.get("can_sleep") is None:
+                why = "Update the camera software, then it can sleep."
+            elif self.info.get("can_sleep") is False:
+                why = ("Update the camera software. This version can only sleep on your home network."
+                       if self.via == "tunnel" and str(self.info.get("agent", "")) < "3.1" else "This camera program does not let Roost control its sleep.")
+            elif alone:
+                why = (f"It sleeps when nobody needs it. Motion or a button wakes it, and it looks in every {REST // 60} minutes. "
+                       "Connect cannot wake it, because its Wi-Fi chip cannot reach Roost from this network.")
+            elif self.chip_given_up:
+                why = "The camera's Wi-Fi chip did not connect to Roost, so nothing could wake it."
+            elif not self.wake.connected():
+                why = "Waiting for the camera's Wi-Fi chip to connect."
+            elif not proof.get("proven"):
+                why = "It sleeps for a moment soon, to test that Roost can wake it."
+        return {"state": state, "why": why, "saver": bool(self.saver()), "proven": bool(proof.get("proven")),
+                "failed": bool(proof.get("failed")) or self.chip_given_up and not alone, "alone": alone, "wake_seconds": proof.get("seconds"),
+                "chip": self.wake.connected(), "chip_note": self.wake.last}
+
     # ---- buttons and settings -----------------------------------------------
 
     def controls(self) -> bool:
-        """The camera is there and runs a version that can work the buttons."""
-        return self.online() and self.info.get("controls") is True
+        """The camera is there, or can be woken, and runs a version that can work the buttons."""
+        return (self.online() or self.asleep()) and (self.info.get("controls") is True or not self.seen)
 
     def light(self) -> bool:
         """What the light is doing, or is about to do."""
@@ -291,7 +575,9 @@ class CameraLink:
         with self.lock:
             kind = what.split()[0]
             self.buttons = [b for b in self.buttons if b["what"].split()[0] != kind][-3:]
-            self.buttons.append({"id": secrets.token_hex(4), "what": what, "at": time.time()})
+            wait = WAKE_GIVE_UP if self.asleep() else MAX_WAIT
+            self.buttons.append({"id": secrets.token_hex(4), "what": what, "until": time.time() + wait})
+            self.busy = time.time()
         return True
 
     def want(self, update: dict) -> bool:
@@ -338,9 +624,9 @@ class CameraLink:
 
     def _next_control(self) -> str:
         """The one thing to do next, or nothing. Repeated until the camera has answered it."""
-        if not self.controls():
+        if not (self.online() and self.controls()):
             return ""
-        self.buttons = [b for b in self.buttons if time.time() - b["at"] < MAX_WAIT]
+        self.buttons = [b for b in self.buttons if time.time() < b["until"]]
         if self.buttons:
             return f"{self.buttons[0]['id']} {self.buttons[0]['what']}"
         if self.setting is None and not self.update and not self.command and time.time() > self.retry_settings:
@@ -354,7 +640,7 @@ class CameraLink:
     def urgent(self) -> bool:
         """Something is waiting, so the camera should ask now, even in the middle of live video."""
         with self.lock:
-            return bool(self.command or self._next_control())
+            return bool((self.card and self.card.waiting()) or self.command or self._next_control())
 
     def orders(self, live: bool) -> bytes:
         """The answer to a poll: one name=value per line."""
@@ -362,7 +648,7 @@ class CameraLink:
             self._tidy()
             lines = [f"time={int(time.time())}", f"live={int(live)}"]
             command, self.command = self.command, None
-            if command and time.time() - command[1] < 60:
+            if command and time.time() - command[1] < WAKE_GIVE_UP:
                 lines.append(f"command={command[0]}")
             up = self.update
             if up and up["state"] != "installing":
@@ -370,7 +656,15 @@ class CameraLink:
             control = self._next_control()
             if control:
                 lines.append(f"do={control}")
-            lines.append(f"next={2 if up or live else 5}")
+            card = self.card.order() if self.card and not up else ""
+            if card:
+                lines.append(card)
+                self.busy = time.time()
+            lines.append(f"quality={'high' if self.big_picture() else 'normal'}")
+            lines.append(f"lan={int(self.saved.get('lan_feed') == 'yes' or bool(self.lan_needed()))}")
+            lines.append(f"pir={int(bool(self.motion()))}")
+            lines += self._sleep_orders(live, bool(up or command or control or card))
+            lines.append(f"next={2 if up or live or card or self.chip else 5}")
         return ("\n".join(lines) + "\n").encode()
 
     def part(self, body: bytes) -> bytes | None:
@@ -396,7 +690,7 @@ class CameraLink:
         return time.time() - self.seen < ONLINE_AFTER
 
     def restart(self) -> None:
-        if not self.online():
+        if not self.online() and not self.asleep():
             raise ValueError("the camera is not connected right now")
         with self.lock:
             if self.update:
@@ -422,7 +716,7 @@ class CameraLink:
         with self.lock:
             if self.update:
                 raise ValueError("an update is already running")
-            if not self.online():
+            if not self.online() and not self.asleep():
                 raise ValueError("the camera is not connected right now")
             if not self.info.get("card"):
                 raise ValueError("a firmware update needs the SD card in the camera")
@@ -447,13 +741,14 @@ class CameraLink:
             return {
                 "paired": self.paired(), "home": self.saved.get("home") or "", "url": self.saved.get("url") or "",
                 "install": self.saved.get("install") or "yes", "live_quality": self.saved.get("live_quality") or "normal",
-                "online": self.online(), "last_seen": int(self.seen) or None, "via": self.via if self.seen else "",
+                "auto_update": self.saved.get("auto_update") or "yes", "lan_feed": self.saved.get("lan_feed") or "no",
+                "online": self.online() or self.asleep(), "last_seen": int(self.seen) or None, "via": self.via if self.seen else "",
                 "info": {k: v for k, v in self.info.items() if k not in ("update", "update_at", "started", "done")},
                 "new_version": bool(build and self.agent_build and build != self.agent_build),
                 "update": {k: v for k, v in self.update.items() if k not in ("sha256", "installing")} if self.update else None,
                 "last_update": self.last_update,
                 "controls": self.controls(), "light": self.light(), "control_error": self.last_control,
-                "settings_waiting": bool(self._missing()),
+                "settings_waiting": bool(self._missing()), "sleep": self.sleep_state(),
             }
 
 
@@ -469,16 +764,28 @@ def _crc32_mpeg(data: bytes) -> int:
     return crc
 
 
+def _parts(nal: bytes) -> list[bytes]:
+    """The camera's video server sends all it has for one frame as a single unit: the parameter sets and the
+    key frame arrive in one piece, with the start codes still between them."""
+    if b"\0\0\1" not in nal:
+        return [nal] if nal else []
+    return [n for n in re.split(rb"\x00{2,}\x01", nal) if len(n) > 2]
+
+
 class Relay:
     """Turns the RTSP bytes the camera hands on into an MPEG transport stream ffmpeg can read.
 
     The input is what follows an RTSP PLAY over TCP: '$', channel, 16-bit length, RTP packet.
+    Channel 2 is sound, added by the agent: 8 bytes of time in microseconds, then an AAC frame.
     Chunks are numbered; after a gap everything up to the next key frame is dropped.
     """
+
+    SOUND_WAIT = 2 * 90000  # how much video to hold back for the first sound
 
     def __init__(self):
         self.lock = threading.Lock()
         self.session, self.sink = "", None
+        self.taken = 0
         self._reset()
 
     def _reset(self) -> None:
@@ -486,11 +793,16 @@ class Relay:
         self.sets: list[bytes] = []
         self.stamp, self.base, self.last, self.codec = None, None, 0, ""
         self.synced, self.count = False, {}
+        self.sound, self.shift, self.heard = False, None, 0  # sound: the stream has some
+        self.held: list[tuple] | None = None  # the start, until it is clear whether sound follows
+
+    def describe(self) -> dict:
+        return {"pieces": self.next, "bytes": self.taken, "codec": self.codec, "key_frame": self.synced, "sound": self.heard > 0}
 
     def attach(self, sink) -> None:
         """sink(bytes) receives the stream, starting at the next key frame."""
         with self.lock:
-            self.sink, self.synced, self.count = sink, False, {}
+            self.sink, self.synced, self.count, self.held = sink, False, {}, None
 
     def detach(self, sink) -> None:
         with self.lock:
@@ -499,7 +811,11 @@ class Relay:
 
     def feed(self, session: str, number: int, body: bytes) -> bool:
         with self.lock:
+            self.taken += len(body)
             if number == 0:
+                if self.sink and self.synced:  # the camera started over, so its clock did too
+                    self.sink(None)
+                    self.sink = None
                 self._reset()
                 self.session = session
                 self._sdp(body.decode("utf-8", "replace"))
@@ -514,7 +830,7 @@ class Relay:
             data, at = self.buf + body, 0
             while len(data) - at >= 4:
                 if data[at] != 0x24:  # lost our place, or an RTSP reply in between
-                    found = data.find(b"\x24\x00", at + 1)
+                    found = min((i for i in (data.find(b"\x24\x00", at + 1), data.find(b"\x24\x02", at + 1)) if i >= 0), default=-1)
                     if found < 0:
                         at = len(data)
                         break
@@ -525,6 +841,8 @@ class Relay:
                     break
                 if data[at + 1] == 0:
                     out += self._rtp(data[at + 4:at + 4 + size])
+                elif data[at + 1] == 2:
+                    out += self._sound(data[at + 4:at + 4 + size])
                 at += 4 + size
             self.buf = data[at:]
             if out and self.sink:
@@ -534,6 +852,7 @@ class Relay:
     def _sdp(self, sdp: str) -> None:
         import base64
         self.codec = "h265" if "H265/" in sdp else "h264"
+        self.sound = "a=roost-sound:aac" in sdp
         found = re.findall(r"sprop-(?:vps|sps|pps|parameter-sets)=([^;\s]+)", sdp)
         for part in ",".join(found).split(","):
             try:
@@ -595,7 +914,7 @@ class Relay:
                 self.fu = None
 
     def _frame(self) -> bytes:
-        nals, self.nals = [n for n in self.nals if n], []
+        nals, self.nals = [part for n in self.nals for part in _parts(n)], []
         if not nals:
             return b""
         h264 = self.codec == "h264"
@@ -621,7 +940,36 @@ class Relay:
             delta = self.last + 1
         self.last = delta
         aud = b"\0\0\0\1\x09\xf0" if h264 else b"\0\0\0\1\x46\x01\x50"
-        return self._ts(aud + b"".join(b"\0\0\0\1" + n for n in nals), delta + 90000, key)
+        return self._emit(0x100, aud + b"".join(b"\0\0\0\1" + n for n in nals), delta + 90000, key)
+
+    def _sound(self, p: bytes) -> bytes:
+        """One AAC frame. Video and sound are stamped by the same clock in the camera; if the numbers
+        turn out not to match, the first sound is put next to the picture it arrived with."""
+        if len(p) < 16 or p[8] != 0xFF or not self.sink or not self.synced or self.base is None:
+            return b""
+        stamp = struct.unpack_from(">Q", p)[0] * 9 // 100
+        if self.shift is None:
+            off = (stamp - self.base - self.last + 0x80000000) % 0x100000000 - 0x80000000
+            self.shift = -self.base if abs(off) < 3 * 90000 else self.last - stamp
+        at = (stamp + self.shift + 0x80000000) % 0x100000000 - 0x80000000 + 90000
+        if at <= self.heard or at < 0:
+            return b""
+        self.heard = at
+        return self._emit(0x101, p[8:], at, False)
+
+    def _emit(self, pid: int, data: bytes, pts: int, key: bool) -> bytes:
+        """Hold the first frames back until it is known whether the stream has sound, because that is
+        written at its very start."""
+        if self.held is None and pid == 0x100 and not self.count:
+            self.held = []
+        if self.held is None:
+            return self._ts(pid, data, pts, key)
+        self.held.append((pid, data, pts, key))
+        if self.sound and pid == 0x100 and pts - self.held[0][2] < self.SOUND_WAIT:
+            return b""
+        self.sound = pid == 0x101
+        held, self.held = self.held, None
+        return b"".join(self._ts(*frame) for frame in held)
 
     def _packet(self, pid: int, start: bool, payload: bytes, pcr: int | None = None, key: bool = False) -> bytes:
         """One 188-byte packet. payload must fit; the rest is stuffing."""
@@ -637,19 +985,21 @@ class Relay:
                 field = bytes([room - 1]) + extra + b"\xff" * (room - 1 - len(extra))
         return struct.pack(">BHB", 0x47, start << 14 | pid, (0x30 if field else 0x10) | n) + field + payload
 
-    def _ts(self, data: bytes, pts: int, key: bool) -> bytes:
+    def _ts(self, pid: int, data: bytes, pts: int, key: bool) -> bytes:
         out = bytearray()
         if key:
             pat = b"\0\xb0\x0d\0\1\xc1\0\0\0\1\xf0\0"
-            pmt = b"\2\xb0\x12\0\1\xc1\0\0\xe1\0\xf0\0" + bytes([0x1B if self.codec == "h264" else 0x24]) + b"\xe1\0\xf0\0"
-            for pid, table in ((0, pat), (0x1000, pmt)):
+            tracks = bytes([0x1B if self.codec == "h264" else 0x24]) + b"\xe1\0\xf0\0" + b"\x0f\xe1\1\xf0\0" * self.sound
+            pmt = b"\2\xb0" + bytes([13 + len(tracks)]) + b"\0\1\xc1\0\0\xe1\0\xf0\0" + tracks
+            for at, table in ((0, pat), (0x1000, pmt)):
                 table = b"\0" + table + struct.pack(">I", _crc32_mpeg(table))
-                out += self._packet(pid, True, table + b"\xff" * (184 - len(table)))
+                out += self._packet(at, True, table + b"\xff" * (184 - len(table)))
         t = pts & 0x1FFFFFFFF
-        pes = b"\0\0\1\xe0\0\0\x80\x80\5" + bytes([0x21 | t >> 29 & 14, t >> 22 & 255, 1 | t >> 14 & 254, t >> 7 & 255, 1 | t << 1 & 254])
+        video = pid == 0x100
+        pes = (b"\0\0\1\xe0\0\0" if video else b"\0\0\1\xc0" + struct.pack(">H", len(data) + 8)) + b"\x80\x80\5" + bytes([0x21 | t >> 29 & 14, t >> 22 & 255, 1 | t >> 14 & 254, t >> 7 & 255, 1 | t << 1 & 254])
         data, first = pes + data, True
         while data:
-            room = 176 if first else 184
-            out += self._packet(0x100, first, data[:room], pts - 45000 if first else None, key)
+            room = 176 if first and video else 184
+            out += self._packet(pid, first, data[:room], pts - 45000 if first and video else None, key)
             data, first = data[room:], False
         return bytes(out)

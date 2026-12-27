@@ -175,8 +175,10 @@ DEFAULT_SETTINGS = {
         "dormancyPlanSwitch": True,
         "deviceDormancyWakeTime": None,
         "plans": [],
+        "utcOffset": None,  # minutes, from the browser that saved the plan
     },
     "power": {
+        "batterySaver": "always",  # sleep when nobody is watching: always, in the hours above, or never
         "chargeAutoPowerOnSwitch": False,
         "chargeAutoPowerOnCapacity": 100,
         "chargingMode": 2,
@@ -223,6 +225,7 @@ DEFAULT_SETTINGS = {
 }
 
 ENUMS = {
+    ("power", "batterySaver"): ["always", "schedule", "never"],
     ("pir", "pirSensitivity"): ["high", "mid", "low"],
     ("pir", "pirRecordTime"): ["10s", "15s", "20s", "60s", "120s", "180s"],
     ("pir", "sdCardPirRecordTime"): ["10s", "15s", "20s", "60s", "120s", "180s"],
@@ -336,6 +339,9 @@ def merge_settings(current: dict, update: dict) -> dict:
                 # Server-managed timestamp; only meaningful when loading settings.json.
                 merged[group][key] = None if value in (None, "") else int(value)
                 continue
+            if group == "sleep" and key == "utcOffset":
+                merged[group][key] = None if value is None else max(-840, min(840, int(value)))
+                continue
             if group == "sleep" and key == "deviceDormancyWakeTime":
                 merged[group][key] = None if value in (None, "") else int(value)
                 continue
@@ -363,3 +369,33 @@ def merge_settings(current: dict, update: dict) -> dict:
                 continue
             merged[group][key] = value
     return merged
+
+
+def may_sleep(settings: dict, now: float, zone: str = "") -> bool:
+    """Whether the battery saver is on at this moment."""
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    mode = settings["power"].get("batterySaver", "always")
+    if mode != "schedule":
+        return mode == "always"
+    offset = settings["sleep"].get("utcOffset")
+    try:
+        tz = ZoneInfo(zone) if zone and zone.upper() != "UTC" else timezone(timedelta(minutes=offset or 0))
+    except (OSError, ValueError, KeyError):
+        tz = timezone(timedelta(minutes=offset or 0))
+    here = datetime.fromtimestamp(now, tz)
+    today, minute = (here.weekday() + 1) % 7, here.hour * 60 + here.minute  # 0 is Sunday
+    for plan in settings["sleep"].get("plans") or []:
+        for period in plan["periods"]:
+            start = period["startHour"] * 60 + period["startMinute"]
+            end = period["endHour"] * 60 + period["endMinute"]
+            if not period["enabled"]:
+                continue
+            if start < end:
+                inside = plan["weekday"] == today and start <= minute < end
+            else:  # past midnight
+                inside = (plan["weekday"] == today and minute >= start) or ((plan["weekday"] + 1) % 7 == today and minute < end)
+            if inside:
+                return True
+    return False

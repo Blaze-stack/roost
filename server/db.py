@@ -267,6 +267,21 @@ class VisitDB:
             ).fetchone()
         return self._row(row)
 
+    def near(self, camera: str, ts: float, within: float) -> dict | None:
+        """The visit closest to a moment, if there is one within that many seconds."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM visits WHERE camera = ? AND ts BETWEEN ? AND ? ORDER BY ABS(ts - ?) LIMIT 1",
+                (camera, ts - within, ts + within, ts)).fetchone()
+            return self._row(row)
+
+    def forget_clip(self, clip_path: str) -> None:
+        """The file is about to be replaced by a better one."""
+        with self.lock, self._connect() as conn:
+            still = clip_path.replace("clips/", "snapshots/", 1).rsplit(".", 1)[0] + ".jpg"
+            conn.execute("UPDATE visits SET snapshot_path = NULL WHERE clip_path = ? AND snapshot_path = ?", (clip_path, still))
+            conn.execute("UPDATE visits SET clip_path = NULL WHERE clip_path = ?", (clip_path,))
+
     def attach_media(self, visit_id: int, *, snapshot_path: str | None = None, clip_path: str | None = None) -> dict | None:
         fields = []
         values = []

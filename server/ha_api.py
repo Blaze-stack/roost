@@ -514,7 +514,7 @@ class HomeAssistantBridge:
             "solar_voltage": _number(st.get("solar_voltage")),
             "wifi_rssi": _number(st.get("rssi")),
             "motion": bool(st.get("motion")),
-            "dormancy_active": _truthy(st.get("dormancy")),
+            "dormancy_active": _truthy(st.get("dormancy")) or bool(getattr(self.state, "camera", None) and self.state.camera.asleep()),
             "sd_used_mb": _number(st.get("sd_used")),
             "sd_free_mb": _number(st.get("sd_free")),
             "sd_total_mb": _number(st.get("sd_total")),
@@ -722,6 +722,8 @@ class HomeAssistantBridge:
             with self.lock:
                 self._controls["sleep_requested_at"] = int(time.time())
                 self._save_controls()
+            link = getattr(self.state, "camera", None)
+            applied = link is not None and link.sleep_now()
             # Requesting sleep never changes dormancy_active; only camera telemetry does.
             detail = {"requested_at": _iso(self._controls.get("sleep_requested_at"))}
         elif command == "two_way_audio":

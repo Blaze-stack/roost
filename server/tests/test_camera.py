@@ -73,7 +73,7 @@ class Base(unittest.TestCase):
         return code, json.loads(out)
 
     def pair(self, **more):
-        code, d = self.admin("/api/camera/setup", {"home": "192.168.7.20", "url": URL, **more})
+        code, d = self.admin("/api/camera/setup", {"home": "192.168.7.20", "url": URL, "auto_update": "no", **more})
         self.assertEqual(code, 200, d)
         self.key = bytes.fromhex(json.loads((Path(self.tmp.name) / "camera.json").read_text())["key"])
         return d
@@ -195,7 +195,7 @@ class TestCalls(Base):
         self.assertLessEqual(len(kinds), 2)
 
     def test_clips(self):
-        clip = b"\0\0\0\x18ftypisom" + b"x" * 1000
+        clip = b"\0\0\0\x18ftypisom" + bytes(12) + b"\0\0\3\xe8mdat" + b"x" * 992 + b"\0\0\0\x10moov" + bytes(8)
         self.assertEqual(self.call("clip", clip)[0], 200)
         self.assertEqual(self.call("clip", b"not a movie at all")[0], 400)
         files = list((Path(self.tmp.name) / "clips").glob("*.mp4"))
@@ -219,6 +219,17 @@ class TestCalls(Base):
 
 
 class TestUpdates(Base):
+    def test_by_itself(self):
+        self.pair(auto_update="yes")
+        uid = self.poll()["update"].split(":")[0]
+        self.assertTrue(self.poll(update=f"{uid} downloading")["update"].startswith(uid))
+        self.assertNotIn("update", self.poll(update=f"{uid} failed: the new version could not reach Roost"))
+        self.assertNotIn("update", self.poll())  # this one is not forced on it again
+        self.state.camera.remember(refused="")
+        self.assertIn("update", self.poll())
+        self.assertNotIn("update", self.poll(build=self.state.camera.agent_build, update="x finished") if self.state.camera._end_update("finished") is None else {})
+        self.assertNotIn("update", self.poll(build=self.state.camera.agent_build))
+
     def setUp(self):
         super().setUp()
         self.pair()
@@ -322,7 +333,7 @@ class TestControls(Base):
     def test_siren_is_not_late(self):
         self.order()
         self.press("audible_alarm")
-        self.state.camera.buttons[0]["at"] -= 60
+        self.state.camera.buttons[0]["until"] -= 60
         self.assertEqual(self.order(), "")
         self.press("audible_alarm")
         uid = self.order().split()[0]
@@ -393,6 +404,23 @@ class TestRelay(unittest.TestCase):
         self.assertIn(b"\0\0\0\1\x67\x4d\x00\x28\0\0\0\1\x68\xee\x3c\x80\0\0\0\1\x65key", ts)
         self.assertIn(b"next", ts)
 
+    def test_everything_of_a_frame_in_one_unit(self):
+        """The camera cuts up the whole frame, parameter sets and start codes included, as if it were one unit."""
+        frame = b"\x67\x4d\0\x28new\0\0\0\1\x68\xeeset\0\0\0\1\x65" + bytes(range(1, 256)) * 12
+        cut = [frame[1:][i:i + 1380] for i in range(0, len(frame) - 1, 1380)]
+        data = b"".join(self.rtp(i, 0, bytes([0x7C, (0x80 if i == 0 else 0) | (0x40 if i == len(cut) - 1 else 0) | 7]) + c, i == len(cut) - 1)
+                        for i, c in enumerate(cut))
+        out = []
+        r = Relay()
+        r.attach(out.append)
+        r.feed("aa", 0, self.SDP)
+        r.feed("aa", 1, data + self.rtp(len(cut), 6000, b"\x41next"))
+        self.assertTrue(r.describe()["key_frame"])
+        ts = b"".join(out)
+        self.assertIn(b"\0\0\0\1\x67\x4d\0\x28new\0\0\0\1\x68\xeeset\0\0\0\1\x65\1\2\3", ts)
+        self.assertNotIn(b"\x68\xee\x3c\x80", ts)  # its own sets, not the older ones
+        self.assertIn(b"next", ts)
+
     def test_split_anywhere(self):
         data = b"".join(self.rtp(i, i * 6000, (b"\x65" if i == 0 else b"\x41") + bytes([i]) * 50) for i in range(9))
         whole = self.run_relay([(1, data)])
@@ -404,8 +432,49 @@ class TestRelay(unittest.TestCase):
         self.assertNotIn(b"broken", ts)
         self.assertIn(b"two", ts)
 
+    def sound(self, us, data=b"\xff\xf1aac-frame"):
+        p = struct.pack(">Q", us) + data
+        return b"$\2" + struct.pack(">H", len(p)) + p
+
+    def pts(self, ts, pid):
+        out = []
+        for i in range(0, len(ts), 188):
+            p = ts[i:i + 188]
+            if (p[1] << 8 | p[2]) & 0x5FFF == 0x4000 | pid:
+                at = 4 + (1 + p[4] if p[3] & 32 else 0)
+                b = p[at + 9:at + 14]
+                out.append((b[0] >> 1 & 7) << 30 | b[1] << 22 | b[2] >> 1 << 15 | b[3] << 7 | b[4] >> 1)
+        return out
+
+    def test_sound(self):
+        sdp, self.SDP = self.SDP, self.SDP + b"a=roost-sound:aac\r\n"
+        try:
+            # same clock: video at 1 s of the camera's time, sound 40 ms later
+            ts = self.run_relay([(1, self.rtp(1, 90000, b"\x65key")), (2, self.sound(1_040_000)), (3, self.rtp(2, 96000, b"\x41next") + self.sound(1_104_000))])
+            self.assertIn(b"\x1b\xe1\0\xf0\0\x0f\xe1\1\xf0\0", ts)  # both are announced
+            self.assertEqual(self.pts(ts, 0x100), [90000, 96000])
+            self.assertEqual(self.pts(ts, 0x101), [93600, 99360])
+            # other clocks: put where it arrived
+            ts = self.run_relay([(1, self.rtp(1, 90000, b"\x65key") + self.sound(77_000_000) + self.sound(77_064_000))])
+            self.assertEqual(self.pts(ts, 0x101), [90000, 95760])
+            # announced but never sent: the video does not wait forever, and no sound is promised
+            ts = self.run_relay([(1, b"".join(self.rtp(i, i * 6000, b"\x65key") for i in range(40)))])
+            self.assertEqual(len(self.pts(ts, 0x100)), 40)
+            self.assertNotIn(b"\x0f\xe1\1", ts)
+        finally:
+            self.SDP = sdp
+
+    def test_a_new_session_ends_the_stream(self):
+        out = []
+        r = Relay()
+        r.attach(out.append)
+        r.feed("aa", 0, self.SDP)
+        r.feed("aa", 1, self.rtp(1, 0, b"\x65key"))
+        r.feed("bb", 0, self.SDP)
+        self.assertIsNone(out[-1])
+
     def test_garbage(self):
-        for blob in (b"$\0\0\0" * 50, b"\0" * 999, secrets.token_bytes(5000), b"$\0\xff\xff", b"$\0\0\x0d" + b"\xbf" * 13):
+        for blob in (b"$\2\0\x14" + b"\xff" * 20, b"$\0\0\0" * 50, b"\0" * 999, secrets.token_bytes(5000), b"$\0\xff\xff", b"$\0\0\x0d" + b"\xbf" * 13):
             self.run_relay([(1, blob), (2, blob)])
 
 

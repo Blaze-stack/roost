@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 from urllib import request
 
@@ -59,7 +60,8 @@ class BirdLogTests(unittest.TestCase):
         self.httpd.server_close()
         self.tmp.cleanup()
 
-    def test_pending_backend_does_not_crash(self):
+    @mock.patch("bird_look.available", return_value=False)
+    def test_pending_backend_does_not_crash(self, _without):
         ident = BirdIdentifier({"bird_backend": "auto"})
         result = ident.identify(JPEG)
         self.assertEqual(result["status"], "pending")

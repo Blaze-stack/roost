@@ -70,7 +70,7 @@ def safe_filename(name: str) -> str:
 
 class OtaHub:
     def __init__(self, state):
-        self.state, self.link = state, state.camera
+        self.state = state
         data = Path(state.cfg["data_dir"])
         self.fw_dir = data / "firmware"
         self.fw_dir.mkdir(parents=True, exist_ok=True)
@@ -82,6 +82,13 @@ class OtaHub:
             for table, column in COLUMNS:
                 if column not in {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+
+    @property
+    def link(self):
+        return self.state.camera  # of the camera this request is about
+
+    def _links(self) -> dict:
+        return {u.key: u.link for u in list(self.state.units.all.values())}
 
     def close(self) -> None:
         with self.lock:
@@ -130,12 +137,13 @@ class OtaHub:
         out = {k: fw[k] for k in ("id", "filename", "version", "build_date", "system_build", "size", "md5", "sha256",
                                   "notes", "uploaded_at", "mode", "target", "build")}
         return {**out, "scrubbed": fw["scrubbed"] == "1", "private": bool(fw["key_id"]),
-                "old_key": bool(fw["key_id"]) and fw["key_id"] != self.link.key_id()}
+                "old_key": bool(fw["key_id"]) and fw["key_id"] != self.link.key_id(),
+                "for": next((k for k, link in self._links().items() if link.paired() and link.key_id() == fw["key_id"]), None)}
 
     # ---- the camera and its jobs -------------------------------------------
 
     def camera_id(self) -> str:
-        return str(self.state.cfg.get("camera_name") or "birdfeeder")
+        return self.state.unit.key
 
     def camera(self) -> dict:
         self.sync()
@@ -158,10 +166,15 @@ class OtaHub:
 
     def sync(self) -> None:
         """Bring the running job up to date with what the camera reported."""
+        links = self._links()
         with self.lock:
             for job in self._rows(f"SELECT * FROM ota_jobs WHERE status IN {ACTIVE}"):
-                now, last = self.link.describe(), self.link.last_update or {}  # describe() also ends stalled updates
-                up, system = now["update"] or {}, self.link.info.get("system")
+                link = links.get(job["camera_id"])
+                if link is None:
+                    self._set(job, status="failed", error="the camera was removed from Roost")
+                    continue
+                now, last = link.describe(), link.last_update or {}  # describe() also ends stalled updates
+                up, system = now["update"] or {}, link.info.get("system")
                 if job["link_id"] and up.get("id") == job["link_id"]:
                     status = {"downloading": "downloading", "installing": "rebooting"}.get(up["state"], "pending")
                     self._set(job, status=status, progress=up["at"])
@@ -184,7 +197,7 @@ class OtaHub:
         self._known(camera_id)
         fw, data = self.firmware(fw_id), self.data(fw_id)
         if fw["key_id"] and fw["key_id"] != self.link.key_id():
-            raise ValueError("this firmware was built with an older camera key. Build it again")
+            raise ValueError("this firmware was built for another camera or with an older key. Build it again")
         with self.lock:
             self.sync()
             if fw["build"] and fw["build"] == self.link.info.get("system"):
@@ -241,6 +254,9 @@ def handle(handler, hub: OtaHub, method: str, path: str) -> None:
                 handler._json(405, {"error": "method not allowed"})
         elif m := re.fullmatch(r"/api/cameras/([^/]+)/ota/(deploy|status|cancel)", path):
             name = unquote(m[1])
+            hub.state.here.unit = hub.state.units.by_key(name)
+            if hub.state.here.unit is None:
+                raise LookupError("no camera with that name")
             if (method, m[2]) == ("GET", "status"):
                 hub._known(name)
                 handler._json(200, hub.camera())

@@ -12,6 +12,7 @@ Configuration: environment variables override config.yaml.
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import hmac
@@ -31,11 +32,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from native_features import FEATURE_CATALOG, default_settings, merge_settings
+from native_features import FEATURE_CATALOG, merge_settings
 from db import VisitDB
-from live import CAMERA, LiveStream, mask_url
-from camera import BadSignature, CameraLink, WrongClock
+from live import CAMERA, mask_url
+from camera import BadSignature, WrongClock
+from card import recorded_at
+from units import MAIN, Unit, Units
 import ota
+import wake
 from bird_id import BirdIdentifier
 from unsubscribird import DEFAULTS as UNSUB_DEFAULTS, Unsubscribird
 from birds_api import BirdsRouter, required_role as birds_required_role
@@ -200,6 +204,25 @@ def mqtt_str(s: str) -> bytes:
     return struct.pack("!H", len(b)) + b
 
 
+# What the camera's Wi-Fi chip says about why it switched the camera on.
+START_REASONS = {0: "motion", 1: "Connect", 2: "its reset button", 3: "its bell button", 4: "a tamper alarm", 5: "charger plugged in", 6: "its timer",
+                 7: "low battery", 8: "switched on", 9: "it had stopped responding", 10: "its software crashed", 11: "Wi-Fi trouble",
+                 12: "its Wi-Fi chip started over", 14: "motion", 15: "Wi-Fi trouble", 16: "charged enough", 17: "a firmware update", 18: "it restarted itself", 24: "it restarted without a reason"}
+
+
+def has_index(mp4: bytes) -> bool:
+    """Whether a recording was finished. The part that says where everything is comes last."""
+    at = 0
+    while at + 8 <= len(mp4):
+        size = int.from_bytes(mp4[at:at + 4], "big")
+        if size < 8 or size > len(mp4) - at:
+            return False
+        if mp4[at + 4:at + 8] == b"moov":
+            return True
+        at += size
+    return False
+
+
 class MqttPublisher:
     RETRY_SECONDS = 15
 
@@ -310,30 +333,14 @@ class State:
         self.cfg = cfg
         self.lock = threading.Lock()
         self.events: list[dict] = []
-        self.status = {
-            "motion": False,
-            "battery": None,
-            "charging": None,
-            "charging_mode": None,
-            "solar": None,
-            "solar_state": None,
-            "solar_voltage": None,
-            "dormancy": None,
-            "sd_total": None,
-            "sd_used": None,
-            "sd_free": None,
-            "rssi": None,
-            "wakeup": None,
-            "last_event": None,
-            "updated": None,
-        }
         self.data = Path(cfg["data_dir"])
         self.data.mkdir(parents=True, exist_ok=True)
         (self.data / "snapshots").mkdir(exist_ok=True)
         (self.data / "clips").mkdir(exist_ok=True)
-        (self.data / "hls").mkdir(exist_ok=True)
-        self.live = LiveStream(cfg, self.data)
-        self.camera = CameraLink(self.data)
+        self.here = threading.local()  # which camera the request in this thread is about
+        self.units = Units(self)
+        self.recordings_lock = threading.Lock()
+        self.classify_lock = threading.Lock()
         self.ota = ota.OtaHub(self)
         self.mqtt = MqttPublisher(cfg)
         self.unsub = Unsubscribird(cfg, self.mqtt, self.data)
@@ -343,27 +350,7 @@ class State:
         self.ha = HomeAssistantBridge(self, self.db, cfg, self.data)
         self.shadow = None
         self.ha_commands = None
-        self.settings_path = self.data / "settings.json"
         self.shares_path = self.data / "shares.json"
-        self.settings = default_settings()
-        if self.settings_path.is_file():
-            try:
-                saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                saved = None
-                self._quarantine_settings()
-            except OSError as exc:
-                saved = None
-                print(f"roost: could not read settings.json: {exc}", flush=True)
-            if isinstance(saved, dict):
-                # Load group by group so one bad or unknown key cannot discard everything.
-                for group, values in saved.items():
-                    try:
-                        self.settings = merge_settings(self.settings, {group: values})
-                    except Exception as exc:
-                        print(f"roost: ignoring invalid saved setting group {group!r}: {exc}", flush=True)
-            elif saved is not None:
-                self._quarantine_settings()
         self.shares = []
         if self.shares_path.is_file():
             try:
@@ -379,7 +366,38 @@ class State:
         self._failures: dict[str, list[float]] = {}
         self.sessions_path = self.data / "sessions.json"
         self.sessions: dict[str, dict] = self._load_sessions()
-        self._latest_snapshot: tuple[int, Path | None] | None = None
+        self._latest_snapshot: dict[str, tuple[int, Path | None]] = {}
+
+    # ---- cameras ---------------------------------------------------------------
+    # Everything below works on "the camera of this request", or the first one.
+
+    @property
+    def unit(self) -> Unit:
+        return getattr(self.here, "unit", None) or self.units.all[MAIN]
+
+    @property
+    def camera(self):
+        return self.unit.link
+
+    @property
+    def live(self):
+        return self.unit.live
+
+    @property
+    def status(self) -> dict:
+        return self.unit.status
+
+    @property
+    def settings(self) -> dict:
+        return self.unit.settings
+
+    @settings.setter
+    def settings(self, value: dict) -> None:
+        self.unit.settings = value
+
+    @property
+    def settings_path(self) -> Path:
+        return self.unit.settings_path
 
     def base_topic(self) -> str:
         return f"{self.cfg['mqtt_prefix']}/{self.cfg['camera_name']}"
@@ -468,22 +486,108 @@ class State:
         return alert
 
     def camera_called(self, report: dict) -> None:
-        """Take over what the camera's regular call says. Only a start or a motion wake is an event."""
+        """Take over what the camera's regular call says. Only a start or motion is an event."""
+        unit = self.unit
+        unit.take_over_live(report)
         with self.lock:
-            self.status["updated"] = int(time.time())
-            if "rssi" in report:
-                self.status["rssi"] = report["rssi"]
+            unit.status["updated"] = int(time.time())
+            for name in ("rssi", "charging"):
+                if report.get(name, 0) != 0 or report.get(name) is False:  # a signal of 0 means it could not be measured
+                    unit.status[name] = report[name]
+            if "card_mb" in report:
+                total, free = report["card_mb"], report.get("card_free_mb", 0)
+                unit.status.update(sd_total=total, sd_free=free, sd_used=max(0, total - free))  # in MB
+            low = None
+            if 0 < report.get("battery", 0) <= 100:
+                unit.status["battery"] = report["battery"]
+                low = self._low_battery_transition(report["battery"], "status") if unit.main else None
+            if unit.status["motion"] and time.time() - unit.moved > MOTION_SHOWN:
+                unit.status["motion"] = False
+        if low:
+            self.ha_notify("event", low)
+        moves, unit.moves = unit.moves, report.get("moves", 0)
         if report.get("started"):
-            woke = report.get("wake") == 0
-            self.record_event({"event": "pir_wake" if woke else "camera_started", "source": "camera"})
-            if woke:
-                self.unsub.forward({"event": "pir_wake", "source": "camera"})
-                self.note_visit(source="event", camera=str(self.cfg.get("camera_name")))
+            if report.get("wake") == 0:
+                self.motion(unit, woke=True, report=report)
+            else:
+                self.record_event({"event": "camera_started", "source": "camera", "why": START_REASONS.get(report.get("wake"), "unknown"),
+                                   **({"before": report["before"]} if report.get("before") else {}),
+                                   **({"millivolts": report["millivolts"]} if "millivolts" in report else {})})
+        elif "moves" in report and report["moves"] > moves:
+            self.motion(unit, woke=False, report=report)
+        if unit.expecting and report.get("recording") is True:
+            unit.expecting = 0.0
+        elif unit.expecting and report.get("recording") is False and time.time() - unit.expecting > 8:
+            # The camera's program thinks it was nothing, or is waiting out its own cooldown.
+            unit.recorder.start("motion", unit.seconds("pir", "pirRecordTime", 15), unit.expecting)
+            unit.expecting = 0.0
+
+    def motion(self, unit: Unit, woke: bool, report: dict) -> None:
+        """The camera's motion sensor saw something."""
+        now = time.time()
+        if not woke and (not unit.settings["pir"].get("pirSensor", True) or now - unit.moved < unit.seconds("pir", "pirCooldown", 60)):
+            return
+        unit.moved = now
+        self.record_event({"event": "pir_wake" if woke else "motion", "source": "camera"})
+        if unit.main:
+            self.unsub.forward({"event": "pir_wake" if woke else "motion", "source": "camera"})
+        self.note_visit(source="event", camera=unit.key)
+        # Woken by motion, the camera records to its card by itself, which starts sooner. Asking for live video at
+        # the same time has made it start over, so Roost only records when it was awake already, or without a card,
+        # or when nothing good has come from the card the last few times.
+        if woke and report.get("card"):
+            unit.no_clip += 1
+            unit.expecting = now if unit.no_clip <= 3 else 0.0
+        elif report.get("recording"):
+            return  # the camera is still at it, from the motion before
+        if not (woke and report.get("card")) or unit.no_clip > 3:
+            unit.recorder.start("motion", unit.seconds("pir", "pirRecordTime", 15), now)
+
+    def keep_recording(self, unit: Unit, body: bytes, why: str, moved: float) -> str:
+        """Add a recording that Roost made itself to the library."""
+        self.here.unit = unit
+        with self.recordings_lock:
+            if unit.recorder.stopped:  # the camera's own recording has just come in
+                return ""
+            name = self.store_media("clips", body, ".mp4", prefix=unit.prefix, at=moved)
+            unit.recorder.made[name] = moved
+            self.record_event({"event": "clip", "file": name})
+            if unit.main:
+                self.unsub.forward({"event": "clip", "file": name}, clip_name=name)
+            if why == "motion":
+                self.note_visit(source="clip", clip_name=name, camera=unit.key, at=moved)
+        return name
+
+    def card_recording(self, unit: Unit, body: bytes, name: str) -> dict:
+        """A recording from the camera's SD card has arrived. Its name says when it was made."""
+        if not has_index(body):  # the camera went off while it was recording: nothing can play this
+            self.record_event({"event": "clip_damaged", "file": name})
+            return {"ok": False}
+        at = recorded_at(name)
+        if not at and time.time() - unit.moved < 180:
+            at = unit.moved  # its clock was not set yet
+        unit.no_clip = 0
+        with self.recordings_lock:
+            copy = None
+            if at:
+                copy = next((k for k, t in unit.recorder.made.items() if -60 < t - at < 60), None)
+                if unit.moved and abs(unit.moved - at) < 60:
+                    unit.recorder.cancel()  # this one is better: it started sooner
+            if copy:  # the same moment, recorded by Roost from live video
+                self.db.forget_clip("clips/" + copy)
+            result = self.store_upload("clips", body, at=at)
+            if copy:
+                unit.recorder.made.pop(copy, None)
+                (self.data / "clips" / copy).unlink(missing_ok=True)
+                (self.data / "snapshots" / (Path(copy).stem + ".jpg")).unlink(missing_ok=True)
+        return result
 
     def record_event(self, event: dict) -> dict:
         event = dict(event)
         event.setdefault("received", int(time.time()))
         kind = str(event.get("event") or event.get("type") or "status")
+        unit = self.unit
+        event.setdefault("cam", unit.id)
         event["alert"] = _alert_category(kind)
         low_battery_event = None
         with self.lock:
@@ -535,7 +639,8 @@ class State:
             if kind in ("motion_clear", "idle"):
                 self.status["motion"] = False
             snapshot = dict(self.status)
-        self.publish_state()
+        if unit.main:
+            self.publish_state()
         self.ha_notify("event", event)
         return snapshot
 
@@ -556,34 +661,46 @@ class State:
             return target.read_bytes()
         return None
 
-    def _frame_from_clip(self, rel: str | None) -> bytes | None:
-        if not rel:
-            return None
-        src = self.data / str(rel)
-        if not src.is_file():
-            return None
-        out = self.data / "snapshots" / (src.stem + "_frame.jpg")
+    def _frame_from_clip(self, clip: Path, still: Path) -> None:
+        """A picture from about a third into the recording, when the visitor has arrived."""
         try:
-            subprocess.run(
-                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                 "-i", str(src), "-frames:v", "1", str(out)],
-                check=False, timeout=20,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            return None
-        if out.is_file() and out.stat().st_size:
-            return out.read_bytes()
-        return None
+            for at in ("4", "0"):
+                subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", at, "-i", str(clip),
+                                "-frames:v", "1", "-q:v", "3", str(still)],
+                               check=False, timeout=60, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if still.is_file() and still.stat().st_size:
+                    return
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def classify_visit(self, visit_id: int) -> dict | None:
+        """Name the visitor. One at a time, because it keeps a small server busy for a second or two."""
+        with self.classify_lock:
+            return self._classify_visit(visit_id)
+
+    def _classify_visit(self, visit_id: int) -> dict | None:
         visit = self.db.get(visit_id)
         if not visit:
             return None
-        image = self._read_media(visit.get("snapshot_path"))
-        if image is None:
-            image = self._frame_from_clip(visit.get("clip_path"))
-        result = self.birds_api.apply_thresholds(self.birds.identify(image))
+        clip = self.data / str(visit.get("clip_path") or "-")
+        result = None
+        if clip.is_file():
+            still = self.data / "snapshots" / (clip.stem + ".jpg")
+            tmp = self.data / f"still-{int(visit_id)}.jpg"
+            if self.birds.looks_at_recordings():
+                result = self.birds.identify_recording(clip, tmp)
+            if not visit.get("snapshot_path"):
+                if not tmp.is_file():
+                    self._frame_from_clip(clip, tmp)
+                if tmp.is_file() and tmp.stat().st_size:
+                    taken = clip.stat().st_mtime
+                    os.utime(tmp, (taken, taken))
+                    os.replace(tmp, still)
+                    visit = self.db.attach_media(visit_id, snapshot_path=self._media_rel("snapshots", still.name)) or visit
+            tmp.unlink(missing_ok=True)
+        if result is None:
+            result = self.birds.identify(self._read_media(visit.get("snapshot_path")))
+        result = self.birds_api.apply_thresholds(result)
         updated = self.db.set_identification(
             visit_id,
             species=result.get("species"),
@@ -609,14 +726,17 @@ class State:
         clip_name: str | None = None,
         camera: str | None = None,
         classify: bool = True,
+        at: float | None = None,
     ) -> dict:
-        camera = camera or str(self.cfg.get("camera_name") or "birdfeeder")
+        camera = camera or self.unit.key
         window = float(self.cfg.get("bird_visit_window") or 120)
         snap_rel = self._media_rel("snapshots", snapshot_name) if snapshot_name else None
         clip_rel = self._media_rel("clips", clip_name) if clip_name else None
-        recent = self.db.recent_open(camera, window)
+        recent = self.db.near(camera, at, 60) if at else self.db.recent_open(camera, window)
         created = False
-        if recent and (
+        if recent and at and not ((snap_rel and recent.get("snapshot_path")) or (clip_rel and recent.get("clip_path"))):
+            visit = self.db.attach_media(recent["id"], snapshot_path=snap_rel, clip_path=clip_rel)
+        elif recent and not at and (
             (snap_rel and not recent.get("snapshot_path"))
             or (clip_rel and not recent.get("clip_path"))
             or (source == "event" and recent)
@@ -629,6 +749,7 @@ class State:
                 clip_path=clip_rel,
                 source=source,
                 status="pending",
+                ts=at,
             )
             created = True
         if classify and visit and (visit.get("snapshot_path") or visit.get("clip_path")) and not visit.get("verified"):
@@ -737,13 +858,25 @@ class State:
             return self.note_visit(source="shadow", camera=str(event.get("camera") or self.cfg.get("camera_name")))
         return None
 
-    def store_media(self, folder: str, body: bytes, suffix: str, prefix: str = "") -> str:
+    def store_upload(self, folder: str, body: bytes, at: float | None = None) -> dict:
+        """Add a picture or recording to the library and to a visit."""
+        unit = self.unit
+        name = self.store_media(folder, body, ".jpg" if folder == "snapshots" else ".mp4", prefix=unit.prefix, at=at)
+        kind = "snapshot" if folder == "snapshots" else "clip"
+        self.record_event({"event": kind, "file": name})
+        forward = None
+        if unit.main:
+            forward = self.unsub.forward({"event": kind, "file": name}, **({"clip_name": name} if kind == "clip" else {"snapshot": body}))
+        visit = self.note_visit(source=kind, at=at, camera=unit.key, **{kind + "_name": name})
+        return {"ok": True, "file": name, "unsubscribird": forward, "visit": visit}
+
+    def store_media(self, folder: str, body: bytes, suffix: str, prefix: str = "", at: float | None = None) -> str:
         """Save an upload under a unique name and return that name.
 
         The file appears in one step, so nothing can list, serve or cache a partial upload.
         """
         root = self.data / folder
-        stamp = int(time.time() * 1000)
+        stamp = int((at or time.time()) * 1000)
         while True:
             name = f"{prefix}{stamp}{suffix}"
             tmp = root / (name + PARTIAL_SUFFIX)
@@ -760,6 +893,8 @@ class State:
                 if taken:
                     tmp.unlink(missing_ok=True)
                     continue
+                if at:
+                    os.utime(tmp, (at, at))
                 os.replace(tmp, root / name)
             except OSError:
                 tmp.unlink(missing_ok=True)
@@ -772,23 +907,16 @@ class State:
             stamp = folder.stat().st_mtime_ns
         except OSError:
             return None
-        cached = self._latest_snapshot
+        unit = self.unit
+        cached = self._latest_snapshot.get(unit.id)
         # Adding a file changes the directory mtime. Ignore the cache while that mtime
         # is recent, because two quick uploads can share one timestamp tick.
         if cached and cached[0] == stamp and time.time() - stamp / 1e9 > 2:
             return cached[1]
-        newest = max(_scan_files(folder), key=lambda item: item[1].st_mtime_ns, default=None)
+        newest = max((f for f in _scan_files(folder) if unit.owns(f[0])), key=lambda item: item[1].st_mtime_ns, default=None)
         path = folder / newest[0] if newest else None
-        self._latest_snapshot = (stamp, path)
+        self._latest_snapshot[unit.id] = (stamp, path)
         return path
-
-    def _quarantine_settings(self) -> None:
-        try:
-            bad = self.settings_path.with_name("settings.json.bad")
-            self.settings_path.replace(bad)
-            print(f"roost: settings.json was unreadable; moved to {bad.name}", flush=True)
-        except Exception:
-            pass
 
     @staticmethod
     def _atomic_write(path: Path, text: str) -> None:
@@ -806,6 +934,13 @@ class State:
         if not isinstance(update, dict):
             raise ValueError("settings must be an object")
         update = json.loads(json.dumps(update))
+        unit = self.unit
+        if not unit.main and "notifications" in update:  # one choice for all cameras
+            self.here.unit = None
+            try:
+                self.update_settings({"notifications": update.pop("notifications")})
+            finally:
+                self.here.unit = unit
         with self.lock:
             notes = update.get("notifications")
             if isinstance(notes, dict):
@@ -821,6 +956,12 @@ class State:
                     notes = None
                 if notes is not None:
                     notes["updatedAt"] = int(time.time())
+            plan, power = update.get("sleep"), update.get("power")
+            if isinstance(plan, dict) and "dormancyPlanSwitch" in plan and not (isinstance(power, dict) and "batterySaver" in power):
+                # Home Assistant's schedule switch
+                on, mode = plan["dormancyPlanSwitch"] in (True, 1, "1", "true", "on"), self.settings["power"].get("batterySaver")
+                if on or mode == "schedule":
+                    update["power"] = {**(power or {}), "batterySaver": "schedule" if on else "never"}
             self.settings = merge_settings(self.settings, update)
             self.save_settings()
             saved = json.loads(json.dumps(self.settings))
@@ -829,9 +970,16 @@ class State:
         image = update.get("image")
         if isinstance(image, dict) and "whiteLight" in image:
             self.camera.press(f"light {saved['image']['whiteLight']}")
-        self.publish_settings()
+        if unit.main:
+            self.publish_settings()
         self.ha_notify("state")
-        return saved
+        return self.all_settings()
+
+    def all_settings(self) -> dict:
+        """This camera's settings, with the notifications that are the same for every camera."""
+        out = json.loads(json.dumps(self.settings))
+        out["notifications"] = json.loads(json.dumps(self.units.all[MAIN].settings["notifications"]))
+        return out
 
     def publish_settings(self) -> None:
         if not self.mqtt.enabled:
@@ -859,8 +1007,8 @@ class State:
     def list_clips(self) -> list[dict]:
         files = sorted(_scan_files(self.data / "clips"), key=lambda item: item[1].st_mtime_ns, reverse=True)
         return [
-            {"file": name, "bytes": st.st_size, "mtime": int(st.st_mtime), "url": f"/clips/{name}"}
-            for name, st in files
+            {"file": name, "bytes": st.st_size, "mtime": int(st.st_mtime), "url": f"/clips/{name}", "cam": m[1] if m else MAIN}
+            for name, st in files for m in [re.match(r"(cam\d+)-", name)]
         ]
 
     def storage(self) -> dict:
@@ -1310,6 +1458,7 @@ STATE: State | None = None
 
 
 PARTIAL_SUFFIX = ".part"
+MOTION_SHOWN = 60  # seconds "motion" stays on after the sensor saw something
 
 
 def _digest_eq(a: str, b: str) -> bool:
@@ -1431,6 +1580,10 @@ def index_page() -> bytes | None:
         if asset:
             body = body.replace(f"/static/{name}\"".encode(), f"/static/{name}?v={asset[2]}\"".encode())
     return body
+
+
+def _viewer_name(value) -> str:
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{4,40}", value) else "somebody"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1719,23 +1872,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(401, {"error": "device token required"})
         return False
 
-    def _store_upload(self, folder: str, body: bytes) -> dict:
-        assert STATE is not None
-        name = STATE.store_media(folder, body, ".jpg" if folder == "snapshots" else ".mp4")
-        kind = "snapshot" if folder == "snapshots" else "clip"
-        STATE.record_event({"event": kind, "file": name})
-        if kind == "clip":
-            forward = STATE.unsub.forward({"event": "clip", "file": name}, clip_name=name)
-            visit = STATE.note_visit(source="clip", clip_name=name)
-        else:
-            forward = STATE.unsub.forward({"event": "snapshot", "file": name}, snapshot=body)
-            visit = STATE.note_visit(source="snapshot", snapshot_name=name)
-        return {"ok": True, "file": name, "unsubscribird": forward, "visit": visit}
-
     def _camera_call(self, path: str) -> None:
         """A request from the camera itself. See camera.py for the signatures."""
         assert STATE is not None
-        cam = STATE.camera
+        cam = STATE.camera  # with several cameras, the key it signs with says which one it is
+        for unit in list(STATE.units.all.values()):
+            if unit.link.signed_by(path, self.headers):
+                STATE.here.unit, cam = unit, unit.link
 
         def answer(code: int, body: bytes, nonce: str) -> None:
             self._send(code, body, "application/octet-stream", {"X-Roost-Sign": cam.answer_sign(nonce, code, body)})
@@ -1755,6 +1898,7 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), self.headers.get("X-Roost-Body") or ""):
             self._json(401, {"error": "the request was changed on the way"})
             return
+        cam.touch()  # recordings and video are signs of life too
         what = path[len("/api/camera/"):]
         if what == "poll":
             try:
@@ -1764,23 +1908,74 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(info, dict):
                 answer(400, b"bad report\n", nonce)
                 return
-            STATE.camera_called(cam.called(info, self._tunnelled()))
-            answer(200, cam.orders(STATE.live.wanted()), nonce)
+            STATE.camera_called(cam.called(info, self._tunnelled(), bool(self.headers.get("Cf-Ray"))))
+            answer(200, cam.orders(STATE.live.asked()), nonce)
         elif what == "part":
             part = cam.part(body)
             answer(404 if part is None else 200, part or b"", nonce)
-        elif what == "clip":
+        elif re.fullmatch(r"clip(/[A-Za-z0-9+._-]{1,80})?", what):
             if body[4:8] != b"ftyp":
                 answer(400, b"not a recording\n", nonce)
                 return
-            self._store_upload("clips", body)
+            STATE.card_recording(STATE.unit, body, what[5:])
             answer(200, b"ok\n", nonce)
+        elif re.fullmatch(r"card/[0-9a-f]{8}/(\d{1,6}|no)", what):
+            _, uid, page = what.split("/")
+            answer(200 if STATE.unit.card.answer(uid, page, body) else 404, b"ok\n", nonce)
         elif re.fullmatch(r"live/[0-9a-f]{8}/\d{1,9}", what):
             _, session, number = what.split("/")
             ok = STATE.live.relay.feed(session, int(number), body)
-            answer(200 if ok else 404, (f"live={int(ok and STATE.live.wanted())}\n" + "poll=1\n" * cam.urgent()).encode(), nonce)
+            speech = STATE.live.spoken() if ok else b""
+            answer(200 if ok else 404, (f"live={int(ok and STATE.live.asked())}\n" + "poll=1\n" * cam.urgent()
+                                        + (f"talk={base64.b64encode(speech).decode()}\n" if speech else "")).encode(), nonce)
         else:
             answer(404, b"", nonce)
+
+    def _live_pieces(self) -> None:
+        """MP4 pieces for the page's player: everything after the ones it has, waiting a little for new ones."""
+        assert STATE is not None
+        if self._require("viewer") is None:
+            return
+        query = parse_qs(urlparse(self.path).query)
+        live = STATE.live
+        name = _viewer_name(query.get("id", [""])[0])
+        if live.url() != CAMERA or live.watched():  # it takes Connect to start the camera
+            live.connect(name)
+        try:
+            number = int(query.get("after", ["-1"])[0])
+        except ValueError:
+            number = -1
+        body, following = live.pieces.after(query.get("stream", [""])[0], number, 4)
+        self._send(200 if body else 204, body, "video/mp4",
+                   {"X-Live-Stream": live.pieces.stream, "X-Live-Next": str(following), "X-Live-Codecs": live.pieces.codecs})
+
+    def _live_post(self, what: str, body: bytes) -> None:
+        assert STATE is not None
+        live = STATE.live
+        if what == "talk":
+            if self._require("operator") is None:
+                return
+            if len(body) > 16000 or not live.say(body):
+                self._json(409, {"error": "connect to the live video first"})
+                return
+            self._json(200, {"ok": True})
+            return
+        if self._require("viewer") is None:
+            return
+        try:
+            name = _viewer_name(json.loads(body.decode("utf-8") or "{}").get("id"))
+        except (ValueError, AttributeError):
+            self._json(400, {"error": "invalid json"})
+            return
+        if what == "connect":
+            if not live.enabled():
+                self._json(409, {"error": "live video is switched off in Camera Settings"})
+                return
+            live.connect(name)
+        else:
+            for viewer in (name, "hls:" + self._client(), "still:" + self._client()):
+                live.disconnect(viewer)
+        self._json(200, {"ok": True, "live": live.state, "error": live.error, "sleep": STATE.camera.sleep_state()})
 
     def _camera_admin(self, method: str, path: str) -> None:
         """The camera page in Roost: connection, SD card files, restart and updates."""
@@ -1793,8 +1988,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and what == "":
                 pass
             elif method == "GET" and what == "card.zip":
-                self._send(200, cam.card_zip(str(STATE.cfg["camera_name"])), "application/zip",
-                           {"Content-Disposition": 'attachment; filename="roost-sd-card.zip"'})
+                self._send(200, cam.card_zip(STATE.unit.key), "application/zip",
+                           {"Content-Disposition": f'attachment; filename="roost-sd-card{"" if STATE.unit.main else "-" + STATE.unit.id}.zip"'})
                 return
             elif method != "POST":
                 self._json(404, {"error": "not found"})
@@ -1811,6 +2006,8 @@ class Handler(BaseHTTPRequestHandler):
                     cam.update_agent()
                 elif what == "cancel":
                     cam.cancel_update()
+                elif what == "retry-sleep":
+                    cam.retry_sleep()
                 else:
                     self._json(404, {"error": "not found"})
                     return
@@ -1818,6 +2015,95 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
             return
         self._json(200, {"ok": True, **cam.describe()})
+
+    def _begin(self) -> bool:
+        """Before every request: which camera it is about (?cam=), and whether it may come in at all."""
+        assert STATE is not None
+        STATE.here.unit = None  # connections are kept open, and with them this thread
+        if self._remote_blocked():
+            return False
+        url = urlparse(self.path)
+        cam = parse_qs(url.query).get("cam", [""])[0]
+        if url.path.startswith("/hls/~"):  # a playlist's pieces are found next to it
+            cam, _, rest = url.path[len("/hls/~"):].partition("/")
+            self.path = f"/hls/{rest}?cam={cam}"
+        if cam and cam != MAIN:
+            unit = STATE.units.all.get(cam)
+            if unit is None:
+                self._json(404, {"error": "no such camera"})
+                return False
+            STATE.here.unit = unit
+        return True
+
+    def _cameras(self, method: str, path: str, body: bytes) -> None:
+        """The list of cameras: look, add, rename, remove."""
+        assert STATE is not None
+        if self._require("viewer" if method == "GET" else "admin") is None:
+            return
+        uid = path[len("/api/cameras"):].strip("/")
+        new = None
+        try:
+            if method != "GET":
+                data = json.loads(body.decode("utf-8") or "{}") if body else {}
+                if not isinstance(data, dict):
+                    raise ValueError("send an object")
+                if uid and uid not in STATE.units.all:
+                    raise LookupError("no such camera")
+                if method == "POST" and not uid:
+                    new = STATE.units.add(data.get("name"))
+                    first = STATE.units.all[MAIN].link.saved  # it will find Roost where the first one does
+                    if first.get("home") or first.get("url"):
+                        new.link.setup({"home": first.get("home") or "", "url": first.get("url") or "", "install": first.get("install") or "yes"})
+                elif method in ("POST", "PATCH", "PUT") and uid:
+                    STATE.units.rename(uid, data.get("name"))
+                elif method == "DELETE" and uid:
+                    STATE.units.remove(uid)
+                else:
+                    raise LookupError("not found")
+        except LookupError as exc:
+            self._json(404, {"error": str(exc.args[0])})
+            return
+        except ValueError as exc:
+            self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
+            return
+        self._json(200, {"ok": True, "cameras": STATE.units.list(), **({"id": new.id} if new else {})})
+
+    def _card(self, method: str, path: str, body: bytes) -> None:
+        """What is on the camera's SD card."""
+        assert STATE is not None
+        card, what = STATE.unit.card, path[len("/api/card"):].strip("/")
+        if self._require("viewer" if method in ("GET", "HEAD") else "operator") is None:
+            return
+        try:
+            if method in ("GET", "HEAD") and not what:
+                self._json(200, card.describe())
+            elif method in ("GET", "HEAD") and what == "file":
+                name = parse_qs(urlparse(self.path).query).get("path", [""])[0]
+                if name not in card.files or not card.cached(name).is_file():
+                    raise LookupError("fetch it from the camera first")
+                self._send_file(card.cached(name), CACHE_MEDIA)
+            elif method == "POST" and what in ("refresh", "fetch", "save"):
+                data = json.loads(body.decode("utf-8") or "{}")
+                name = str(data.get("path") or "") if isinstance(data, dict) else ""
+                if what != "save":
+                    if not (STATE.camera.online() or STATE.camera.asleep()) and not (what == "fetch" and card.cached(name).is_file()):
+                        raise ValueError("the camera is not connected right now")
+                    if what == "refresh":
+                        card.refresh()
+                    self._json(200, {"ok": True, **(card.fetch(name, data.get("small") is True) if what == "fetch" else {"reading": True})})
+                    return
+                if name not in card.files or not card.cached(name).is_file():
+                    raise LookupError("fetch it from the camera first")
+                known = next((f for f in card.describe()["files"] if f["path"] == name and f.get("clip")), None)
+                picture = name.lower().endswith(".jpg")
+                self._json(200, {"ok": True, "file": known["clip"]} if known else
+                           STATE.store_upload("snapshots" if picture else "clips", card.cached(name).read_bytes(), at=recorded_at(name.rsplit("/", 1)[-1])))
+            else:
+                self._json(404, {"error": "not found"})
+        except LookupError as exc:
+            self._json(404, {"error": str(exc.args[0])})
+        except ValueError as exc:
+            self._json(400, {"error": "invalid json" if isinstance(exc, json.JSONDecodeError) else str(exc)})
 
     def _route_modules(self, method: str) -> bool:
         """Dispatch /api/birds/* to BirdsRouter and /api/ha/* + /snapshot/latest.jpg to HomeAssistantBridge."""
@@ -1873,7 +2159,7 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_HEAD(self):
-        if self._remote_blocked():
+        if not self._begin():
             return
         if self._route_modules("HEAD"):
             return
@@ -1881,7 +2167,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert STATE is not None
-        if self._remote_blocked():
+        if not self._begin():
             return
         path = urlparse(self.path).path
         if self._route_modules("GET"):
@@ -1930,10 +2216,25 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/camera" or path.startswith("/api/camera/"):
             self._camera_admin("GET", path)
             return
+        if path == wake.PATH:
+            links = [u.link.wake for u in list(STATE.units.all.values()) if u.link.paired()]
+            if links:
+                wake.serve(self, links)
+            else:
+                self._json(404, {"error": "not found"})
+            return
+        if path == "/api/cameras":
+            self._cameras("GET", path, b"")
+            return
+        if path == "/api/card" or path.startswith("/api/card/"):
+            self._card("GET", path, b"")
+            return
+        if path == "/live/pieces":
+            self._live_pieces()
+            return
         if path == "/api/status":
             if self._require("viewer") is None:
                 return
-            STATE.live.viewer()
             with STATE.lock:
                 status = dict(STATE.status)
                 updated = status.get("updated")
@@ -1944,16 +2245,23 @@ class Handler(BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         online = False
                 live = STATE.live.state
-                status["online"] = STATE.camera.online() or online or live == "live"
+                link = STATE.camera.describe()
+                status["online"] = link["online"] or online or live == "live"
+                status["sleep"] = link["sleep"]
+                if link["info"].get("can_sleep") is not None:
+                    status["dormancy"] = link["sleep"]["state"] in ("asleep", "waking")
                 status["last_seen"] = updated
                 status["light"], status["controls"] = STATE.camera.light(), STATE.camera.controls()
                 status["control_error"] = STATE.camera.last_control
-                link = STATE.camera.describe()
                 status["link"] = {k: link[k] for k in ("paired", "online", "new_version")}
                 payload = {
-                    "camera": STATE.cfg["camera_name"],
+                    "camera": STATE.unit.key,
+                    "id": STATE.unit.id,
+                    "name": STATE.units.name(STATE.unit),
+                    "cameras": [{"id": u.id, "key": u.key, "name": STATE.units.name(u)} for u in list(STATE.units.all.values())],
+                    "recording": STATE.unit.recorder.running,
                     "status": status,
-                    "events": list(STATE.events[-20:]),
+                    "events": [e for e in STATE.events if e.get("cam", MAIN) == STATE.unit.id][-20:],
                     "rtsp": {
                         "source": mask_url(STATE.live.url()) or None,
                         "main": STATE.cfg.get("rtsp_main_path"),
@@ -1975,6 +2283,11 @@ class Handler(BaseHTTPRequestHandler):
             if self._require("viewer") is None:
                 return
             snap = STATE.latest_snapshot()
+            try:  # the last picture of live video, if that is newer
+                if not snap or STATE.live.last_still.stat().st_mtime > snap.stat().st_mtime:
+                    snap = STATE.live.last_still if STATE.live.last_still.is_file() else snap
+            except OSError:
+                pass
             if not snap:
                 self._json(404, {"error": "no snapshot"})
                 return
@@ -1984,7 +2297,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/live.jpg":
             if self._require("viewer") is None:
                 return
-            STATE.live.viewer()
+            if STATE.live.wanted():
+                STATE.live.connect("still:" + self._client())
             if STATE.live.state != "live":
                 self._json(404, {"error": "no live video"})
                 return
@@ -1998,7 +2312,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/hls/"):
             if self._require("viewer") is None:
                 return
-            STATE.live.viewer()
+            STATE.live.connect("hls:" + self._client())  # opening it in a player is asking for live video
             rel = path[len("/hls/"):]
             if ".." in rel or rel.startswith("/"):
                 self._json(400, {"error": "bad path"})
@@ -2063,7 +2377,7 @@ class Handler(BaseHTTPRequestHandler):
             if self._require("viewer") is None:
                 return
             with STATE.lock:
-                settings = json.loads(json.dumps(STATE.settings))
+                settings = STATE.all_settings()
             settings["image"]["whiteLight"] = int(STATE.camera.light())  # a button, not a setting: show what it does
             self._json(200, {"settings": settings, "applied_to_camera": STATE.camera.controls()})
             return
@@ -2097,14 +2411,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_PUT(self):
-        if self._remote_blocked():
+        if not self._begin():
             return
         if self._route_modules("PUT"):
             return
         self.do_POST()
 
     def do_PATCH(self):
-        if self._remote_blocked():
+        if not self._begin():
             return
         if self._route_modules("PATCH"):
             return
@@ -2112,7 +2426,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         assert STATE is not None
-        if self._remote_blocked():
+        if not self._begin():
             return
         path = urlparse(self.path).path
         if ota.ota_path(path):
@@ -2120,6 +2434,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/session":
             self._logout()
+            return
+        if path.startswith("/api/cameras/"):
+            self._cameras("DELETE", path, b"")
             return
         if path.startswith("/api/shares/"):
             if self._require("admin") is None:
@@ -2134,7 +2451,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         assert STATE is not None
-        if self._remote_blocked():
+        if not self._begin():
             return
         path = urlparse(self.path).path
         if self._route_modules("POST"):
@@ -2155,6 +2472,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/auth/session":
             self._login(body)
+            return
+        if path == "/api/cameras" or re.fullmatch(r"/api/cameras/[a-z0-9]+", path):
+            self._cameras("POST", path, body)
+            return
+        if path.startswith("/api/card/"):
+            self._card("POST", path, body)
+            return
+        if path == "/api/live/record":
+            if self._require("operator") is None:
+                return
+            if not STATE.unit.recorder.start("button", 15):
+                self._json(409, {"error": "live video is switched off in Camera Settings"})
+                return
+            self._json(200, {"ok": True})
+            return
+        if path in ("/api/live/connect", "/api/live/disconnect", "/api/live/talk"):
+            self._live_post(path.rsplit("/", 1)[1], body)
             return
         if path in ("/api/events", "/api/event"):
             if not self._device_ok():
@@ -2183,7 +2517,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": "empty body"})
                 return
             folder = "snapshots" if path.endswith("snapshot") else "clips"
-            self._json(200, self._store_upload(folder, body))
+            self._json(200, STATE.store_upload(folder, body))
             return
         if path == "/api/discovery":
             if self._require("admin") is None:
@@ -2344,6 +2678,59 @@ td, th {{ border-bottom: 1px solid #333; padding: 0.4rem; text-align: left; vert
 </body></html>"""
 
 
+class Server(ThreadingHTTPServer):
+    """Also takes encrypted connections on the same port, for the camera's Wi-Fi chip. See wake.py."""
+    sniffer: wake.Sniffer
+
+    def finish_request(self, request, client_address):
+        try:
+            secure = self.sniffer.wrap(request)
+        except OSError:
+            return
+        try:
+            self.RequestHandlerClass(secure, client_address, self)
+        finally:
+            if secure is not request:
+                try:
+                    secure.close()  # wrapping took the socket over, so shutdown_request cannot
+                except OSError:
+                    pass
+
+    def shutdown_request(self, request):
+        try:
+            super().shutdown_request(request)
+        except OSError:
+            pass
+
+
+class ChipHandler(Handler):
+    """The next port, for the camera's Wi-Fi chip only: it cannot share one with the camera's own program,
+    because the chip keeps all traffic from its address and port for itself."""
+
+    def do_GET(self) -> None:
+        if urlparse(self.path).path == wake.PATH:
+            super().do_GET()
+        else:
+            self.send_error(404)
+
+    def _nothing(self) -> None:
+        self.send_error(404)
+
+    do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _nothing
+
+
+def _listen_for_chips(cfg: dict, sniffer) -> Server | None:
+    port = int(cfg["http_port"]) + 1
+    try:
+        chips = Server((cfg["http_host"], port), ChipHandler)
+    except (OSError, OverflowError) as exc:
+        print(f"Port {port} is not available, so a sleeping camera at home can only be reached through the web address: {exc}", flush=True)
+        return None
+    chips.sniffer = sniffer
+    threading.Thread(target=chips.serve_forever, daemon=True, name="roost-chips").start()
+    return chips
+
+
 def make_server(cfg: dict) -> tuple[ThreadingHTTPServer, State]:
     global STATE
     STATE = State(cfg)
@@ -2353,10 +2740,13 @@ def make_server(cfg: dict) -> tuple[ThreadingHTTPServer, State]:
         STATE.ha.publish_discovery()
     except Exception:
         pass
-    STATE.live.start()
+    STATE.units.start()
     STATE.start_shadow()
     STATE.start_ha_commands()
-    httpd = ThreadingHTTPServer((cfg["http_host"], int(cfg["http_port"])), Handler)
+    httpd = Server((cfg["http_host"], int(cfg["http_port"])), Handler)
+    httpd.sniffer = wake.Sniffer(STATE.data)
+    if int(cfg["http_port"]):
+        _listen_for_chips(cfg, httpd.sniffer)
     return httpd, STATE
 
 

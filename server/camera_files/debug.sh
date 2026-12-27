@@ -40,6 +40,8 @@ switch_off() {
     ours "$CFG/app.sh" && mv "$CFG/app.sh" "$CFG/roost/app.sh.off"
     [ -f "$CFG/roost/start.sh" ] && [ -f "$CFG/hardware_test.conf" ] &&
         mv "$CFG/hardware_test.conf" "$CFG/roost/hardware_test.conf.off"
+    [ -h "$CFG/websocket_info.json" ] && rm "$CFG/websocket_info.json"
+    rm -f "$CFG/roost/saver"
     [ -f "$CFG/websocket_info.json.vico" ] && mv "$CFG/websocket_info.json.vico" "$CFG/websocket_info.json"
     sync
 }

@@ -363,7 +363,7 @@ DEV_APP = b"""#!/bin/sh
 # Roost: runs before the stock camera program, then becomes it.
 # Whatever goes wrong in here, the camera program must still start.
 [ -f /config/hardware_test.conf ] || cp /system/roost/hardware_test.conf /config/hardware_test.conf
-[ -f /config/websocket_info.json ] && mv /config/websocket_info.json /config/websocket_info.json.vico
+[ -f /config/websocket_info.json ] && [ ! -h /config/websocket_info.json ] && mv /config/websocket_info.json /config/websocket_info.json.vico
 ( ROOST_HOME=/system/roost; . /system/roost/start.sh )
 exec /system/roost/dev_app "$@"
 """

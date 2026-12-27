@@ -236,13 +236,20 @@
     return h;
   }
 
+  /* Which camera a request is about. The first one needs no mention. */
+  const MAIN_CAM = "main";
+  function camUrl(path) {
+    if (!S.camId || S.camId === MAIN_CAM || path.startsWith("/api/auth")) return path;
+    return path + (path.includes("?") ? "&" : "?") + "cam=" + encodeURIComponent(S.camId);
+  }
+
   async function api(path, opts) {
     opts = opts || {};
     const init = { method: opts.method || "GET", headers: opts.anon ? {} : authHeaders(opts.headers), credentials: "same-origin" };
     if (opts.json !== undefined) { init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.json); }
     else if (opts.body !== undefined) init.body = opts.body;
     try {
-      const res = await fetch(path, init);
+      const res = await fetch(camUrl(path), init);
       const type = res.headers.get("content-type") || "";
       let data = null;
       if (type.includes("json")) { try { data = await res.json(); } catch (e) { data = null; } }
@@ -256,7 +263,7 @@
 
   async function apiBlob(path) {
     try {
-      const res = await fetch(path, { headers: authHeaders(), credentials: "same-origin" });
+      const res = await fetch(camUrl(path), { headers: authHeaders(), credentials: "same-origin" });
       if (!res.ok) return { ok: false, status: res.status, error: "HTTP " + res.status };
       return { ok: true, status: res.status, blob: await res.blob(), etag: res.headers.get("etag") };
     } catch (e) { return { ok: false, status: 0, error: "Server unreachable" }; }
@@ -338,6 +345,8 @@
     status: null,
     summary: null,
     settings: null,
+    camId: store.get("cam", MAIN_CAM),
+    cams: [],
     applied: null,
     species: null,
     auth: { enabled: false, authenticated: true, role: null },
@@ -395,9 +404,11 @@
   /* ------------------------------------------------------------------ */
   async function loadStatus() {
     const r = await api("/api/status");
+    if (r.status === 404 && S.camId !== MAIN_CAM) { pickCamera(MAIN_CAM); return r; } // it was removed
     if (r.ok && r.data && typeof r.data === "object") {
       S.status = r.data;
       S.events = Array.isArray(r.data.events) ? r.data.events : S.events;
+      S.cams = asArray(r.data.cameras);
       const st = r.data.status || {}, bad = st.control_error || "";
       S.link = st.link || null;
       if (bad && bad !== S.controlError) toast("The camera could not do that (" + bad.replace(/^failed: /, "") + ")", true);
@@ -512,13 +523,34 @@
     return st;
   }
   function cameraName() {
-    const n = (S.status && (S.status.camera || S.status.camera_name)) || "";
-    if (!n || n === "birdfeeder") return "Smart Camera";
-    return titleCase(n);
+    return (S.status && S.status.name) || "Bird Feeder";
+  }
+  /* A visit or recording knows its camera by key or id; show the name. */
+  function cameraLabel(key) {
+    const c = S.cams.find((x) => x.key === key || x.id === key);
+    return c ? c.name : titleCase(key);
+  }
+  function pickCamera(id) {
+    if (id === S.camId) return;
+    stopWatching();
+    S.camId = id; store.set("cam", id);
+    S.status = S.settings = null; S.snapshotTag = null; S.snapshotOk = null; S.applied = null; S.controlError = ""; S.connectError = "";
+    S.events = [];
+    render();
+    loadStatus().then(renderTopbar);
+  }
+  function camerasHtml() {
+    if (S.cams.length < 2) return "";
+    return '<div class="cam-pick" role="group" aria-label="Cameras">' + S.cams.map((c) =>
+      '<button type="button" data-cam="' + esc(c.id) + '" aria-pressed="' + (c.id === S.camId) + '" class="' + (c.id === S.camId ? "on" : "") + '">' + icon("camera") + "<span>" + esc(c.name) + "</span></button>").join("") + "</div>";
   }
   function batteryText() {
     const b = cam().battery;
     return b == null || b === "" ? "—" : Math.round(Number(b)) + "%";
+  }
+  function voltageText() { // measured. The percentage is the camera's own guess, and it starts over when the camera does
+    const mv = S.link && S.link.info && S.link.info.millivolts;
+    return mv ? (mv / 1000).toFixed(2) + " V" : "";
   }
   function isCharging() {
     const c = cam().charging;
@@ -721,13 +753,42 @@
 
   function openAddCamera() {
     const rtsp = (S.status && S.status.rtsp) || {};
-    let ip = "";
     const m = String(rtsp.source || "").match(/rtsp:\/\/(?:[^@/]+@)?([^/:]+)/);
-    if (m) ip = m[1];
     openSheet({
       title: "Add Camera",
-      body: sdGuideHtml(ip) + '<p class="small muted">Current RTSP source on Roost: <strong>' + esc(rtsp.source || "not configured") + "</strong></p>",
-      onMount: bindSdGuide,
+      body: '<form id="add-cam" class="stack" style="gap:14px"><p class="muted small">For another bird feeder camera of the same kind. It gets its own key, so it needs its own SD card files: they are the next step.</p>' +
+        '<label class="field">Name<input name="name" maxlength="40" placeholder="Back yard" autocomplete="off" required></label>' +
+        '<p class="form-error" id="add-error" role="alert" hidden></p>' +
+        '<div class="row"><button class="btn primary" type="submit">Add camera</button></div></form>' +
+        '<details class="tunnel-help"><summary>Only watch a camera on this network, without connecting it to Roost</summary>' + sdGuideHtml(m ? m[1] : "") + "</details>",
+      onMount: (el) => {
+        bindSdGuide(el);
+        $("#add-cam", el).addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const r = await api("/api/cameras", { method: "POST", json: { name: e.target.elements.name.value } });
+          if (!r.ok) { const out = $("#add-error", el); out.hidden = false; out.textContent = r.error; return; }
+          S.cams = r.data.cameras;
+          closeOverlay();
+          pickCamera(r.data.id);
+          toast("Camera added. Now make its SD card");
+          openCameraLink();
+        });
+      },
+    });
+  }
+
+  function renameCamera() {
+    openSheet({
+      title: "Rename Camera",
+      body: '<form id="name-cam" class="stack" style="gap:14px"><label class="field">Name<input name="name" maxlength="40" autocomplete="off" required value="' + esc(cameraName()) + '"></label>' +
+        '<p class="form-error" id="name-error" role="alert" hidden></p><div class="row"><button class="btn primary" type="submit">Save</button></div></form>',
+      onMount: (el) => $("#name-cam", el).addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const r = await api("/api/cameras/" + S.camId, { method: "POST", json: { name: e.target.elements.name.value } });
+        if (!r.ok) { const out = $("#name-error", el); out.hidden = false; out.textContent = r.error; return; }
+        closeOverlay();
+        render();
+      }),
     });
   }
 
@@ -744,14 +805,18 @@
 
   function liveStatePill() {
     if (S.hls === true || S.still) return '<span class="live-pill"><i></i>Live</span>';
+    const sleep = sleepState().state;
+    if (sleep === "asleep") return '<span class="live-pill standby"><i></i>Asleep</span>';
+    if (sleep === "waking") return '<span class="live-pill standby"><i></i>Waking up</span>';
     const cs = cameraState();
     if (cs === "offline") return '<span class="live-pill offline"><i></i>Offline</span>';
     if (cs === "standby") return '<span class="live-pill standby"><i></i>Standby</span>';
-    return '<span class="live-pill standby"><i></i>' + (S.snapshotOk ? "Snapshot" : "Standby") + "</span>";
+    return '<span class="live-pill standby"><i></i>' + (cs === "online" && sleep ? "Ready" : S.snapshotOk ? "Snapshot" : "Standby") + "</span>";
   }
+  const stateName = () => (sleepState().state === "waking" ? "Waking up" : asleepNow() ? "Asleep" : titleCase(cameraState()));
   function cameraPill() {
     const cs = cameraState();
-    return '<span class="pill dot ' + (cs === "online" ? "ok" : cs === "standby" ? "warn" : "") + '">' + titleCase(cs) + "</span>";
+    return '<span class="pill dot ' + (cs === "online" ? "ok" : cs === "standby" ? "warn" : "") + '">' + stateName() + "</span>";
   }
 
   /* The camera card is painted in sections, so refreshing its status never touches the stage and its video. */
@@ -797,8 +862,13 @@
     setHtml($("#cam-head"), camHeadHtml());
     setHtml($("#cam-quick"), camQuickHtml());
     setHtml($("#stage-state"), liveStatePill());
-    const talk = $("#talk-btn"), note = $("#cam-note");
-    if (talk) talk.disabled = true; // the camera's speaker is not connected to Roost yet
+    paintConnect();
+    const talk = $("#talk-btn"), note = $("#cam-note"), label = $("#talk-label");
+    if (talk && !talk.classList.contains("active")) {
+      const why = talkBlocked();
+      talk.disabled = !!why;
+      label.textContent = why || "Hold to talk";
+    }
     if (note) { const why = controlReady() ? "" : controlNote(); note.hidden = !why; setHtml($("span", note), why); }
   }
 
@@ -813,8 +883,10 @@
           '<button class="btn sm" id="stage-setup" data-action="install-guide" type="button" hidden>Connect your camera</button></div>' +
         '<img id="stage-img" alt="Latest camera snapshot" decoding="async" hidden>' +
         '<video id="stage-video" playsinline muted autoplay hidden></video>' +
+        '<div class="stage-connect" id="stage-connect" hidden></div>' +
         '<div class="stage-state" id="stage-state"></div>' +
         '<div class="stage-tools">' +
+          '<button data-action="disconnect" type="button" id="stage-stop" aria-label="Disconnect" title="Disconnect" hidden>' + icon("x") + "</button>" +
           '<button data-action="record" type="button" class="rec" aria-label="Record" title="Record">' + icon("record") + "</button>" +
           '<button data-action="snapshot" type="button" aria-label="Snapshot" title="Snapshot">' + icon("camera") + "</button>" +
           '<button data-action="fullscreen" type="button" aria-label="Fullscreen" title="Fullscreen">' + icon("fullscreen") + "</button>" +
@@ -824,7 +896,7 @@
       '<p class="cam-note" id="cam-note" hidden>' + icon("info") + "<span></span></p>" +
       '<div class="talk">' +
         '<button class="talk-btn" id="talk-btn" type="button" aria-label="Press to speak">' + icon("mic") + "</button>" +
-        '<div class="talk-label" id="talk-label">Talking through the camera is not available yet</div>' +
+        '<div class="talk-label" id="talk-label"></div>' +
         '<div class="talk-status" id="talk-status"></div>' +
       "</div>" +
     "</section>";
@@ -871,6 +943,7 @@
 
   let homeVisits = null; // null until the first load, which shows skeletons
   function paintHome() {
+    setHtml($("#home-cams"), camerasHtml());
     setHtml($("#home-promo"), promoHtml());
     paintCamera();
     setHtml($("#home-today"), homeVisits ? todayStripHtml() : skeletonCard(6));
@@ -881,8 +954,8 @@
   }
 
   async function renderHome() {
-    S.hls = null;
-    $("#view").innerHTML = '<div class="promo" id="home-promo"></div>' +
+    stopWatching();
+    $("#view").innerHTML = '<div id="home-cams"></div><div class="promo" id="home-promo"></div>' +
       '<div class="home-grid"><div class="stack">' + cameraCardHtml() + '<div id="home-today"></div></div>' +
       '<div class="side-stack"><div id="home-visitors"></div><div id="home-health"></div></div></div>';
     S.visits = homeVisits || [];
@@ -896,7 +969,6 @@
   async function refreshHome() {
     const [, , visitsR] = await Promise.all([loadStatus(), loadSummary(), api("/api/birds/visits?limit=6")]);
     if (S.route.tab !== "home" || signInNeeded()) return;
-    if (S.hls !== null && liveNow() !== stageLive) setupStage(); // the camera came back or dropped
     homeVisits = visitsR.ok ? asArray(visitsR.data, ["visits"]) : homeVisits || [];
     S.visits = homeVisits;
     paintHome();
@@ -908,9 +980,8 @@
     const st = cam();
     const sd = sdNumbers();
     const rows = [
-      ["Status", cameraState() === "online" ? "Online" : titleCase(cameraState())],
-      ["Battery", batteryText() + (isCharging() ? " · charging" : "")],
-      ["Solar", st.solar == null && st.solar_state == null ? "—" : titleCase(String(st.solar ?? st.solar_state))],
+      ["Status", S.status && S.status.recording ? "Recording" : asleepNow() ? "Asleep, saving battery" : cameraState() === "online" ? "Online" : titleCase(cameraState())],
+      ["Battery", batteryText() + (voltageText() ? " · " + voltageText() : "") + (isCharging() ? " · charging" : "")],
       ["Wi-Fi", wifiLabel() + (st.rssi != null ? " (" + st.rssi + ")" : "")],
       ["SD card", sd.used != null && sd.total != null ? sd.used.toFixed(1) + " / " + sd.total.toFixed(1) + " GB" : sd.free != null ? sd.free.toFixed(1) + " GB free" : "—"],
       ["Last update", st.updated ? fmtTime(st.updated) : "—"],
@@ -919,60 +990,196 @@
       rows.map((r) => '<div class="kv"><span class="muted small">' + r[0] + "</span><strong>" + esc(r[1]) + "</strong></div>").join("") + "</div>";
   }
 
-  function liveNow() { return !!S.status && S.status.live === "live"; }
+  /* ---- live video ---------------------------------------------------- */
+  /* Nothing runs until somebody presses Connect, so the camera can sleep in between. While
+     connected, a call every few seconds tells Roost that somebody is still watching. */
+  const WATCH_LIMIT = 10 * 60e3, HIDDEN_LIMIT = 60e3, CONNECT_LIMIT = 100e3;
+  const sleepState = () => cam().sleep || {};
+  let watch = null; // { id, since, playing, note, timer, abort, hiddenAt }
 
-  let stillTimer = null, stageLive = false;
-  /* Show live video if there is any, otherwise the latest snapshot. */
   async function setupStage() {
     if (!S.status) await loadStatus();
-    const img = $("#stage-img"), vid = $("#stage-video"), ph = $("#stage-ph");
+    const img = $("#stage-img");
     if (!img) return;
-    stageLive = liveNow();
-    clearTimeout(stillTimer);
-    S.still = false;
-    img.onerror = () => { S.snapshotOk = false; img.hidden = true; ph.hidden = S.hls === true; paintCamera(); };
-    if (stageLive && vid.canPlayType("application/vnd.apple.mpegurl")) {
-      vid.src = "/hls/index.m3u8";
-      vid.muted = S.muted;
-      vid.hidden = false; img.hidden = true; ph.hidden = true;
-      S.hls = true;
-      vid.onerror = () => { stopVideo(vid); if (liveNow()) startStills(); else loadSnapshot(); };
-    } else {
-      stopVideo(vid);
-      if (stageLive) startStills(); else loadSnapshot();
-    }
+    img.onerror = () => { S.snapshotOk = false; img.hidden = true; $("#stage-ph").hidden = S.hls === true; paintCamera(); };
+    loadSnapshot();
     paintCamera();
   }
-  function stopVideo(vid) {
-    S.hls = false;
-    vid.onerror = null;
-    vid.hidden = true;
-    if (vid.hasAttribute("src")) { vid.removeAttribute("src"); vid.load(); }
+
+  function paintConnect() {
+    const box = $("#stage-connect"), stop = $("#stage-stop");
+    if (!box) return;
+    stop.hidden = !(watch && watch.playing);
+    if ((watch && watch.playing) || !S.status || S.status.live === "off") { box.hidden = true; return; }
+    box.hidden = false;
+    $("#stage-ph").hidden = true;
+    const sleep = sleepState().state;
+    setHtml(box, watch
+      ? '<div class="spinner" aria-hidden="true"></div><p role="status">' + esc(watch.note) + '</p><button class="btn sm" data-action="disconnect" type="button">Cancel</button>'
+      : '<button class="btn primary" data-action="connect" type="button">' + icon("camera") + "Connect</button><p>" +
+        (S.connectError ? esc(S.connectError) : sleep === "asleep" ? (sleepState().alone ? sleepState().why : "The camera is asleep. Connecting wakes it.") : cameraState() === "offline" ? "The camera is not connected right now." : "Live video with sound") + "</p>");
   }
 
-  /* For browsers without HLS: a fresh frame every couple of seconds. */
-  function startStills() {
-    const img = $("#stage-img");
-    clearTimeout(stillTimer);
-    if (!img || !liveNow()) return;
-    const next = new Image();
-    const again = () => { if (img.isConnected && S.still) stillTimer = setTimeout(startStills, document.hidden ? 15000 : 2000); };
-    S.still = true;
-    next.onload = () => {
-      if (!img.isConnected || !S.still) return;
-      img.src = next.src; img.hidden = false; $("#stage-ph").hidden = true;
+  async function startWatching() {
+    if (watch) return;
+    const w = watch = { id: Math.random().toString(36).slice(2, 12) + "watch", since: Date.now(), playing: false, note: "Connecting…", abort: new AbortController(), hiddenAt: 0 };
+    S.connectError = "";
+    if (store.get("muted", null) === null) S.muted = false; // pressing Connect allows sound
+    paintCamera();
+    const beat = async () => {
+      if (watch !== w) return;
+      if (!$("#stage-video")) return stopWatching();
+      if (document.hidden) { w.hiddenAt = w.hiddenAt || Date.now(); } else w.hiddenAt = 0;
+      if (w.hiddenAt && Date.now() - w.hiddenAt > HIDDEN_LIMIT) return stopWatching();
+      if (Date.now() - w.since > WATCH_LIMIT) return stopWatching("Disconnected after 10 minutes to save the battery. Connect again to keep watching.");
+      const r = await api("/api/live/connect", { method: "POST", json: { id: w.id } });
+      if (watch !== w) return;
+      if (!r.ok && r.status && r.status !== 502 && r.status !== 503) return stopWatching(r.error);
+      if (r.ok) {
+        if (S.status) { S.status.live = r.data.live; if (S.status.status) S.status.status.sleep = r.data.sleep; }
+        const sleep = r.data.sleep.state;
+        w.note = sleep === "asleep" && sleepState().alone ? "The camera is asleep. This starts when it next looks in, within 15 minutes, or at the next motion." : sleep === "asleep" || sleep === "waking" ? "Waking the camera…" : sleep === "falling_asleep" ? "The camera was just falling asleep. One moment…"
+          : sleep === "offline" && r.data.live !== "live" ? "Looking for the camera…" : "Starting the video…";
+        if (r.data.live === "offline" && r.data.error) w.note = "Trying again: " + r.data.error;
+      }
+      if (!w.playing && Date.now() - w.since > CONNECT_LIMIT) return stopWatching("The camera did not answer. It may be out of Wi-Fi range or its battery may be empty.");
       paintCamera();
+      w.timer = setTimeout(beat, w.playing ? 5000 : 2000);
+    };
+    await beat();
+    if (watch === w) play(w);
+  }
+
+  function stopWatching(why) {
+    const w = watch, vid = $("#stage-video");
+    watch = null;
+    S.hls = S.still = false;
+    if (vid) { vid.onerror = null; vid.hidden = true; if (vid.hasAttribute("src")) { vid.removeAttribute("src"); vid.load(); } }
+    if (!w) return;
+    clearTimeout(w.timer);
+    w.abort.abort();
+    stopTalking();
+    S.connectError = why || "";
+    api("/api/live/disconnect", { method: "POST", json: { id: w.id } }).then(() => { if (!watch) loadSnapshot(); });
+    if (S.status && S.status.live === "live") S.status.live = "idle";
+    paintCamera();
+  }
+  window.addEventListener("pagehide", () => {
+    if (watch) fetch(camUrl("/api/live/disconnect"), { method: "POST", keepalive: true, credentials: "same-origin", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify({ id: watch.id }) }).catch(() => {});
+  });
+
+  function showStage(w, element) {
+    if (watch !== w) return;
+    const img = $("#stage-img"), vid = $("#stage-video");
+    if (!img) return;
+    w.playing = true;
+    S.hls = element === vid;
+    S.still = element === img;
+    vid.hidden = element !== vid; img.hidden = element !== img; $("#stage-ph").hidden = true;
+    paintCamera();
+  }
+
+  /* Fetches short MP4 pieces and plays them about a second behind. Falls back to HLS, then to still pictures. */
+  async function play(w) {
+    const MS = window.ManagedMediaSource || window.MediaSource, vid = $("#stage-video");
+    let stream = "", after = -1, sink = null;
+    while (watch === w && vid.isConnected) {
+      let res;
+      try {
+        res = await fetch(camUrl("/live/pieces?id=" + w.id + "&stream=" + stream + "&after=" + after), { headers: authHeaders(), credentials: "same-origin", signal: w.abort.signal });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        if (res.status === 204) continue;
+        const data = await res.arrayBuffer(), now = res.headers.get("X-Live-Stream");
+        if (now !== stream || after < 0) {
+          const kind = 'video/mp4; codecs="' + res.headers.get("X-Live-Codecs") + '"';
+          if (!MS || !MS.isTypeSupported(kind)) return playOther(w, vid);
+          if (sink) sink.close();
+          sink = await openSink(w, MS, vid, kind);
+          if (!sink) return playOther(w, vid);
+        }
+        stream = now; after = Number(res.headers.get("X-Live-Next"));
+        await sink.add(data);
+      } catch (e) {
+        if (watch !== w) return;
+        if (sink && sink.failed) { sink.close(); sink = null; stream = ""; after = -1; }
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  }
+
+  async function openSink(w, MS, vid, kind) {
+    const ms = new MS(), url = URL.createObjectURL(ms), sink = { failed: false };
+    vid.disableRemotePlayback = true; // Safari asks for this
+    vid.muted = S.muted;
+    vid.src = url;
+    const opened = await new Promise((r) => { ms.addEventListener("sourceopen", () => r(true), { once: true }); setTimeout(() => r(false), 5000); });
+    URL.revokeObjectURL(url);
+    if (!opened || watch !== w) return null;
+    let buffer;
+    try { buffer = ms.addSourceBuffer(kind); } catch (e) { return null; }
+    const settled = () => new Promise((r) => { if (!buffer.updating) r(); else buffer.addEventListener("updateend", r, { once: true }); });
+    vid.onerror = () => { sink.failed = true; };
+    sink.close = () => { vid.onerror = null; sink.failed = true; };
+    sink.add = async (data) => {
+      if (sink.failed) throw new Error("the player stopped");
+      await settled();
+      try { buffer.appendBuffer(data); } catch (e) { sink.failed = true; throw e; }
+      await settled();
+      const b = vid.buffered;
+      if (!b.length) return;
+      const start = b.start(b.length - 1), end = b.end(b.length - 1);
+      if (vid.currentTime < start || end - vid.currentTime > 4) vid.currentTime = Math.max(start, end - 0.7); // stay close to now
+      if (vid.currentTime - b.start(0) > 40) { buffer.remove(0, vid.currentTime - 20); await settled(); }
+      if (!w.playing) {
+        try { await vid.play(); } catch (e) { // sound is only allowed after a click
+          if (e.name === "NotAllowedError") vid.muted = S.muted = true;
+          try { await vid.play(); } catch (e2) {}
+        }
+        showStage(w, vid);
+      } else if (vid.paused && !document.hidden) vid.play().catch(() => {});
+    };
+    return sink;
+  }
+
+  function playOther(w, vid) {
+    if (vid.canPlayType("application/vnd.apple.mpegurl")) {
+      const begin = () => {
+        if (watch !== w || !vid.isConnected) return;
+        vid.src = S.camId === MAIN_CAM ? "/hls/index.m3u8" : "/hls/~" + S.camId + "/index.m3u8";
+        vid.muted = S.muted;
+        vid.onerror = () => { if (watch === w) setTimeout(begin, 2000); }; // the list appears after a few seconds
+        vid.onplaying = () => setTimeout(() => { // some browsers play the sound but not this kind of picture
+          if (watch !== w || w.playing) return;
+          if (vid.videoWidth) showStage(w, vid); else stills(w, vid);
+        }, 1200);
+        vid.play().catch((e) => { if (e.name === "NotAllowedError") { vid.muted = S.muted = true; vid.play().catch(() => {}); } });
+      };
+      begin();
+    } else stills(w);
+  }
+
+  /* For browsers that cannot play the camera's video: a fresh picture every couple of seconds. */
+  function stills(w, sound) {
+    const img = $("#stage-img");
+    if (watch !== w || !img) return;
+    const next = new Image();
+    const again = () => { w.stillTimer = setTimeout(() => stills(w, sound), document.hidden ? 15000 : 2000); };
+    next.onload = () => {
+      if (watch !== w) return;
+      img.src = next.src;
+      if (!w.playing) toast("This browser cannot play the camera's video format, so you see still pictures" + (sound ? " with sound" : " without sound"));
+      showStage(w, img);
       again();
     };
     next.onerror = again;
-    next.src = "/live.jpg?t=" + Date.now();
+    next.src = camUrl("/live.jpg?t=" + Date.now());
   }
 
   let snapshotUrl = "";
   /* Fetch the latest snapshot. The browser revalidates it by ETag, so an unchanged
      image costs one small 304 and leaves the picture on screen alone. */
   async function loadSnapshot() {
-    if (!$("#stage-img") || S.still) return;
+    if (!$("#stage-img") || S.still || S.hls === true) return;
     const r = await apiBlob("/snapshot.jpg");
     const img = $("#stage-img"), ph = $("#stage-ph");
     if (!img || S.hls === true || S.still) return;
@@ -992,41 +1199,13 @@
     paintCamera();
   }
 
-  let recorder = null, recChunks = [], recCanvasTimer = null;
-  async function toggleRecord(btn) {
-    if (recorder && recorder.state === "recording") { recorder.stop(); return; }
-    const vid = $("#stage-video"), img = $("#stage-img");
-    if (typeof MediaRecorder === "undefined") { toast("Recording is not supported in this browser", true); return; }
-    let stream = null;
-    try {
-      if (vid && !vid.hidden && vid.captureStream) stream = vid.captureStream();
-      else if (img && !img.hidden) {
-        const c = document.createElement("canvas");
-        c.width = img.naturalWidth || 1280; c.height = img.naturalHeight || 720;
-        const ctx = c.getContext("2d");
-        const draw = () => { try { ctx.drawImage(img, 0, 0, c.width, c.height); } catch (e) {} };
-        draw();
-        recCanvasTimer = setInterval(() => { loadSnapshot(); setTimeout(draw, 800); }, 2000);
-        stream = c.captureStream(5);
-      }
-    } catch (e) { stream = null; }
-    if (!stream) { toast("Nothing to record yet — waiting for video or a snapshot", true); return; }
-    try {
-      recChunks = [];
-      recorder = new MediaRecorder(stream);
-      recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
-      recorder.onstop = () => {
-        if (recCanvasTimer) { clearInterval(recCanvasTimer); recCanvasTimer = null; }
-        const blob = new Blob(recChunks, { type: recorder.mimeType || "video/webm" });
-        if (blob.size) downloadBlob(blob, "roost-recording-" + new Date().toISOString().replace(/[:.]/g, "-") + ".webm");
-        recorder = null;
-        const b = $('[data-action="record"]'); if (b) b.classList.remove("on");
-        toast("Recording saved to your downloads");
-      };
-      recorder.start();
-      btn.classList.add("on");
-      toast("Recording… tap again to stop");
-    } catch (e) { toast("Could not start recording", true); }
+  /* Roost records, not the browser: with sound, in full quality, and it ends up in the library. */
+  async function recordClip(btn) {
+    const r = await api("/api/live/record", { method: "POST", json: {} });
+    if (!r.ok) { toast(r.error, true); return; }
+    toast((asleepNow() ? "Waking the camera, then recording" : "Recording") + " 15 seconds. It appears in the Library");
+    btn.classList.add("on");
+    setTimeout(() => btn.classList.remove("on"), 15000);
   }
 
   async function saveSnapshot() {
@@ -1066,11 +1245,12 @@
     return r;
   }
 
+  const asleepNow = () => ["asleep", "waking"].includes(sleepState().state);
   async function audibleAlarm() {
     const ok = await confirmDialog({ title: "Sound the audible alarm?", message: "The camera plays its loud alarm through the speaker for a few seconds. It cannot be stopped early.", confirm: "Sound alarm", danger: true });
     if (!ok) return;
     const r = await sendCommand("audible_alarm");
-    const m = commandMessage(r, "Alarm sent", "The camera is not connected right now");
+    const m = commandMessage(r, asleepNow() ? "Waking the camera, then the alarm sounds" : "Alarm sent", "The camera is not connected right now");
     toast(m[0], m[1]);
   }
 
@@ -1079,7 +1259,7 @@
     if (S.status) S.status.status.light = !on;
     paintCamera();
     const r = await sendCommand("white_light", { value: !on });
-    const m = commandMessage(r, on ? "Light off" : "Light on. It goes off by itself after 10 minutes", "The camera is not connected right now");
+    const m = commandMessage(r, asleepNow() ? "Waking the camera first. This takes a few seconds" : on ? "Light off" : "Light on. It goes off by itself after 10 minutes", "The camera is not connected right now");
     toast(m[0], m[1]);
     await loadStatus();
     paintCamera();
@@ -1091,11 +1271,22 @@
     await saveOptimistic("image", key, on ? 0 : 1, label + (on ? " off" : " on"));
   }
 
+  function sleepNote() {
+    const s = sleepState();
+    if (s.alone && s.why) return s.why;
+    if (s.state === "asleep") return "It is asleep. Motion, a button or Connect wakes it";
+    if (s.state === "waking") return "It is waking up";
+    if (s.state === "falling_asleep") return "It is going to sleep";
+    if (s.state === "offline" || !s.state) return "The camera is not connected right now";
+    if (s.why) return s.why;
+    return s.chip ? "Motion, a button or Connect wakes it again" : "Its Wi-Fi chip is not connected to Roost";
+  }
+
   function openMore() {
     openSheet({
       title: "More",
       body:
-        '<button class="menu-item" data-more="sleep" type="button" disabled>' + icon("moonSleep") + "<span>Sleep Now<small>Not available: the camera stays awake to keep in touch with Roost</small></span></button>" +
+        '<button class="menu-item" data-more="sleep" type="button"' + (sleepState().state === "awake" && (sleepState().chip || sleepState().alone) && !sleepState().failed ? "" : " disabled") + ">" + icon("moonSleep") + "<span>Sleep Now<small>" + esc(sleepNote()) + "</small></span></button>" +
         '<button class="menu-item" data-more="refresh" type="button">' + icon("refresh") + "<span>Refresh<small>Reload status and latest snapshot</small></span></button>" +
         '<button class="menu-item" data-more="settings" type="button">' + icon("gear") + "<span>Camera Settings</span></button>",
       onMount: (el) => {
@@ -1104,7 +1295,8 @@
           closeOverlay();
           if (a === "sleep") {
             const r = await sendCommand("sleep_now");
-            const m = commandMessage(r, "Sleep command sent", "Sleep request recorded by Roost, but the camera's local control link isn't connected yet");
+            stopWatching();
+            const m = commandMessage(r, "The camera goes to sleep in a few seconds", "The camera cannot sleep right now");
             toast(m[0], m[1]);
           } else if (a === "refresh") {
             await Promise.all([refreshHome(), S.hls === true ? null : loadSnapshot()]);
@@ -1116,35 +1308,67 @@
     });
   }
 
+  /* ---- talking -------------------------------------------------------- */
+  /* The microphone, brought down to 8 kHz mu-law and sent four times a second. */
+  function talkBlocked() {
+    if (!watch || !watch.playing) return "Connect to talk through the camera";
+    if (!window.isSecureContext || !navigator.mediaDevices) return "To talk, open Roost at its https:// address";
+    if (S.auth.enabled && S.auth.role === "viewer") return "Talking needs an operator account";
+    return "";
+  }
+  let speaking = null;
+  function mulaw(x) {
+    let s = Math.max(-32635, Math.min(32635, Math.round(x * 32767))), sign = 0;
+    if (s < 0) { sign = 0x80; s = -s; }
+    s += 132;
+    let e = 7;
+    for (let m = 0x4000; e > 0 && !(s & m); m >>= 1) e--;
+    return ~(sign | (e << 4) | ((s >> (e + 3)) & 15)) & 0xff;
+  }
+  async function startTalking() {
+    const btn = $("#talk-btn"), label = $("#talk-label"), status = $("#talk-status"), vid = $("#stage-video");
+    if (speaking || talkBlocked()) return;
+    const me = speaking = { out: [], stop: null };
+    btn.classList.add("active"); label.textContent = "Release to stop"; status.textContent = "Starting the microphone…";
+    let mic;
+    try { mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+    catch (e) { if (speaking === me) { stopTalking(); toast("Roost may not use the microphone. Allow it in the browser and try again", true); } return; }
+    if (speaking !== me) { mic.getTracks().forEach((x) => x.stop()); return; }
+    vid.muted = true; // no echo
+    const ctx = new (window.AudioContext || window.webkitAudioContext)(), from = ctx.createMediaStreamSource(mic), node = ctx.createScriptProcessor(2048, 1, 1);
+    const step = ctx.sampleRate / 8000;
+    let sum = 0, n = 0, at = 0;
+    node.onaudioprocess = (e) => {
+      for (const x of e.inputBuffer.getChannelData(0)) { sum += x; n++; if (++at >= step) { at -= step; me.out.push(mulaw(sum / n)); sum = n = 0; } }
+    };
+    from.connect(node); node.connect(ctx.destination); // it stays silent, but only runs when connected
+    status.textContent = "Talking. The camera plays it a moment later";
+    const send = async () => {
+      const part = me.out.splice(0, 8000);
+      if (!part.length) return;
+      const r = await api("/api/live/talk", { method: "POST", body: new Uint8Array(part) });
+      if (!r.ok && speaking === me) { stopTalking(); toast(r.error, true); }
+    };
+    const timer = setInterval(send, 250);
+    me.stop = () => { clearInterval(timer); send(); node.disconnect(); from.disconnect(); ctx.close(); mic.getTracks().forEach((x) => x.stop()); };
+  }
+  function stopTalking() {
+    const me = speaking, btn = $("#talk-btn"), vid = $("#stage-video");
+    speaking = null;
+    if (me && me.stop) me.stop();
+    if (vid) vid.muted = S.muted;
+    if (!me || !btn) return;
+    btn.classList.remove("active"); $("#talk-status").textContent = "";
+    paintCamera();
+  }
   function bindTalk() {
     const btn = $("#talk-btn");
     if (!btn) return;
-    const label = $("#talk-label"), status = $("#talk-status");
-    let active = false;
-    const start = async (e) => {
-      e.preventDefault();
-      if (active) return;
-      active = true;
-      btn.classList.add("active"); label.textContent = "Release to stop"; status.textContent = "Connecting talk channel…";
-      const r = await sendCommand("talk_start");
-      if (!active) { sendCommand("talk_stop"); status.textContent = ""; return; }
-      const talk = r.data && r.data.state && r.data.state.controls && r.data.state.controls.talk;
-      if (r.ok && talk && talk.active) status.textContent = "Talking";
-      else if (r.ok) status.textContent = "Talk requested, but two-way audio isn't connected to the camera yet";
-      else status.textContent = r.error || "Talk unavailable";
-    };
-    const stop = async () => {
-      if (!active) return;
-      active = false;
-      btn.classList.remove("active"); label.textContent = "Press to speak";
-      await sendCommand("talk_stop");
-    };
-    btn.addEventListener("pointerdown", start);
-    btn.addEventListener("pointerup", stop);
-    btn.addEventListener("pointerleave", stop);
-    btn.addEventListener("pointercancel", stop);
-    btn.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) start(e); });
-    btn.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") stop(); });
+    btn.addEventListener("pointerdown", (e) => { e.preventDefault(); try { btn.setPointerCapture(e.pointerId); } catch (x) {} startTalking(); });
+    ["pointerup", "pointercancel", "lostpointercapture"].forEach((k) => btn.addEventListener(k, stopTalking));
+    btn.addEventListener("contextmenu", (e) => e.preventDefault()); // a long press on a phone
+    btn.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); startTalking(); } });
+    btn.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") stopTalking(); });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1329,7 +1553,7 @@
         '<div class="review-body">' +
           '<div class="review-detect"><div class="grow"><div class="muted small">Detected species</div><h3>' + esc(v.species || "Unidentified") + "</h3></div>" +
             (conf != null ? '<span class="conf">Confidence<div class="bar-track"><i style="width:' + conf + '%"></i></div><b>' + conf + "%</b></span>" : "") + statusPill(v) + "</div>" +
-          '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (v.camera ? " · " + esc(titleCase(v.camera)) : "") + "</div>" +
+          '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (v.camera ? " · " + esc(cameraLabel(v.camera)) : "") + "</div>" +
           guessesHtml(v) +
           '<div class="form-grid"><label class="field">Correct species<input id="rv-species" list="species-list" placeholder="Start typing a species" value="' + esc(v.species || "") + '"></label>' +
           '<label class="field">Notes<input id="rv-notes" placeholder="Optional notes" value="' + esc(v.notes || "") + '"></label></div>' +
@@ -1701,6 +1925,7 @@
   const LIBRARY_VISITS = 500; // the most the visits API returns at once
 
   async function renderLibrary() {
+    if (S.route.sub === "card") return renderCard();
     const view = $("#view");
     view.innerHTML = '<div class="two-col">' + skeletonCard(3) + skeletonCard(3) + '</div><div class="section-gap">' + skeletonGrid(8) + "</div>";
     const [clipsR, visitsR] = await Promise.all([api("/api/clips"), api("/api/birds/visits?limit=" + LIBRARY_VISITS), S.settings ? null : loadSettings(), loadStatus()]);
@@ -1716,7 +1941,7 @@
     const sdMode = setting("sd", "sdCardVideoMode", null);
     view.innerHTML =
       '<div class="two-col"><div class="card pad"><div class="card-title"><h3>SD Card Video</h3><span class="pill accent">' + esc(sdMode === "eventual" ? "Event" : sdMode ? titleCase(sdMode) : "—") + "</span></div>" +
-        '<p class="muted small">The camera records motion events to its microSD card. Direct SD playback needs the local camera control channel; clips uploaded to Roost appear in the timeline below.</p></div>' +
+        '<p class="muted small">When motion wakes the camera, it records to its microSD card and Roost collects the recording. While it is awake, Roost records the motion itself. Older ones and everything else on the card are here:</p><button class="btn sm" data-go="library/card" type="button">' + icon("sd") + "Look at the SD card</button></div>" +
         '<div class="card pad"><div class="card-title"><h3>Local Storage</h3><span class="muted small">' + (disk.free != null ? bytes(disk.free) + " free" : "—") + "</span></div>" +
         '<div class="storage-bar' + (diskPct >= 90 ? " full" : "") + '" title="' + (diskPct != null ? "Server disk " + diskPct + "% full" : "") + '"><i style="width:' + (diskPct ?? 0) + '%"></i></div><p class="muted small" style="margin-top:8px">' + clips.length + " clip" + (clips.length === 1 ? "" : "s") + " · " + (partial ? "snapshots from the latest " + LIBRARY_VISITS + " visits" : snaps.length + " snapshot" + (snaps.length === 1 ? "" : "s")) + " using " + bytes(media) + "</p>" + (diskPct >= 90 ? '<p class="small disk-low">The server disk is ' + diskPct + "% full. Roost never deletes media by itself, so free some space soon.</p>" : "") + "</div></div>" +
       '<div class="filterbar section-gap"><div class="seg" id="lib-type"></div>' +
@@ -1804,12 +2029,152 @@
     if (it.kind === "clip") {
       const c = it.c;
       return '<div class="clip-card is-clip"><video src="' + esc(c.url) + '" controls preload="none" playsinline></video>' +
-        '<div class="cc-body"><span class="pill accent">Clip</span><div class="grow"><strong>' + esc(c.file) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + (c.bytes ? " · " + bytes(c.bytes) : "") + "</small></div>" +
+        '<div class="cc-body"><span class="pill accent">Clip</span><div class="grow"><strong>' + esc(S.cams.length > 1 ? cameraLabel(c.cam) : it.t ? fmtClock(it.t) : c.file) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + (c.bytes ? " · " + bytes(c.bytes) : "") + "</small></div>" +
         '<a class="icon-btn" href="' + esc(c.url) + '" download aria-label="Download clip">' + icon("download") + "</a></div></div>";
     }
     const v = it.v;
     return '<div class="clip-card" data-snapshot="' + esc(v.id) + '"><button class="cc-open" data-visit="' + esc(v.id) + '" type="button" aria-label="Open ' + esc(visitLabel(v)) + '">' + imgHtml(v.snapshot_url) + "</button>" +
       '<div class="cc-body"><span class="pill">Snapshot</span><div class="grow"><strong>' + esc(visitLabel(v)) + "</strong><small>" + esc(it.t ? fmtClock(it.t) : "") + "</small></div>" + statusPill(v) + "</div></div>";
+  }
+
+  /* ---------- what is on the camera's SD card ---------- */
+  /* The list is asked for once and kept. Small pictures are fetched one after the other as they come
+     into view; a recording only when it is opened. Each of these wakes a sleeping camera. */
+  const card = { data: null, shown: 0, queue: [], busy: 0, timer: null };
+  const onCard = () => showing("library") && S.route.sub === "card";
+
+  async function renderCard() {
+    const view = $("#view");
+    view.innerHTML = '<div class="section-gap">' + skeletonGrid(8) + "</div>";
+    card.queue = [];
+    const [r] = await Promise.all([api("/api/card"), loadStatus()]);
+    if (!onCard()) return;
+    if (!r.ok) return loadFailed(view, r);
+    card.data = r.data;
+    view.innerHTML = '<div class="row card-head"><button class="btn sm" data-go="library" type="button">' + icon("chevLeft") + 'Library</button><h2 class="grow">SD card</h2></div>' + camerasHtml() +
+      '<div class="card pad" id="card-state" role="status"></div><div class="timeline section-gap" id="card-list"></div><div class="more-row" id="card-more"></div>';
+    drawCard();
+    if (!card.data.at && !card.data.reading && cameraState() !== "offline") refreshCard(); else if (card.data.reading) waitForCard();
+  }
+
+  function drawCardState() {
+    const d = card.data, gb = (mb) => (mb / 1024).toFixed(1) + " GB", n = d.files.length;
+    setHtml($("#card-state"), '<div class="row"><div class="grow"><strong>' + (d.reading ? (asleepNow() ? "Waking the camera…" : "Reading the card…") : d.at ? n + (n === 1 ? " file" : " files") : "Not read yet") + "</strong>" +
+      '<div class="muted small">' + (d.error ? esc(d.error[0].toUpperCase() + d.error.slice(1)) + ". " : "") + (d.at ? "Read " + ago(d.at) + ". " : "") + (d.total ? gb(d.used) + " of " + gb(d.total) + " used" : "") + "</div></div>" +
+      '<button class="btn sm" data-action="card-refresh" type="button"' + (d.reading ? " disabled" : "") + ">" + icon("refresh") + "Read again</button></div>");
+  }
+
+  function drawCard(more) {
+    drawCardState();
+    const d = card.data, root = $("#card-list");
+    if (!more) { root.innerHTML = ""; card.shown = 0; }
+    const page = d.files.slice(card.shown, card.shown + LIBRARY_PAGE);
+    page.forEach((f, i) => {
+      const day = f.time ? fmtDay(f.time) : "Unknown date", at = card.shown + i;
+      let group = root.lastElementChild;
+      if (!group || group.dataset.day !== day) {
+        root.insertAdjacentHTML("beforeend", '<div class="tl-day" data-day="' + esc(day) + '"><h3>' + esc(day) + '</h3><div class="clip-grid"></div></div>');
+        group = root.lastElementChild;
+      }
+      const small = f.kind === "picture" ? f.path : f.thumb;
+      $(".clip-grid", group).insertAdjacentHTML("beforeend",
+        '<button class="clip-card sd-file" data-card="' + at + '" type="button"' + (small ? ' data-small="' + esc(small) + '"' : "") + '><span class="sd-pic">' + icon(f.kind === "picture" ? "image" : "play") + "</span>" +
+        '<span class="cc-body"><span class="grow"><strong>' + esc(f.time ? fmtClock(f.time) : f.path.split("/").pop()) + "</strong><small>" + bytes(f.size) + "</small></span>" + (f.clip ? '<span class="pill ok">In Library</span>' : "") + "</span></button>");
+    });
+    card.shown += page.length;
+    if (cardObserver) $$("[data-small]", root).forEach((b) => { if (!b.dataset.seen) cardObserver.observe(b); });
+    const left = d.files.length - card.shown;
+    $("#card-more").innerHTML = left > 0 ? '<button class="btn" data-action="card-more" type="button">Show more (' + left + " left)</button>" : "";
+    if (!d.files.length && d.at && !d.reading) root.innerHTML = '<div class="card"><div class="empty">' + icon("sd") + "<strong>No recordings on the card</strong><span>The camera adds one each time it notices motion.</span></div></div>";
+  }
+
+  async function refreshCard() {
+    const r = await api("/api/card/refresh", { method: "POST", json: {} });
+    if (!r.ok) { toast(r.error, true); return; }
+    card.data.reading = true;
+    drawCardState();
+    waitForCard();
+  }
+  function waitForCard() {
+    clearTimeout(card.timer);
+    card.timer = setTimeout(async () => {
+      const r = await api("/api/card");
+      if (!onCard()) return;
+      if (r.ok) {
+        const was = card.data;
+        card.data = r.data;
+        if (r.data.reading) drawCardState(); else if (r.data.at !== was.at || r.data.error) { drawCard(); return; }
+      }
+      waitForCard();
+    }, 2000);
+  }
+
+  const cardObserver = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+    entries.forEach((e) => {
+      if (!e.isIntersecting) return;
+      cardObserver.unobserve(e.target);
+      e.target.dataset.seen = "1";
+      card.queue.push(e.target);
+    });
+    smallPictures();
+  }, { rootMargin: "100px" }) : null;
+  const cardFile = (path) => camUrl("/api/card/file?path=" + encodeURIComponent(path));
+
+  /* Ask until the file has arrived. Returns whether it has. */
+  async function fetchCardFile(path, small, still, progress) {
+    for (let tries = 0; tries < 300; tries++) {
+      const r = await api("/api/card/fetch", { method: "POST", json: { path, small } });
+      if (!still()) return false;
+      if (!r.ok) { if (!small) toast(r.error, true); return false; }
+      if (r.data.ready) return true;
+      if (progress) progress(r.data);
+      await new Promise((ok) => setTimeout(ok, 1000));
+      if (!still()) return false;
+    }
+    return false;
+  }
+  function smallPictures() { while (card.busy < 5 && card.queue.length) somePictures(); }
+  async function somePictures() { // a few side by side, so the camera always has the next question
+    card.busy++;
+    while (card.queue.length && onCard()) {
+      const b = card.queue.shift();
+      if (!b.isConnected) continue;
+      const here = card.data.files[Number(b.dataset.card)];
+      if (!here || (!here.thumb_here && cameraState() === "offline")) continue;
+      if (await fetchCardFile(b.dataset.small, true, () => onCard() && b.isConnected)) $(".sd-pic", b).innerHTML = '<img src="' + esc(cardFile(b.dataset.small)) + '" alt="" loading="lazy" decoding="async">';
+    }
+    card.busy--;
+  }
+
+  function openCardFile(at) {
+    const f = card.data.files[Number(at)];
+    if (!f) return;
+    const name = f.path.split("/").pop();
+    openSheet({
+      title: f.time ? fmtTime(f.time) : name,
+      body: '<div class="sd-view" id="sd-view"><div class="spinner" aria-hidden="true"></div><p role="status" id="sd-note">Asking the camera for it…</p></div>' +
+        '<p class="muted small">' + esc(f.path) + " · " + bytes(f.size) + "</p>" +
+        '<div class="row" id="sd-tools" hidden><a class="btn" id="sd-get" download="' + esc(name) + '">' + icon("download") + "Download</a>" +
+        (f.clip ? '<span class="pill ok">In Library</span>' : '<button class="btn primary" id="sd-save" type="button">Add to Library</button>') + "</div>",
+      onMount: async (el) => {
+        const ok = await fetchCardFile(f.path, false, () => el.isConnected, (d) => {
+          $("#sd-note", el).textContent = d.got ? "Getting it from the camera: " + Math.floor(100 * d.got / d.size) + "%" : asleepNow() ? "Waking the camera…" : "Asking the camera for it…";
+        });
+        if (!el.isConnected) return;
+        if (!ok) { $("#sd-view", el).innerHTML = "<p>The camera did not send this file. Read the card again and try once more.</p>"; return; }
+        const url = esc(cardFile(f.path));
+        $("#sd-view", el).innerHTML = f.kind === "picture" ? '<img src="' + url + '" alt="Picture from the SD card">' : '<video src="' + url + '" controls autoplay playsinline></video>';
+        $("#sd-get", el).href = cardFile(f.path);
+        $("#sd-tools", el).hidden = false;
+        const save = $("#sd-save", el);
+        if (save) save.addEventListener("click", async () => {
+          save.disabled = true;
+          const r = await api("/api/card/save", { method: "POST", json: { path: f.path } });
+          toast(r.ok ? "Added to the Library" : r.error, !r.ok);
+          if (r.ok) { f.clip = r.data.file; save.textContent = "In Library"; } else save.disabled = false;
+        });
+      },
+    });
   }
 
   /* ------------------------------------------------------------------ */
@@ -2009,7 +2374,7 @@
     if (a === "about") return openAbout();
   }
 
-  const LIVE_LABEL = { live: "Connected", idle: "Ready", connecting: "Connecting…", offline: "Not reachable", off: "Off" };
+  const LIVE_LABEL = { live: "Playing", idle: "Ready", connecting: "Connecting…", offline: "Not reachable", off: "Off" };
 
   /* The camera's address, with the connection state updating while the sheet is open. */
   async function openLive() {
@@ -2026,6 +2391,7 @@
           '<label class="field">Camera address<input name="url" value="' + esc(m.url) + '" placeholder="192.168.1.50" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
           '<p class="muted small">Enter <code>camera</code> to let a camera with Roost on it send its video here from any network, only while someone is watching. At home, the IP address is enough for a VicoHome camera. For another camera, enter its full <code>rtsp://</code> address.</p>' +
           '<label class="check"><input name="enabled" type="checkbox"' + (m.enabled || !m.url ? " checked" : "") + "> Show live video</label>" +
+          (m.url === "camera" ? '<p class="muted small">Motion is recorded either way.</p>' : "") +
           '<p class="form-error" id="live-error" role="alert" hidden></p>' +
           '<div class="row"><button class="btn primary" type="submit">Save</button><button class="btn" data-guide type="button">SD card guide</button></div>' +
         "</form>",
@@ -2093,7 +2459,9 @@
           '<label class="field">Roost from anywhere<input name="url" value="' + esc(m.url || away.url || "") + '" placeholder="https://roost.example.com" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false"></label>' +
           '<p class="muted small">The camera uses the home address when it answers, and the web address on any other Wi-Fi.' + (away.enabled ? "" : " <strong>Turn on Remote Access too, or Roost refuses the camera when it calls from outside.</strong>") + "</p>" +
           '<label class="check"><input name="install" type="checkbox"' + (m.install === "yes" ? " checked" : "") + "> Keep Roost on the camera when the card is taken out</label>" +
-          '<label class="check"><input name="high" type="checkbox"' + (m.live_quality === "high" ? " checked" : "") + "> Send live video in full quality (needs a fast connection)</label>" +
+          '<label class="check"><input name="high" type="checkbox"' + (m.live_quality === "high" ? " checked" : "") + "> Send full quality from away from home too (needs a fast connection there)</label>" +
+          '<label class="check"><input name="auto" type="checkbox"' + (m.auto_update !== "no" ? " checked" : "") + "> Update the camera software by itself when Roost brings a new version</label>" +
+          '<label class="check"><input name="lan" type="checkbox"' + (m.lan_feed === "yes" ? " checked" : "") + "> Let other devices on the camera's Wi-Fi open its video directly (it has no password)</label>" +
           '<p class="form-error" id="link-error" role="alert" hidden></p>' +
           '<div class="row"><button class="btn primary" type="submit">Save and download SD card files</button></div>' +
         "</form>" +
@@ -2131,12 +2499,12 @@
         $("#link-form", el).addEventListener("submit", async (e) => {
           e.preventDefault();
           const fd = new FormData(e.target), out = $("#link-error", el);
-          const res = await api("/api/camera/setup", { method: "POST", json: { home: fd.get("home").trim(), url: fd.get("url").trim(), install: fd.get("install") != null ? "yes" : "no", live_quality: fd.get("high") != null ? "high" : "normal" } });
+          const res = await api("/api/camera/setup", { method: "POST", json: { home: fd.get("home").trim(), url: fd.get("url").trim(), install: fd.get("install") != null ? "yes" : "no", live_quality: fd.get("high") != null ? "high" : "normal", auto_update: fd.get("auto") != null ? "yes" : "no", lan_feed: fd.get("lan") != null ? "yes" : "no" } });
           out.hidden = res.ok;
           if (!res.ok) { out.textContent = res.error; return; }
           show(res.data);
           const a = document.createElement("a");
-          a.href = "/api/camera/card.zip";
+          a.href = camUrl("/api/camera/card.zip");
           a.download = "roost-sd-card.zip";
           document.body.appendChild(a);
           a.click();
@@ -2408,13 +2776,13 @@
     const usedPct = sd.used != null && sd.total ? Math.min(100, Math.round((sd.used / sd.total) * 100)) : null;
     const cs = cameraState();
     const row = (panelId, ico, label, value) => '<button class="list-row" data-panel="' + panelId + '" type="button"><span class="li-ico">' + icon(ico) + '</span><span class="li-label">' + label + '</span>' + (value ? '<span class="li-value">' + esc(value) + "</span>" : "") + '<span class="chev">' + icon("chevRight") + "</span></button>";
-    view.innerHTML = '<div class="settings-layout">' +
+    view.innerHTML = '<div class="settings-layout">' + camerasHtml() +
       (S.applied === false ? '<div class="banner info">' + icon("info") + "<div>" + (controlNote() || "The camera is not ready for settings yet.") + " Settings you save are sent when it is ready.</div></div>" : "") +
       (!S.settings ? '<div class="banner">' + icon("info") + "<div>Camera settings could not be loaded from the server.</div></div>" : "") +
       '<section class="card cam-status"><div class="cs-top"><h2>' + esc(cameraName()) + '</h2><span class="batt" style="display:inline-flex;align-items:center;gap:3px;color:var(--text-2);font-weight:600">' + batteryIcon() + "<span>" + esc(batteryText()) + "</span>" + (isCharging() ? '<span style="color:#7ccf3f">' + icon("bolt") + "</span>" : "") + "</span></div>" +
         '<div class="cs-body"><div class="feeder-art">' + FEEDER + '</div><div class="cs-lines">' +
           '<div><span class="c-wifi">' + icon("wifi") + "</span><span>Wi-Fi strength: " + esc(wifiLabel()) + "</span></div>" +
-          '<div><span class="c-status">' + icon("shield") + "</span><span>Status: " + esc(cs === "online" ? "Online" : titleCase(cs)) + "</span></div>" +
+          '<div><span class="c-status">' + icon("shield") + "</span><span>Status: " + esc(stateName()) + "</span></div>" +
           '<div><span class="c-loc">' + icon("pin") + "</span><span>Location: " + esc(locationName()) + "</span></div>" +
         "</div></div></section>" +
       '<div class="tile-grid">' +
@@ -2424,7 +2792,7 @@
         '<button class="tile" data-panel="video" type="button"><div class="t-top"><span class="t-ico c-purple">' + icon("videoSet") + '</span><span class="t-val">' + esc(setting("image", "recResolution", "auto")) + '</span></div><div class="t-label">Video Settings</div></button>' +
       "</div>" +
       (panel ? '<div id="settings-panel">' + settingsPanelHtml(panel) + "</div>" : "") +
-      '<section class="card sd-card"><div class="row"><span class="sd-ico">' + icon("sd") + '</span><span class="grow"></span><span class="pill accent">' + esc(setting("sd", "sdCardVideoMode", "eventual") === "eventual" ? "Event" : titleCase(setting("sd", "sdCardVideoMode", "eventual"))) + '</span></div><div>SD Card Video</div></section>' +
+      '<button class="card sd-card" data-go="library/card" type="button"><div class="row"><span class="sd-ico">' + icon("sd") + '</span><span class="grow"></span><span class="pill accent">' + esc(setting("sd", "sdCardVideoMode", "eventual") === "eventual" ? "Event" : titleCase(setting("sd", "sdCardVideoMode", "eventual"))) + '</span></div><div>SD Card Video</div></button>' +
       '<div class="list">' +
         '<div class="list-row static"><span class="li-ico">' + icon("cloud") + '</span><span class="li-label">Cloud Storage<small>Not used — Roost stores clips locally</small></span><span class="pill accent">Local only</span></div>' +
         '<button class="list-row" data-panel="storage" type="button"><span class="li-ico">' + icon("localDisk") + '</span><span class="li-label">Local Storage</span>' +
@@ -2433,6 +2801,7 @@
       "</div>" +
       '<div class="list">' +
         (S.auth.enabled && S.auth.role !== "admin" ? "" : '<button class="list-row" data-user="cameralink" type="button"><span class="li-ico">' + icon("link") + '</span><span class="li-label">Camera Connection</span><span class="chev">' + icon("chevRight") + '</span></button><button class="list-row" data-user="live" type="button"><span class="li-ico">' + icon("camera") + '</span><span class="li-label">Live Video</span><span class="li-value">' + esc(LIVE_LABEL[(S.status || {}).live] || "") + '</span><span class="chev">' + icon("chevRight") + "</span></button>") +
+        (S.auth.enabled && S.auth.role !== "admin" ? "" : '<button class="list-row" data-action="rename-camera" type="button"><span class="li-ico">' + icon("camera") + '</span><span class="li-label">Name</span><span class="li-value">' + esc(cameraName()) + '</span><span class="chev">' + icon("chevRight") + "</span></button>") +
         row("lights", "bulb", "Indicator Light Settings") +
         row("power", "power", "Power Settings") +
         row("audio", "audioSet", "Audio Settings") +
@@ -2458,8 +2827,8 @@
     return '<div class="range-line"><div class="rl-top"><span>' + label + '</span><b id="' + id + '-v">' + esc(value) + (unit || "") + '</b></div><input type="range" id="' + id + '" min="' + min + '" max="' + max + '" value="' + esc(value) + '" data-unit="' + (unit || "") + '"></div>';
   }
 
-  /* Stored by Roost, but the camera does not get them yet. */
-  const NOT_YET = ["p-recResolution", "p-videoResolution", "p-imageQuality", "p-nightVisionSensitivity", "p-pirRecordingImageQuality", "p-dormancyPlanSwitch", "p-chargingMode", "p-resumeChargeCapacity", "p-quantityCharge", "p-sdCardVideoMode"];
+  /* The camera's program does not use these, or decides them itself. */
+  const NOT_YET = ["p-recResolution", "p-imageQuality", "p-nightVisionSensitivity", "p-chargingMode", "p-resumeChargeCapacity", "p-quantityCharge"];
   const DURATIONS = ["10s", "15s", "20s", "60s", "120s", "180s"];
   const COOLDOWNS = ["10s", "30s", "60s", "180s", "300s", "600s", "1200s", "1800s"];
   const QUALITY = ["auto", "low", "medium", "high"];
@@ -2511,7 +2880,7 @@
     if (panel === "video") {
       return panelShell("Video Settings",
         line("Recording resolution", selectHtml("p-recResolution", setting("image", "recResolution", "2304x1296"), [["2304x1296", "2304x1296 (2K)"], ["640x360", "640x360"], ["auto", "Auto"]])) +
-        line("Live video resolution", selectHtml("p-videoResolution", setting("image", "videoResolution", "2k"), [["2k", "2K"], ["mid", "Standard"]])) +
+        line("Live video resolution", selectHtml("p-videoResolution", setting("image", "videoResolution", "2k"), [["2k", "2K"], ["mid", "Standard (640x360)"]]), "Counts from the next time you connect") +
         line("Image quality", selectHtml("p-imageQuality", setting("image", "imageQuality", "auto"), QUALITY.map((q) => [q, titleCase(q)]))) +
         line("Mirror / flip image", switchHtml("p-mirrorFlip", Number(setting("image", "mirrorFlip", 0)) === 1), "Rotate the image 180° for upside-down mounts"),
         "save-video");
@@ -2528,10 +2897,11 @@
       const sp = sleepPlanInfo();
       const st = cam();
       return panelShell("Power Settings",
-        "<h4>Night sleep schedule</h4>" +
-        line("Sleep schedule", switchHtml("p-dormancyPlanSwitch", setting("sleep", "dormancyPlanSwitch", true) !== false), "Let the camera sleep during the scheduled hours") +
-        '<div class="form-grid"><label class="field">Sleep start<input type="time" id="p-sleepStart" value="' + esc(sp.start) + '"></label><label class="field">Wake time<input type="time" id="p-sleepEnd" value="' + esc(sp.end) + '"></label></div>' +
-        '<div class="days" id="p-days">' + DAYS.map((d, i) => '<button type="button" data-day="' + i + '" class="' + (sp.days.includes(i) ? "on" : "") + '">' + d + "</button>").join("") + "</div>" +
+        "<h4>Battery saver</h4>" +
+        line("Sleep when nobody is watching", selectHtml("p-batterySaver", setting("power", "batterySaver", "always"), [["always", "Always"], ["schedule", "Only in the hours below"], ["never", "Never, stay awake"]]), sleepState().alone ? "Motion still wakes the camera and records" : "Motion still wakes the camera and records. So does Connect") +
+        '<p class="muted small" role="status">' + esc(sleepNote()) + (sleepState().failed ? ' <button class="btn sm" data-action="retry-sleep" type="button">Try again</button>' : "") + "</p>" +
+        '<div id="p-hours" class="stack" style="gap:12px"' + (setting("power", "batterySaver", "always") === "schedule" ? "" : " hidden") + '><div class="form-grid"><label class="field">Sleep start<input type="time" id="p-sleepStart" value="' + esc(sp.start) + '"></label><label class="field">Wake time<input type="time" id="p-sleepEnd" value="' + esc(sp.end) + '"></label></div>' +
+        '<div class="days" id="p-days">' + DAYS.map((d, i) => '<button type="button" data-day="' + i + '" class="' + (sp.days.includes(i) ? "on" : "") + '">' + d + "</button>").join("") + "</div></div>" +
         "<h4>Charging</h4>" +
         line("Auto turn on at full charge", switchHtml("p-chargeAutoPowerOnSwitch", !!setting("power", "chargeAutoPowerOnSwitch", false))) +
         rangeLine("p-chargeAutoPowerOnCapacity", "Auto turn-on capacity", setting("power", "chargeAutoPowerOnCapacity", 100), 1, 100, "%") +
@@ -2539,13 +2909,13 @@
         '<div class="form-grid"><label class="field">Resume charge capacity (%)<input type="number" id="p-resumeChargeCapacity" min="0" max="100" value="' + esc(setting("power", "resumeChargeCapacity", "") ?? "") + '" placeholder="Default"></label>' +
         '<label class="field">Full charge max duration<input type="number" id="p-fullChargeMaxDuration" min="0" value="' + esc(setting("power", "fullChargeMaxDuration", "") ?? "") + '" placeholder="Default"></label></div>' +
         line("Quantity charge", switchHtml("p-quantityCharge", !!setting("power", "quantityCharge", false))) +
-        "<h4>Solar &amp; battery status</h4>" +
-        '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v sm">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Solar</div><div class="v sm">' + esc(st.solar ?? st.solar_state ?? "—") + '</div></div><div class="stat"><div class="k">Solar voltage</div><div class="v sm">' + esc(st.solar_voltage ?? "—") + "</div></div></div>",
+        "<h4>Battery status</h4>" +
+        '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v sm">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Charging</div><div class="v sm">' + (isCharging() ? "Yes" : st.charging === false ? "No" : "—") + '</div></div><div class="stat"><div class="k">Camera</div><div class="v sm">' + (asleepNow() ? "Asleep" : titleCase(cameraState())) + "</div></div></div>",
         "save-power");
     }
     if (panel === "audio") {
       return panelShell("Audio Settings",
-        line("Live audio", switchHtml("p-liveAudioToggleOn", setting("audio", "liveAudioToggleOn", true) !== false), "Hear sound from the camera in live view") +
+        line("Live audio", switchHtml("p-liveAudioToggleOn", setting("audio", "liveAudioToggleOn", true) !== false), "Hear sound from the camera in live view. Counts from the next time you connect") +
         line("Record audio", switchHtml("p-recordingAudioToggleOn", setting("audio", "recordingAudioToggleOn", true) !== false)) +
         rangeLine("p-liveSpeakerVolume", "Speaker volume", setting("audio", "liveSpeakerVolume", 100), 0, 100, "%") +
         line("Voice volume control", switchHtml("p-voiceVolumeSwitch", setting("audio", "voiceVolumeSwitch", true) !== false)) +
@@ -2577,9 +2947,11 @@
     $$("#p-days [data-day]", root).forEach((b) => b.addEventListener("click", () => b.classList.toggle("on")));
     NOT_YET.forEach((id) => {
       const el = $("#" + id, root), text = el && el.closest(".setting-line") && $(".sl-text", el.closest(".setting-line"));
-      if (text) text.insertAdjacentHTML("beforeend", "<small>Not connected to the camera yet</small>");
+      if (text) text.insertAdjacentHTML("beforeend", "<small>The camera decides this itself</small>");
     });
     if (panel === "install") bindSdGuide(root);
+    const saver = $("#p-batterySaver", root);
+    if (saver) saver.addEventListener("change", () => { $("#p-hours", root).hidden = saver.value !== "schedule"; });
     const save = $('[id^="save-"]', root);
     if (!save) return;
     save.addEventListener("click", async () => {
@@ -2599,11 +2971,12 @@
         const [sh, sm] = String(val("p-sleepStart") || "22:00").split(":").map(Number);
         const [eh, em] = String(val("p-sleepEnd") || "06:00").split(":").map(Number);
         const days = $$("#p-days [data-day].on", root).map((b) => Number(b.dataset.day));
+        const saver = val("p-batterySaver");
         const plans = days.map((d) => ({ weekday: d, periods: [{ startHour: sh || 0, startMinute: sm || 0, endHour: eh || 0, endMinute: em || 0, enabled: true }] }));
         const resume = val("p-resumeChargeCapacity"), full = val("p-fullChargeMaxDuration");
         patch = {
-          sleep: { dormancyPlanSwitch: chk("p-dormancyPlanSwitch"), plans },
-          power: { chargeAutoPowerOnSwitch: chk("p-chargeAutoPowerOnSwitch"), chargeAutoPowerOnCapacity: Number(val("p-chargeAutoPowerOnCapacity")), chargingMode: Number(val("p-chargingMode")), resumeChargeCapacity: resume === "" ? null : Number(resume), fullChargeMaxDuration: full === "" ? null : Number(full), quantityCharge: chk("p-quantityCharge") },
+          sleep: { dormancyPlanSwitch: saver === "schedule", plans, utcOffset: -new Date().getTimezoneOffset() },
+          power: { batterySaver: saver, chargeAutoPowerOnSwitch: chk("p-chargeAutoPowerOnSwitch"), chargeAutoPowerOnCapacity: Number(val("p-chargeAutoPowerOnCapacity")), chargingMode: Number(val("p-chargingMode")), resumeChargeCapacity: resume === "" ? null : Number(resume), fullChargeMaxDuration: full === "" ? null : Number(full), quantityCharge: chk("p-quantityCharge") },
         };
       }
       if (!patch) return;
@@ -2614,7 +2987,27 @@
     });
   }
 
+  async function retrySleep() {
+    const r = await api("/api/camera/retry-sleep", { method: "POST", json: {} });
+    toast(r.ok ? "Roost tries again in about a minute" : r.error, !r.ok);
+    renderSettings();
+  }
+
   async function removeCamera() {
+    if (S.camId !== MAIN_CAM) {
+      const sure = await confirmDialog({
+        title: "Remove " + cameraName() + "?",
+        message: "Roost forgets this camera and its key. Its recordings stay in the Library. To connect it again you need new SD card files.",
+        confirm: "Remove camera", danger: true,
+      });
+      if (!sure) return;
+      const r = await api("/api/cameras/" + S.camId, { method: "DELETE" });
+      if (!r.ok) { toast(r.error, true); return; }
+      S.cams = r.data.cameras;
+      pickCamera(MAIN_CAM);
+      go("home");
+      return;
+    }
     const ok = await confirmDialog({
       title: "Remove camera?",
       message: "This hides the camera card in this browser only. The camera, its recordings, and Roost data are not deleted, and you can show it again from User → Device Management.",
@@ -2682,11 +3075,13 @@
   document.addEventListener("visibilitychange", () => { if (document.hidden) clearTimeout(pollTimer); else poll(); });
 
   document.addEventListener("click", (e) => {
-    const t = e.target.closest("[data-go],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step]");
+    const t = e.target.closest("[data-go],[data-cam],[data-card],[data-action],[data-user],[data-panel],[data-visit],[data-rv],[data-rv-jump],[data-lb],[data-lb-step]");
     if (!t) return;
     if (t.dataset.lb != null) { saveVisit(t.dataset.lb); return; }
     if (t.dataset.lbStep != null) { stepVisit(Number(t.dataset.lbStep)); return; }
     if (t.dataset.go != null) { go(t.dataset.go); return; }
+    if (t.dataset.cam != null) { pickCamera(t.dataset.cam); return; }
+    if (t.dataset.card != null) { openCardFile(t.dataset.card); return; }
     if (t.dataset.visit != null) { openVisit(t.dataset.visit); return; }
     if (t.dataset.user != null) { userAction(t.dataset.user); return; }
     if (t.dataset.panel != null) { if (t.dataset.panel === "share") { openShare(); return; } go("settings" + (t.dataset.panel ? "/" + t.dataset.panel : "")); return; }
@@ -2708,15 +3103,21 @@
     else if (a === "share") openShare();
     else if (a === "camera-settings") go("settings");
     else if (a === "back-home") go("home");
-    else if (a === "record") toggleRecord(t);
+    else if (a === "record") recordClip(t);
+    else if (a === "rename-camera") renameCamera();
+    else if (a === "card-refresh") refreshCard();
+    else if (a === "card-more") drawCard(true);
     else if (a === "snapshot") saveSnapshot();
     else if (a === "fullscreen") toggleFullscreen();
     else if (a === "sound") {
       S.muted = !S.muted; store.set("muted", S.muted);
       const v = $("#stage-video"); if (v) v.muted = S.muted;
-      if (!v || v.hidden) toast(S.muted ? "Sound off" : "Sound on — live audio plays once the stream is available");
+      if (!v || v.hidden) toast(S.muted ? "Sound off" : "Sound on. You hear it after you press Connect");
       paintCamera();
     }
+    else if (a === "connect") startWatching();
+    else if (a === "disconnect") stopWatching();
+    else if (a === "retry-sleep") retrySleep();
     else if (a === "alarm") audibleAlarm();
     else if (a === "install-guide") openLive();
     else if (a === "magicpix") toggleImageSetting("nightVisionMode", "Color night");

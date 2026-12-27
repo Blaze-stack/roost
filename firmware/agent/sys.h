@@ -7,6 +7,7 @@ typedef unsigned long long u64;
 /* These values differ from x86: they are the MIPS ones. */
 #define O_RDONLY 0
 #define O_WRONLY 1
+#define O_RDWR 2
 #define O_APPEND 0x0008
 #define O_CREAT 0x0100
 #define O_TRUNC 0x0200
@@ -92,5 +93,11 @@ static inline long sys_send(int f, const void *b, long n) { return S(178, f, b, 
 static inline long sys_setsockopt(int f, int l, int o, void *v, int n) { return sys5(4181, f, l, o, (long)v, n); }
 static inline long sys_socket(int d, int t, int p) { return S(183, d, t, p, 0); }
 static inline long sys_getdents64(int f, void *b, long n) { return S(219, f, b, n, 0); }
+static inline long sys_statfs64(const char *p, u32 out[32]) { return S(255, p, 96, out, 0); }
+static inline long sys_symlink(const char *to, const char *p) { return S(83, to, p, 0, 0); }
+static inline long sys_readlink(const char *p, char *b, int n) { return S(85, p, b, n, 0); }
+static inline long sys_sendmsg(int f, void *m) { return S(179, f, m, MSG_NOSIGNAL, 0); }
+static inline long sys_eventfd(void) { return S(325, 0, 0x80, 0, 0); } /* 0x80: never wait */
+static inline long sys_shmat(int id, u8 **at) { return sys5(4117, 21, id, 010000, (long)at, 0); } /* 010000: read only */
 static inline long sys_clock_gettime(int c, struct timespec *t) { return S(263, c, t, 0, 0); }
 #endif

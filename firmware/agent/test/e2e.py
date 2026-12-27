@@ -7,7 +7,7 @@ Runs the real MIPS program (through mipsrun.c) and the real card scripts in a ne
 plays the camera, against the real Roost server in another one. A stand-in for Cloudflare sits between
 them for the "away from home" half. The agent never runs outside those namespaces.
 """
-import select, base64, hashlib, http.client, json, os, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile
+import select, base64, ctypes, hashlib, http.client, json, os, re, shutil, signal, socket, ssl, struct, subprocess, sys, tempfile
 import threading, time, urllib.request, zipfile
 from pathlib import Path
 from io import BytesIO
@@ -18,7 +18,7 @@ REPO = HERE.parents[2]
 MBED = Path(sys.argv[1]).resolve()
 W = Path(tempfile.mkdtemp(prefix="roost-e2e-", dir="/var/tmp"))
 R = W / "camera"
-HOME, CLOUD, OTHER, NAME = "192.168.7.20", "104.21.5.5", "47.90.1.2", "roost.example.com"
+HOME, CLOUD, CLOUD2, OTHER, NAME = "192.168.7.20", "104.21.5.5", "172.67.9.9", "47.90.1.2", "roost.example.com"
 HOME_IP = HOME
 kids, results = [], []
 
@@ -83,9 +83,11 @@ class Cloudflare:
 
     def __init__(self):
         self.pki, self.tamper, self.chunked, self.calls, self.last = None, False, False, 0, None
+        self.long = False  # whether it answers a web socket at Cloudflare's length, which the chip cannot take
+        self.kept, self.cut = lambda: None, 0  # the address and port that the Wi-Fi chip keeps for itself
 
-    def serve(self):
-        s = socket.create_server((CLOUD, 443))
+    def serve(self, ip):
+        s = socket.create_server((ip, 443))
         while True:
             c, _ = s.accept()
             threading.Thread(target=self.one, args=(c,), daemon=True).start()
@@ -94,6 +96,7 @@ class Cloudflare:
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(self.pki/"chain.pem", self.pki/"leaf.key")
+            raw_name = raw.getsockname()
             c = ctx.wrap_socket(raw, server_side=True)
             f = c.makefile("rb")
             while True:
@@ -105,12 +108,27 @@ class Cloudflare:
                 while (l := f.readline().decode().strip()):
                     k, v = l.split(": ", 1)
                     h[k] = v
-                assert h["Host"] == NAME, h
+                if h.get("Upgrade", "").lower() != "websocket" and self.kept() == raw_name:
+                    self.cut += 1; time.sleep(30); return
+                assert h["Host"] in (NAME, NAME + ":443"), h
+                if h.get("Upgrade", "").lower() == "websocket":  # passed through both ways, like cloudflared does
+                    up = socket.create_connection(("127.0.0.1", 8787))
+                    up.sendall("\r\n".join([line.decode().strip(), *(f"{k}: {v}" for k, v in h.items()), "Cf-Ray: 1", "Cf-Connecting-Ip: 203.0.113.9", "", ""]).encode())
+                    def back():
+                        try:
+                            while d := up.recv(4096): c.sendall(d)
+                        except OSError: pass
+                        for k in (c, up):
+                            try: k.shutdown(2)
+                            except OSError: pass
+                    threading.Thread(target=back, daemon=True).start()
+                    while d := f.read1(4096): up.sendall(d)
+                    up.shutdown(2); up.close(); return
                 body = f.read(int(h.get("Content-Length", 0)))
                 self.calls += 1
                 self.last = (path, dict(h), body)
                 up = http.client.HTTPConnection("127.0.0.1", 8787, timeout=60)
-                up.request(method, path, body, {**h, "Cf-Ray": "1", "Cf-Connecting-Ip": "203.0.113.9", "X-Forwarded-Proto": "https"})
+                up.request(method, path, body, {**h, **({"Cf-Ray": "1"} if self.long else {}), "Cf-Connecting-Ip": "203.0.113.9", "X-Forwarded-Proto": "https"})
                 r = up.getresponse()
                 data = r.read()
                 if self.tamper:
@@ -132,8 +150,8 @@ def dns(ip):
     while True:
         q, a = s.recvfrom(512)
         # A CNAME first, then the address, both with compressed names.
-        ans = b"\xc0\x0c\0\5\0\1\0\0\0\x3c\0\4\1x\xc0\x12" + b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(CLOUD)
-        s.sendto(q[:2] + b"\x81\x80\0\1\0\2\0\0\0\0" + q[12:] + ans, a)
+        ans = b"\xc0\x0c\0\5\0\1\0\0\0\x3c\0\4\1x\xc0\x12" + b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(CLOUD2) + b"\xc0\x0c\0\1\0\1\0\0\0\x3c\0\4" + socket.inet_aton(CLOUD)
+        s.sendto(q[:2] + b"\x81\x80\0\1\0\3\0\0\0\0" + q[12:] + ans, a)
 
 
 def rtsp_camera(h264):
@@ -153,7 +171,10 @@ def rtsp_camera(h264):
                 b += d
             return b.decode()
         try:
-            r = req(); assert r.startswith("DESCRIBE rtsp://127.0.0.1/SubStream RTSP/1.0"), r
+            r = req(); assert re.match(r"DESCRIBE rtsp://127\.0\.0\.1/(Sub|Main)Stream RTSP/1\.0", r), r
+            if r.split("/")[3].split()[0] == rtp_camera.missing:
+                time.sleep(2); c.close(); return
+            rtp_camera.picture = r.split("/")[3].split()[0]
             sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=control:streamid=0\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id:4D0028;sprop-parameter-sets=%s,%s\r\n" % (base64.b64encode(sps).decode(), base64.b64encode(pps).decode())
             c.sendall(f"RTSP/1.0 200 OK\r\nServer: myServer\r\nCseq: 1\r\nContent-length: {len(sdp)}\r\nContent-Type: application/sdp\r\n\r\n{sdp}".encode())
             r = req(); assert r.startswith("SETUP ") and "streamid=0" in r and "RTP/AVP/TCP" in r, r
@@ -165,9 +186,11 @@ def rtsp_camera(h264):
             while True:
                 for n in nals:
                     kind = n[0] & 31
-                    if kind in (6, 9) or (kind in (7, 8) and frame % 2):  # sets only sometimes come in-band
+                    if kind in (6, 9, 7, 8):
                         continue
-                    last = kind in (1, 5)
+                    if kind == 5 and frame % 2 == 0:  # as the camera does: everything of a frame as one unit, and 5 bytes too many
+                        n = sps + b"\0\0\0\1" + pps + b"\0\0\0\1" + n + b"\x55" * 5; kind = 7
+                    last = True
                     parts = [n] if len(n) < 1400 else [bytes([n[0] & 0xE0 | 28, (128 if i == 0 else 0) | (64 if i + 1398 >= len(n) - 1 else 0) | kind]) + n[1:][i:i+1398] for i in range(0, len(n) - 1, 1398)]
                     for i, p in enumerate(parts):
                         pkt = struct.pack(">BBHII", 0x80, 96 | (128 if last and i == len(parts) - 1 else 0), seq & 0xFFFF, stamp & 0xFFFFFFFF, 7) + p
@@ -179,13 +202,23 @@ def rtsp_camera(h264):
         except (OSError, AssertionError) as e:
             if isinstance(e, AssertionError):
                 print("RTSP camera got", e, flush=True)
+    s.settimeout(0.5)
     while True:
-        c, _ = s.accept()
+        if rtp_camera.off:  # as when hardware_test.conf is missing
+            s.close()
+            while rtp_camera.off: time.sleep(0.2)
+            s = socket.create_server(("127.0.0.1", 554)); s.settimeout(0.5)
+        try: c, _ = s.accept()
+        except TimeoutError: continue
+        c.settimeout(None)
         threading.Thread(target=one, args=(c,), daemon=True).start()
 
 
 class rtp_camera:
+    off = False
     sessions = 0
+    picture = ""  # MainStream or SubStream
+    missing = ""  # the one this camera does not serve
 
 
 # ---- Roost and the camera ----------------------------------------------------------------------------
@@ -201,14 +234,79 @@ def api(path, method="GET", data=None, raw=None):
 
 
 class StockProgram:
-    """The two local sockets of the stock dev_app, behaving as its machine code does."""
-    def __init__(self, tmp):
+    """The stock dev_app as the agent sees it: two local sockets, three bytes of its memory, the shared
+    memory with the sound, and the ring it plays speech from. All of it behaves as its machine code does."""
+    MEM = {0x75692c: 0x906211ec, 0x477fb0: 0x9043b79c}
+    SHM = 0x418710
+
+    def __init__(self, root):
         self.ops, self.settings, self.no, self.lost, self.up = [], {}, [], 0, True
-        self.refuse = False
+        self.refuse, self.root, self.played, self.talks, self.talk_ended = False, root, b"", [], 0
+        tmp = root/"tmp"
         self.path = tmp/"addx_webrtc_ipc.sock"
+        (root/"proc/1").mkdir(parents=True); (root/"proc/1/stat").write_text("1 (init) S 0 1 1\n"); (root/"dev").mkdir(exist_ok=True)
+        (root/"proc/88").mkdir(); (root/"proc/88/stat").write_text("88 (dev_app) S 1 88 88 0 -1 4194560\n")
+        with open(root/"proc/88/mem", "wb") as f:
+            for at, v in self.MEM.items():
+                f.seek(at); f.write(struct.pack("<I", v))
+            f.seek(0x96b79c); f.write(bytes([83, 0x10, 0]) + struct.pack("<H", 3987)); f.truncate(0x980000)
+        libc.shmget.restype = ctypes.c_int; libc.shmat.restype = ctypes.c_void_p
+        self.shm = libc.shmget(0x10abcdef, self.SHM, 0o1666)
+        assert self.shm >= 0
+        self.ring = libc.shmat(self.shm, None, 0)
+        threading.Thread(target=self.microphone, daemon=True).start()
         self.cmd = socket.socket(socket.AF_UNIX); self.cmd.bind(str(tmp/"debug_socket")); self.cmd.listen(5)
         threading.Thread(target=self.client, daemon=True).start()
         threading.Thread(target=self.cmdline, daemon=True).start()
+
+    def byte(self, at, value=None):
+        with open(self.root/"proc/88/mem", "r+b") as f:
+            f.seek(at)
+            if value is None: return f.read(1)[0]
+            f.write(bytes([value]))
+    awake = property(lambda self: self.byte(0x9211ec) == 0)
+
+    def microphone(self):
+        """AAC and telephone sound, and pictures in between, like the real buffer."""
+        r = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=f=700:r=16000", "-t", "20", "-ac", "1", "-c:a", "aac", "-b:a", "24k", "-f", "adts", "-"], capture_output=True).stdout
+        frames, at = [], 0
+        while at + 7 <= len(r):
+            n = (r[at + 3] & 3) << 11 | r[at + 4] << 3 | r[at + 5] >> 5
+            frames.append(r[at:at + n]); at += n
+        put = lambda off, b: ctypes.memmove(self.ring + off, b, len(b))
+        place, room, i, t0 = 8190, 0x280000 - 5000, 0, time.time()  # both wrap around soon
+        put(0x1c4, struct.pack("<I", place))
+        while self.up:
+            for kind, data in ((0, b"\0\0\0\1video"), (1, frames[i % len(frames)]), (2, b"\x7e" * 160)):
+                if room + len(data) > 0x280000: room = 0
+                put(0x98710 + room, data)
+                put(0x2f0 + place * 38, struct.pack("<IIIIQQQ", kind, 1, len(data), room, 5_000_000_000 + i * 64000, 0, 0)[:38])
+                room += len(data); place = (place + 1) % 8196
+                put(0x1c4, struct.pack("<I", place))
+            i += 1
+            time.sleep(max(0, t0 + i * 0.064 - time.time()))
+
+    def speaker(self, body, fd):
+        one, total, ring, sixteen = struct.unpack_from("<IIII", body)
+        name = body[16:48].split(b"\0")[0]
+        self.talks.append((one, total, ring, sixteen, name))
+        with open(self.root/"dev/shm/addx_audio_play", "r+b", buffering=0) as f:
+            while self.up and fd is not None:
+                ready = select.select([fd], [], [], 0.04)[0]
+                if ready: os.read(fd, 8)
+                f.seek(0); magic, ver, size, room, wp, rp, state = struct.unpack("<7I", f.read(28))
+                assert (magic, ver, size, room) == (0xa4ad, 1, total, ring) and total == 64 + ring
+                if state != 1: break
+                def take(n):
+                    nonlocal rp
+                    f.seek(64 + rp); b = f.read(min(n, room - rp)); f.seek(64); b += f.read(n - len(b)); rp = (rp + n) % room
+                    return b
+                while (wp - rp) % room >= 8:
+                    n = struct.unpack("<II", take(8))[0]
+                    assert 1 <= n <= 0x1000
+                    self.played += take(n)
+                    f.seek(20); f.write(struct.pack("<I", rp)); f.flush()
+        os.close(fd)
 
     def client(self):
         wait = 0.1
@@ -223,16 +321,25 @@ class StockProgram:
             head = lambda kind, flags, nr, body=b"": struct.pack("<HBBHHII", 0xA4C0, 2, 16, kind, flags, nr, len(body)) + body
             hello = head(0x301, 4, 0, os.urandom(3000)) + head(0x302, 4, 0) + head(0x407, 1, 77, b"\0" * 8)
             s.sendall(hello[:1500]); time.sleep(0.2); s.sendall(hello[1500:])  # arrives in pieces
-            f = s.makefile("rb")
-            while h := f.read(16):
-                magic, ver, size, kind, flags, nr, n = struct.unpack("<HBBHHII", h)
-                assert (magic, ver, size) == (0xA4C0, 2, 16) and n <= 0x40000
-                body = f.read(n)
-                if flags & 2:
-                    self.no.append((kind, nr, struct.unpack("<iiI", body)))
-                elif flags == 0x41 and nr:
-                    self.ops.append((kind, body))
-                    s.sendall(head(kind, 0x42, nr, struct.pack("<iiI", -22 if self.refuse else 0, 0, 0)))
+            try:
+                while True:
+                    h, fds, _, _ = socket.recv_fds(s, 16, 4)
+                    if not h: break
+                    magic, ver, size, kind, flags, nr, n = struct.unpack("<HBBHHII", h)
+                    assert (magic, ver, size) == (0xA4C0, 2, 16) and n <= 0x40000
+                    body = s.recv(n, socket.MSG_WAITALL) if n else b""
+                    if flags & 2:
+                        self.no.append((kind, nr, struct.unpack("<iiI", body)))
+                    elif flags == 0x41 and nr:
+                        self.ops.append((kind, body))
+                        s.sendall(head(kind, 0x42, nr, struct.pack("<iiI", -22 if self.refuse else 0, 0, 0)))
+                    elif kind == 0x601:
+                        assert flags == 0x14 and len(body) == 48 and len(fds) == 1, (flags, len(body), fds)
+                        threading.Thread(target=self.speaker, args=(body, fds[0]), daemon=True).start()
+                    elif kind == 0x602:
+                        self.talk_ended += 1
+            except OSError:
+                pass
             self.lost += 1; s.close()
 
     def cmdline(self):
@@ -248,6 +355,83 @@ class StockProgram:
                     con.close(); con = None
                 elif words[0] == "protobufcfg":
                     self.settings[words[1]] = int(words[2]); time.sleep(0.4)
+                elif words[0] == "ss":
+                    self.byte(0x9211ec, self.byte(0x9211ec) ^ 1)
+
+
+class WifiChip:
+    """The Wi-Fi chip and its service. It stays on while the camera sleeps and keeps one web socket open."""
+    def __init__(self, root, cam):
+        self.root, self.cam = root, cam
+        self.messages, self.woken, self.deaf, self.only = [], 0, False, "ws://"
+        self.info, self.sock, self.on_wake, self.auths = None, None, lambda: None, 0
+        self.seen, self.listeners = [], set()  # what the sensors saw, and who has asked for it by name
+        s = self.service = socket.socket(socket.AF_UNIX); s.bind(str(root/"tmp/dbus-addx.mcu.daemon")); s.listen(5)
+        threading.Thread(target=self.listen, daemon=True).start()
+        thread_in(cam, self.link)
+
+    def moved(self, kind=0):
+        """The motion sensor sees something, or (1) somebody presses the button. Only those who have asked before get it."""
+        if self.listeners: self.seen.append(bytes(8) + bytes([1, kind]) + bytes(6) + struct.pack("<I", 4) + b"\1\2\3\4")
+
+    def listen(self):
+        while True:
+            c = self.service.accept()[0]
+            threading.Thread(target=self.talk, args=(c,), daemon=True).start()
+
+    def talk(self, c):
+            while m := c.recv(0x20f4, socket.MSG_WAITALL):
+                if len(m) < 0x20f4: return
+                assert len(m) == 0x20f4 and m[:4] == b"\xa5\x5a\xa5\x5a" and m[0x48:0x57] == b"addx.mcu.daemon"
+                if m[0x88]:  # a question
+                    assert m[0x8c:0xcc].split(b"\0")[0] == b"method.addx.mcu.get.event.info"
+                    self.listeners.add(m[8:0x48].split(b"\0")[0])
+                    e = self.seen.pop(0) if self.seen else b""
+                    a = m[:8] + m[0x48:0x88] + m[8:0x48] + struct.pack("<I", 1) + m[0x8c:0xcc] + struct.pack("<iI", len(e) or -1, len(e)) + e
+                    c.sendall(a + bytes(0x20f4 - len(a))); continue
+                what, n = m[0x8c:0xd0].split(b"\0")[0].decode(), struct.unpack_from("<I", m, 0xd0)[0]
+                body = m[0xd4:0xd4 + n]
+                self.messages.append((what, body))
+                if what.endswith("websocket.info"):
+                    assert n == 552
+                    f = lambda a, k: body[a:a + k].split(b"\0")[0].decode()
+                    new = dict(server=f(0, 64), ip=f(64, 64), path=f(128, 64), token=f(192, 256), sn=f(448, 64), every=struct.unpack_from("<H", body, 512)[0], port=struct.unpack_from("<H", body, 514)[0])
+                    if new != self.info:
+                        self.info = new
+                        if self.sock:
+                            try: self.sock.shutdown(2)
+                            except OSError: pass
+
+    def link(self):
+        while True:
+            i = self.info
+            if not i or not i["server"].startswith(self.only):  # any other way of writing it is an error to the chip
+                time.sleep(0.3); continue
+            try:
+                s = self.sock = socket.create_connection((i["ip"], i["port"]), 5)
+                s.settimeout(None)
+                if self.only == "wss://":
+                    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+                    s = self.sock = ctx.wrap_socket(s, server_hostname=i["server"].split("//")[1].split(":")[0])
+                s.sendall(f"GET {i['path']} HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nHost: {i['server'].split('//')[1]}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+                f = s.makefile("rb")
+                assert b" 101 " in f.readline()
+                while f.readline().strip(): pass
+                def say(d):
+                    b = json.dumps(d).encode(); k = os.urandom(4); assert len(b) < 65536
+                    s.sendall(bytes([0x81]) + (bytes([128 | len(b)]) if len(b) < 126 else bytes([254]) + struct.pack(">H", len(b))) + k + bytes(x ^ k[j & 3] for j, x in enumerate(b)))
+                say({"method": "AUTH", "status": "normal", "timestamp": 1, "accessToken": i["token"], "id": i["sn"], "clientType": "camera", "isWsReplaceMqtt": True, "hasKeepNormal": True})
+                while h := f.read(2):
+                    n = h[1] & 127
+                    if n == 126: n = struct.unpack(">H", f.read(2))[0]
+                    d = json.loads(f.read(n))
+                    if d["method"] == "AUTH_RESPONSE": self.auths += 1; say({"method": "KEEP_ALIVE", "reply": 0, "timestamp": 2})
+                    if d["method"] == "WAKE_UP":
+                        self.woken += 1
+                        if not self.deaf: self.on_wake()
+            except (OSError, AssertionError, ValueError):
+                pass
+            time.sleep(0.5)
 
 
 class InNet:
@@ -270,7 +454,7 @@ def main():
     runner = W/"mipsrun"
     sh("gcc", "-O2", "-w", "-o", str(runner), str(HERE/"mipsrun.c"))
     v1 = build_agent(W/"agent-1", [good, rsa])
-    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "2.1"', 'VERSION "2.2"'))
+    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "3.4"', 'VERSION "3.5"'))
     dead = build_agent(W/"agent-dead", [good, rsa], ('"/api/camera/poll"', '"/api/camera/pole"'))
     h264 = W/"cam.h264"
     sh("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=15", "-t", "8", "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", "-b:v", "900k", "-f", "h264", str(h264))
@@ -283,10 +467,10 @@ def main():
     kids.extend((world, cam))
     with InNet(world):
         veth("v0", "wlan0", cam); up("lo")
-        for i, ip in enumerate(("192.168.50.1", HOME, CLOUD, OTHER, "1.1.1.1")):
+        for i, ip in enumerate(("192.168.50.1", HOME, CLOUD, CLOUD2, OTHER, "1.1.1.1")):
             addr("v0" + (f":{i}" if i else ""), ip, "255.255.255.0")
     cf = Cloudflare(); cf.pki = good
-    thread_in(world, cf.serve)
+    for ip in (CLOUD, CLOUD2): thread_in(world, cf.serve, ip)
     thread_in(world, dns, "192.168.50.1")
     thread_in(world, lambda: [s.accept() for s in [socket.create_server((OTHER, 443))] for _ in iter(int, 1)])
     with InNet(cam):
@@ -312,7 +496,7 @@ def main():
 
     # ---- set up in Roost, like in the web page
     api("/api/remote", "PUT", {"enabled": True, "url": f"https://{NAME}", "password": "a long test password"})
-    r = api("/api/camera/setup", "POST", {"home": HOME, "url": NAME, "install": "yes"})
+    r = api("/api/camera/setup", "POST", {"home": HOME, "url": NAME, "install": "yes", "auto_update": "no"})
     check("camera set up in Roost", r.get("paired") and r["url"] == f"https://{NAME}" and api("/api/live")["url"] == "camera", r)
     check("bad addresses are refused", all(api("/api/camera/setup", "POST", d).get("http") == 400 for d in ({"url": "http://x.example.com"}, {"home": "roost.local"}, {"home": "", "url": ""})))
     card = R/"tmp/sdcard"
@@ -340,7 +524,9 @@ def main():
         subprocess.run(["pkill", "-9", "-s", str(group[0])]); time.sleep(0.5)
     info = lambda: api("/api/camera")
     status = lambda: (card/"roost/status.txt").read_text()
-    mp4 = b"\0\0\0\x18ftypisom" + os.urandom(3_000_000)
+    def film(n):  # the outline of a recording: header, pictures, index
+        d = os.urandom(n); return b"\0\0\0\x18ftypisom" + bytes(12) + struct.pack(">I", n + 8) + b"mdat" + d + b"\0\0\0\x10moov" + bytes(8)
+    mp4, away, bird, big = film(3_000_000), film(2_999_991), film(2_900_000), film(6_000_000)
     (card/"DCIM/a/old.mp4").write_bytes(mp4)
     with InNet(cam):
         check("before: the camera can reach the internet", reach(OTHER, 443) == "reachable")
@@ -348,12 +534,13 @@ def main():
     # ---- at home
     power_on(card/"debug.sh")
     i = until(lambda: (d := info())["online"] and d, 40) or info()
-    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "2.1", (i, clog and (W/"camera.log").read_text()[-600:]))
+    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "3.4", (i, clog and (W/"camera.log").read_text()[-600:]))
     with InNet(cam):
         check("internet is blocked", reach(OTHER, 443) != "reachable" and i["info"].get("internet_blocked"))
     ev = [e["event"] for e in api("/api/events")["events"]]
     check("a motion wake becomes one visit, polls do not fill the log", ev.count("pir_wake") == 1 and len(ev) < 5, ev)
     check("installed on the camera for starts without the card", until(lambda: (R/"config/app.sh").exists() and (R/"config/roost/roost-agent").read_bytes() == v1.read_bytes(), 10))
+    until((card/"roost/uploaded.txt").exists, 20); time.sleep(1)  # what is there before that counts as old
     (card/"DCIM/a/new.mp4").write_bytes(mp4)
     clips = lambda: sorted((W/"data/clips").glob("*.mp4"))
     check("a new recording arrives unharmed, the old one stays", until(lambda: len(clips()) == 1 and clips()[0].read_bytes() == mp4, 60), clips())
@@ -370,7 +557,7 @@ def main():
     with InNet(cam):
         check("away: everything else is still blocked", reach(OTHER, 443) != "reachable" and reach("1.1.1.1", 443) != "reachable")
         opened = {l.split()[1] for l in routes().splitlines()[1:] if len(l.split()) > 7 and l.split()[7] == "FFFFFFFF"}
-        allowed = {socket.inet_aton(x)[::-1].hex().upper() for x in (HOME_IP, CLOUD)}
+        allowed = {socket.inet_aton(x)[::-1].hex().upper() for x in (HOME_IP, CLOUD, CLOUD2, "192.168.50.1")}
         check("only Roost's own addresses are opened", opened <= allowed and opened, (opened, allowed))
     r = urllib.request.Request(f"http://127.0.0.1:8787{path}", body, h, method="POST")
     try: code = urllib.request.urlopen(r).status
@@ -381,17 +568,24 @@ def main():
     except urllib.error.HTTPError as e: code = e.code
     check("a changed call is refused", code == 401, code)
     cf.chunked = True
-    (card/"DCIM/a/away.mp4").write_bytes(mp4[:-9])
-    check("away: recordings arrive, also behind a chunking proxy", until(lambda: len(clips()) == 2 and clips()[1].read_bytes() == mp4[:-9], 60))
+    (card/"DCIM/a/away.mp4").write_bytes(away)
+    check("away: recordings arrive, also behind a chunking proxy", until(lambda: len(clips()) == 2 and away in [c.read_bytes() for c in clips()], 60))
     cf.chunked = False
 
     # ---- live video on demand
+    watch = lambda: api("/api/live/connect", "POST", {"id": "e2e-test"})["live"]
+    until(lambda: not api("/api/status")["recording"], 60); time.sleep(3)  # the motion wake was recorded, until the camera's own recording came
     before = rtp_camera.sessions
     time.sleep(6)
-    check("no video is sent while nobody watches", rtp_camera.sessions == before == 0 and api("/api/live")["state"] in ("idle", "off"), (rtp_camera.sessions, api("/api/live")))
-    live = until(lambda: api("/api/status")["live"] == "live", 60, 1)
-    check("live video starts when Roost is open", live, (api("/api/live"), rtp_camera.sessions))
-    pl = api("/hls/index.m3u8")
+    check("no video is sent while nobody watches", rtp_camera.sessions == before and api("/api/live")["state"] in ("idle", "off"), (rtp_camera.sessions, api("/api/live")))
+    until(lambda: api("/api/status") and False, 8, 1)
+    check("nor when Roost is only open in a browser", rtp_camera.sessions == before, rtp_camera.sessions)
+    rtp_camera.missing = "SubStream"
+    live = until(lambda: watch() == "live", 60, 1)
+    check("and uses the other picture when the camera does not have the small one", rtp_camera.picture == "MainStream", rtp_camera.picture)
+    rtp_camera.missing = ""
+    check("live video starts after Connect", live, (api("/api/live"), rtp_camera.sessions))
+    pl = until(lambda: isinstance(p := api("/hls/index.m3u8"), bytes) and p.count(b"#EXTINF") > 1 and p, 30, 1)
     segs = re.findall(r"#EXTINF:([\d.]+)", pl.decode()) if isinstance(pl, bytes) else []
     check("video plays at the right speed", segs and all(1.5 < float(x) < 3 for x in segs[:-1] or segs), pl)
     jpg = api("/live.jpg")
@@ -399,6 +593,18 @@ def main():
     good_ts = until(lambda: (seg := sorted((W/"data/hls").glob("*.ts"))[-2]) and subprocess.run(["ffmpeg", "-v", "error", "-i", str(seg), "-f", "null", "-"], capture_output=True, text=True).stderr == "", 15)
     check("video decodes without errors", good_ts)
     check("video stops when nobody watches", until(lambda: api("/api/live")["state"] == "idle", 75, 2), api("/api/live"))
+    until(lambda: watch() == "live", 60, 1); t0 = time.time()
+    api("/api/live/disconnect", "POST", {"id": "e2e-test"})
+    check("and at once after Disconnect", until(lambda: api("/api/live")["state"] == "idle", 5, 0.2) and isinstance(api("/snapshot.jpg"), bytes), api("/api/live"))
+
+    # ---- the card was emptied: nothing tells the stock program to start its video server any more
+    rtp_camera.off = True; test_conf = (card/"hardware_test.conf").read_bytes()
+    (card/"hardware_test.conf").unlink(); shutil.move(R/"config/hardware_test.conf", W/"hardware_test.conf"); (R/"tmp/ran").write_text("")
+    ok = until(lambda: watch() and "/usr/bin/reboot" in (R/"tmp/ran").read_text(), 60, 1)
+    check("a missing video server is switched on again", ok and "rtsp=1" in (R/"config/hardware_test.conf").read_text() and "starts again" in info()["info"].get("video", ""), info())
+    api("/api/live/disconnect", "POST", {"id": "e2e-test"})
+    power_off(); (R/"tmp/roost-agent.lock").unlink(); (R/"tmp/ran").write_text(""); (card/"hardware_test.conf").write_bytes(test_conf); rtp_camera.off = False
+    power_on(card/"debug.sh"); time.sleep(3); until(lambda: info()["online"], 60)
 
     # ---- restart
     api("/api/camera/restart", "POST", {})
@@ -432,7 +638,7 @@ def main():
     swap(v2)
     api("/api/camera/update", "POST", {})
     i = until(lambda: (d := info())["last_update"] and d, 120)
-    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "2.2" and not i["new_version"], i)
+    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "3.5" and not i["new_version"], i)
     check("and is kept for the next start", all((p/"roost/roost-agent").read_bytes() == v2.read_bytes() for p in (card, R/"config")))
     power_off(); (R/"tmp/roost-agent.lock").unlink()
     (card/"roost/roost-agent").write_bytes(v1.read_bytes())  # an old card is put back in
@@ -440,7 +646,7 @@ def main():
     check("an old card does not undo the update on the camera", (R/"config/roost/roost-agent").read_bytes() == v2.read_bytes())
 
     # ---- buttons and settings
-    stockapp = StockProgram(R/"tmp")
+    stockapp = StockProgram(R)
     st = lambda: api("/api/status")["status"]
     until(lambda: st()["controls"], 60)
     press = lambda c, v=None: api("/api/ha/command", "POST", {"command": c, "value": v})
@@ -462,7 +668,9 @@ def main():
     check("night color and alarm volume count at once", until(lambda: stockapp.settings == {"nightVisionMode": 1, "audioAlarmvol": 40}, 20) and until(lambda: stockapp.ops[n:] == [(0x711, b"")], 15) and until(lambda: not info()["settings_waiting"], 10), (stockapp.settings, stockapp.ops))
     # during live video
     beat = time.time() + 40
-    while time.time() < beat and api("/api/status")["live"] != "live": time.sleep(1)
+    while time.time() < beat and watch() != "live": time.sleep(1)
+    keep = [True]
+    thread_in(world, lambda: [(watch(), time.sleep(4)) for _ in iter(lambda: keep[0], False)])
     n = len(stockapp.ops); t0 = time.time(); press("white_light", True)
     ok = until(lambda: len(stockapp.ops) > n, 15, 0.1); took = time.time() - t0
     check("and works quickly during live video", ok and took < 9 and api("/api/status")["live"] == "live", (took, api("/api/status")["live"]))
@@ -470,12 +678,193 @@ def main():
     n = len(stockapp.ops); t0 = time.time(); press("white_light", False)
     ok = until(lambda: len(stockapp.ops) > n, 15, 0.1); print(f"     (the next press: {time.time() - t0:.1f} s)")
     check("the video keeps running", ok and (time.sleep(5) or api("/api/status")["live"] == "live"))
+
+    # ---- sound and talking
+    req = urllib.request.Request("http://127.0.0.1:8787/live/pieces?id=e2e-test&after=-1", headers={"Authorization": "Bearer a long test password"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        kinds, data = r.headers["X-Live-Codecs"], r.read()
+    (W/"pieces.mp4").write_bytes(data)
+    check("the page's player gets video and sound", kinds.startswith("avc1.") and kinds.endswith(", mp4a.40.2"), kinds)
+    time.sleep(6)
+    seg = W/"seg.ts"; shutil.copy(sorted((W/"data/hls").glob("*.ts"))[-2], seg)
+    streams = json.loads(sh("ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,start_time,duration,sample_rate", "-of", "json", str(seg)))["streams"]
+    v_, a_ = ([x for x in streams if x["codec_type"] == k] for k in ("video", "audio"))
+    check("sound and picture belong together", v_ and a_ and a_[0]["sample_rate"] == "16000" and abs(float(v_[0]["start_time"]) - float(a_[0]["start_time"])) < 0.6 and abs(float(v_[0]["duration"]) - float(a_[0]["duration"])) < 0.6, streams)
+    err = subprocess.run(["ffmpeg", "-v", "error", "-i", str(seg), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+    freq = subprocess.run(["ffmpeg", "-v", "error", "-i", str(seg), "-vn", "-f", "s16le", "-ac", "1", "-ar", "16000", "-"], capture_output=True).stdout
+    pcm = struct.unpack(f"<{len(freq)//2}h", freq); cross = sum(1 for x, y in zip(pcm, pcm[1:]) if x < 0 <= y)
+    check("the sound is what the microphone heard", not err and len(pcm) > 16000 and 680 < cross / (len(pcm) / 16000) < 720, (err, len(pcm), cross))
+
+    def mulaw(x):
+        sign, x = (0x80, -x) if x < 0 else (0, x); x = min(x, 32635) + 132; e = x.bit_length() - 8
+        return ~(sign | e << 4 | x >> (e + 3) & 15) & 0xff
+    import math
+    words = bytes(mulaw(int(9000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(24000))
+    t0 = time.time()
+    for i in range(0, len(words), 2000):
+        r = api("/api/live/talk", "POST", raw=words[i:i + 2000]); time.sleep(max(0, t0 + (i + 2000) / 8000 - time.time()))
+    until(lambda: len(stockapp.played) >= 95000, 8)
+    pcm = struct.unpack(f"<{len(stockapp.played)//2}h", stockapp.played); cross = sum(1 for x, y in zip(pcm, pcm[1:]) if x < 0 <= y)
+    check("speech comes out of the camera's speaker", r.get("ok") and stockapp.talks == [(1, 0x10040, 0x10000, 16, b"/addx_audio_play")] and 47000 <= len(pcm) <= 48000 and 435 < cross / (len(pcm) / 16000) < 445 and 8000 < max(pcm) < 9500, (r, stockapp.talks, len(pcm), cross, max(pcm or [0])))
+    check("and the speaker is let go afterwards", until(lambda: stockapp.talk_ended == 1, 10) and not (R/"dev/shm/addx_audio_play").exists(), stockapp.talk_ended)
+    check("still the same video", api("/api/status")["live"] == "live")
+    check("the battery level comes from the camera", st()["battery"] == 83 and st()["charging"] is False and info()["info"]["millivolts"] == 3987, st())
+    keep[0] = False; time.sleep(4.5); api("/api/live/disconnect", "POST", {"id": "e2e-test"})
     api("/api/settings", "POST", {"pir": {"pirSensitivity": "high", "pirRecordTime": "20s", "pirCooldown": "60s", "pirSensor": True}, "image": {"mirrorFlip": 1}})
     ok = until(lambda: "/usr/bin/reboot" in (R/"tmp/ran").read_text(), 60)
     check("motion settings are stored, then the camera restarts once", ok and stockapp.settings == {"nightVisionMode": 1, "audioAlarmvol": 40, "detectSensitivity": 10, "detectPushRecPeriod": 20000, "coolDownSec": 60, "coolDownEnable": 1, "detectEnable": 1, "mirorFlipStatus": 1}, stockapp.settings)
     power_off(); (R/"tmp/roost-agent.lock").unlink(); (R/"tmp/ran").write_text(""); power_on(card/"debug.sh")
     until(lambda: st()["controls"], 60); time.sleep(12)
     check("and not again after that", not (R/"tmp/ran").read_text() and not info()["settings_waiting"])
+
+    # ---- sleeping, with the Wi-Fi chip there. First away from home, where everything goes through the web address
+    vico = '{"keepAliveInterval":61,"signalServer":"wss://signal.example.invalid:443","address":"203.0.113.5","websocketPath":"/ws","accessToken":"private","port":443}'
+    (R/"config/websocket_info.json.vico").write_text(vico)
+    chip = WifiChip(R, cam)
+    cf.kept = lambda: chip.info and (chip.info["ip"], chip.info["port"])
+    sleeps, wake_type = [], ["1"]
+
+    def stock_sleep():  # dev_app goes to sleep when its switch is on, and everything but the chip goes off
+        while True:
+            time.sleep(0.5)
+            if stockapp.up and not stockapp.awake and not sleeps_off[0]:
+                time.sleep(3)
+                if stockapp.awake: continue
+                try: sleeps.append(json.loads((R/"config/websocket_info.json").read_text()))
+                except FileNotFoundError: sleeps.append(None)  # nothing to connect to
+                sleeps_off[0] = True; power_off()
+    sleeps_off = [False]
+    boot = threading.Lock()
+
+    def wake_up(kind="1"):
+        with boot:
+            if not sleeps_off[0]: return
+            for f in ("roost-agent.lock", "roost-wake.json"): (R/"tmp"/f).unlink(missing_ok=True)
+            (R/"tmp/wakeup_type").write_text(kind + "\n"); stockapp.byte(0x9211ec, 0)
+            time.sleep(2); power_on(card/"debug.sh"); sleeps_off[0] = False
+    chip.on_wake = lambda: threading.Thread(target=wake_up, daemon=True).start()
+    threading.Thread(target=stock_sleep, daemon=True).start()
+
+    chip.only = "wss://"
+    check("away from home the Wi-Fi chip reaches Roost's web address", until(lambda: st()["sleep"]["chip"], 120, 1) and chip.info["server"] == f"wss://{NAME}:443" and (chip.info["ip"], chip.info["port"]) == (CLOUD2, 443), (chip.info, st()["sleep"]))
+    check("it sleeps there too, and Roost can wake it", until(lambda: st()["sleep"]["proven"], 200) and chip.woken >= 1, (st()["sleep"], sleeps, chip.woken))
+    check("then it sleeps for real, away from home", until(lambda: len(sleeps) == 2 and st()["sleep"]["state"] == "asleep", 150), st()["sleep"])
+    t0 = time.time(); ok = until(lambda: watch() == "live", 90, 0.5)
+    check("Connect wakes it there and the video starts", ok, (chip.woken, api("/api/live"), st()["sleep"]))
+    print(f"     (asleep to live video, away: {time.time() - t0:.1f} s, of which 2 s are the pretend start)")
+    api("/api/live/disconnect", "POST", {"id": "e2e-test"})
+
+    # ---- motion while it is awake: Roost records the live video
+    files, clips = clips, lambda: api("/api/clips")["clips"]
+    api("/api/settings", "POST", {"power": {"batterySaver": "never"}, "pir": {"pirRecordTime": "10s"}})
+    until(lambda: "/usr/bin/reboot" in (R/"tmp/ran").read_text(), 60)
+    power_off(); (R/"tmp/roost-agent.lock").unlink(); (R/"tmp/ran").write_text(""); (R/"tmp/wakeup_type").write_text("5\n"); power_on(card/"debug.sh")
+    until(lambda: st()["controls"] and chip.listeners, 60); time.sleep(8)
+    was = {c["file"] for c in clips()}; chip.moved(1); time.sleep(6)
+    check("the button is not motion", not st()["motion"] and not api("/api/status")["recording"])
+    chip.moved()
+    check("the motion sensor's signal reaches Roost", until(lambda: st()["motion"] and api("/api/status")["recording"], 15), st())
+    until(lambda: {c["file"] for c in clips()} - was, 90); new = sorted({c["file"] for c in clips()} - was)
+    (W/"rec.mp4").write_bytes(api("/clips/" + new[0]) if new else b"")
+    rec = json.loads(sh("ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(W/"rec.mp4")))["streams"] if new else []
+    check("and becomes a recording with picture and sound", len(new) == 1 and sorted(x["codec_type"] for x in rec) == ["audio", "video"] and all(9 <= float(x["duration"]) <= 16 for x in rec), (new, rec))
+    top = api("/api/birds/visits?limit=1")["visits"][0]
+    check("which is a visit in the library", top["clip_path"] == "clips/" + new[0] and abs(top["ts"] - time.time()) < 90, top)
+
+    # ---- the SD card, looked at from Roost
+    day = card/"DCIM/20261226"; day.mkdir()
+    name = time.strftime("%Y-%m-%dT%H-%M-%S-06-00", time.gmtime(time.time() - 7200 - 6 * 3600)); at = int(time.time() - 7200)
+    pic = W/"thumb.jpg"; sh("ffmpeg", "-v", "error", "-y", "-i", str(W/"rec.mp4"), "-frames:v", "1", "-vf", "scale=320:-2", str(pic))
+    (day/f"{name}.thumbnail.jpg").write_bytes(pic.read_bytes())
+    (day/f"{name}.mp4").write_bytes(big)
+    was = {c["file"] for c in clips()}
+    check("a recording on the card is uploaded under the time it was made", until(lambda: {c["file"] for c in clips()} - was, 60) and [abs(int(c["file"][:-7]) - at) <= 2 and abs(c["mtime"] - at) <= 2 for c in clips() if c["file"] not in was] == [True], clips()[:3])
+    api("/api/card/refresh", "POST", {}); until(lambda: api("/api/card")["at"], 30); lst = api("/api/card")
+    mine = next((f for f in lst["files"] if name in f["path"]), {})
+    check("Roost lists what is on the card", mine.get("path") == f"20261226/{name}.mp4" and mine["size"] == len(big) and mine.get("thumb") and mine.get("clip") and any(f["path"].startswith("a/") for f in lst["files"]) and lst["total"] and lst["free"], lst)
+    def fetch(p): return until(lambda: api("/api/card/fetch", "POST", {"path": p}).get("ready"), 60, 0.5) and api("/api/card/file?path=" + p)
+    check("shows the small picture", fetch(mine["thumb"]) == pic.read_bytes())
+    check("and gets the whole recording, piece by piece", fetch(mine["path"]) == big)
+    (day/f"{name}.mp4").unlink()
+    check("a file that is gone, or was never there, is refused", api("/api/card/fetch", "POST", {"path": "../../etc/passwd"}).get("http") == 404)
+    clips = files
+
+    # ---- behind Cloudflare the chip cannot get through: it sleeps without a connection and wakes by itself
+    alarms = lambda: [struct.unpack("<BI", b[:5])[1] for w, b in chip.messages if w.endswith("set.alarm")]
+    addresses = lambda: [b[:64].split(b"\0")[0] for w, b in chip.messages if w.endswith("websocket.info")]
+    check("the motion sensor is switched on again now and then", any(w.endswith("set.pir.switch") and b == b"\1" for w, b in chip.messages))
+    with InNet(world): addr("v0:9", "192.168.50.77", "255.255.255.0")
+    with InNet(cam): probe = socket.create_server(("0.0.0.0", 5540))
+    def from_network():
+        with InNet(world):
+            try: socket.create_connection(("192.168.50.20", 5540), 2, ("192.168.50.77", 0)).close(); return True  # not the router
+            except OSError: return False
+    check("the network cannot open the camera's video", info()["info"]["lan_closed"] and not from_network(), info())
+    api("/api/camera/setup", "POST", {"lan_feed": "yes"})
+    check("unless Roost is told to allow it", until(lambda: not info()["info"]["lan_closed"] and from_network(), 30), info())
+    api("/api/camera/setup", "POST", {"lan_feed": "no"})
+    check("and then not again", until(lambda: info()["info"]["lan_closed"] and not from_network() and info()["online"], 30), info())
+    cf.long = True; chip.only = "none"; sleeps.clear(); chip.messages.clear(); n0 = chip.woken
+    api("/api/camera/retry-sleep", "POST", {}); api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
+    check("it sleeps without being given an address", until(lambda: len(sleeps) == 1, 120) and sleeps == [None] and set(addresses()) == {b""} and set(alarms()) == {120} and len(alarms()) > 3, (sleeps, addresses(), alarms(), st()["sleep"]))
+    check("and says so", until(lambda: st()["sleep"]["state"] == "asleep", 30) and st()["sleep"]["alone"] and "every 15 minutes" in st()["sleep"]["why"], st()["sleep"])
+    wake_up("6")
+    check("it came back by itself, so that works", until(lambda: st()["sleep"]["proven"], 40), st()["sleep"])
+    check("then it sleeps for longer", until(lambda: len(sleeps) == 2, 120) and alarms()[-1] == 900 and (R/"config/roost/saver").read_text() == "a", (alarms(), st()["sleep"]))
+    until(lambda: st()["sleep"]["state"] == "asleep", 30)
+    check("Connect waits for it", not until(lambda: watch() == "live", 12, 1) and chip.woken == n0 and st()["sleep"]["state"] == "asleep", st()["sleep"])
+    keep_on = [True]; threading.Thread(target=lambda: [watch() or time.sleep(1) for _ in iter(lambda: keep_on[0], False)], daemon=True).start()
+    wake_up("6")
+    check("and starts when it next looks in", until(lambda: api("/api/status")["live"] == "live", 60), api("/api/live"))
+    keep_on[0] = False; time.sleep(2); api("/api/live/disconnect", "POST", {"id": "e2e-test"})
+    until(lambda: len(sleeps) == 3 and st()["sleep"]["state"] == "asleep", 150); ev = [e["event"] for e in api("/api/events")["events"]].count("pir_wake")
+    wake_up("0")
+    check("motion wakes it", until(lambda: [e["event"] for e in api("/api/events")["events"]].count("pir_wake") == ev + 1, 60), st()["sleep"])
+    api("/api/settings", "POST", {"power": {"batterySaver": "never"}}); time.sleep(8)
+    if os.environ.get("ROOST_TEST_UNTIL") == "alone": return
+    cf.long = False; time.sleep(12); api("/api/camera/retry-sleep", "POST", {}); api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
+
+    # ---- at home again
+    with InNet(world):
+        addr("v0:1", HOME_IP, "255.255.255.0")
+    chip.only = "ws://"
+    until(lambda: info()["via"] == "home", 150, 1)
+    api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
+    ok = until(lambda: st()["sleep"]["chip"] and chip.info["server"].startswith("ws://"), 120, 1)
+    sleeps.clear(); chip.messages.clear(); n0 = chip.woken
+    check("the Wi-Fi chip connects to Roost, whichever way it wants the address", ok and chip.info["server"] == f"ws://{HOME_IP}:8788" and chip.info["port"] == 8788 and len(chip.info["token"]) == 32, (chip.info, st()["sleep"]))
+    check("it sleeps once nobody needs it, with a timer as a backstop", until(lambda: len(sleeps) == 1, 120) and [b for w, b in chip.messages if w.endswith("set.alarm")] == [struct.pack("<BIBB", 1, 600, 0, 3)], (sleeps, chip.messages[-2:], st()["sleep"]))
+    check("the camera's own program finds Roost's address", sleeps and sleeps[0]["address"] == HOME_IP and sleeps[0]["signalServer"] == chip.info["server"], sleeps)
+    check("Roost sees it is asleep, not lost", until(lambda: st()["sleep"]["state"] in ("asleep", "waking"), 20) and st()["online"] and st()["controls"], st()["sleep"])
+    ok = until(lambda: st()["sleep"]["proven"], 60)
+    check("the first time, Roost wakes it to see that this works", ok and chip.woken > n0, (st()["sleep"], chip.woken))
+    check("then it sleeps for real", until(lambda: len(sleeps) == 2, 150) and [b for w, b in chip.messages if w.endswith("set.alarm")][-1] == struct.pack("<BIBB", 1, 21600, 0, 3) and until(lambda: st()["sleep"]["state"] == "asleep", 20), st()["sleep"])
+    n = chip.woken; time.sleep(25); [api("/api/status") for _ in range(5)]
+    check("and is left alone while nobody asks for it", chip.woken == n and st()["sleep"]["state"] == "asleep", (chip.woken, n))
+    check("the VicoHome session is still where it was", (R/"config/websocket_info.json.vico").read_text() == vico)
+    t0 = time.time(); ok = until(lambda: watch() == "live", 60, 0.5)
+    check("Connect wakes it and the video starts", ok and chip.woken > n, (chip.woken, api("/api/live"), st()["sleep"]))
+    print(f"     (asleep to live video: {time.time() - t0:.1f} s, of which 2 s are the pretend start)")
+    check("it stays awake while somebody watches", not until(lambda: watch() and not stockapp.awake, 60, 3))
+    api("/api/live/disconnect", "POST", {"id": "e2e-test"})
+    check("after that it sleeps again", until(lambda: len(sleeps) == 3, 120) and until(lambda: st()["sleep"]["state"] == "asleep", 20), st()["sleep"])
+    srv.kill(); srv.wait(); srv = roost()
+    check("Roost restarts and still knows how to reach it", until(lambda: st()["sleep"]["state"] == "asleep" and st()["online"], 60), st()["sleep"])
+    n = len(stockapp.ops); press("audible_alarm")
+    check("a button wakes it too", until(lambda: stockapp.ops[n:] == [(0x712, b"")], 60), (stockapp.ops[n:], st()["sleep"]))
+    until(lambda: len(sleeps) == 4 and st()["sleep"]["state"] == "asleep", 150)
+    was = len(clips()); ev = [e["event"] for e in api("/api/events")["events"]].count("pir_wake")
+    (card/"DCIM/a/bird.mp4").write_bytes(bird); wake_up("0")
+    check("motion wakes it and the recording arrives before it sleeps again", until(lambda: len(clips()) == was + 1, 60) and len(sleeps) == 4 and [e["event"] for e in api("/api/events")["events"]].count("pir_wake") == ev + 1)
+    api("/api/settings", "POST", {"power": {"batterySaver": "never"}})
+    check("the chip never took the camera's own connection to Roost", cf.cut == 0, cf.cut)
+    check("the battery saver can be switched off", not until(lambda: len(sleeps) > 4, 75) and stockapp.awake and not (R/"config/websocket_info.json").is_symlink(), st()["sleep"])
+    chip.deaf = True; (W/"data/camera.json").write_text(json.dumps({k: v for k, v in json.loads((W/"data/camera.json").read_text()).items() if k != "wake"}))
+    srv.kill(); srv.wait(); srv = roost(); api("/api/settings", "POST", {"power": {"batterySaver": "always"}})
+    ok = until(lambda: len(sleeps) == 5, 200)
+    check("a chip that never wakes the camera is noticed", ok and until(lambda: st()["sleep"]["failed"], 150), st()["sleep"])
+    wake_up("5"); until(lambda: st()["sleep"]["state"] == "awake", 60)
+    check("and the camera stays awake from then on", not until(lambda: len(sleeps) > 5, 80) and "stays awake" in st()["sleep"]["why"], st()["sleep"])
     stockapp.up = False
 
     # ---- firmware: build it in Roost, send it, "flash" it and start from it

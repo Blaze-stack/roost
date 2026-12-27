@@ -181,7 +181,7 @@ class TestUpdates(OtaBase):
     def test_old_key(self):
         self.built(key="an old one")
         self.poll()
-        self.assertIn("older camera key", self.deploy(self.fw)[1]["error"])
+        self.assertIn("another camera or with an older key", self.deploy(self.fw)[1]["error"])
         self.assertTrue(self.admin("/api/ota/firmware")[1]["firmware"][0]["old_key"])
 
     def test_roost_restarts_during_an_update(self):

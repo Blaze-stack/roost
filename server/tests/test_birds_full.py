@@ -6,6 +6,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -31,6 +32,9 @@ def decode(resp):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        without = mock.patch("bird_look.available", return_value=False)  # as if NumPy were missing
+        without.start()
+        self.addCleanup(without.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.data = Path(self.tmp.name)
         self.db = VisitDB(self.data / "roost.sqlite3", TZ)
