@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_camera import Base  # noqa: E402 (also finds the server's modules)
 from test_wake import Chip, until  # noqa: E402
+from camera import CameraLink  # noqa: E402
 from card import recorded_at  # noqa: E402
 from recorder import Recorder  # noqa: E402
 
@@ -166,8 +167,32 @@ class TestMotion(CamerasBase):
             unit.moved = 0
             self.poll(started=True, wake=0, card=True)
             self.assertEqual(len(self.recorded), expected)
+        unit.moved = 0
         self.poll(started=True, wake=0, card=False)
         self.assertEqual(len(self.recorded), 2)  # and always without a card
+
+    def test_it_rests_after_a_recording(self):
+        self.admin("/api/settings", {"pir": {"pirCooldown": "300s"}})
+        link, unit = self.state.unit.link, self.state.unit
+        wanted = link.saved["wanted"]
+        self.assertEqual((wanted["coolDownSec"], wanted["sdRecordCooldownSec"], wanted["sdRecordCooldownEnable"]), (300, 300, 1))
+        self.assertEqual(link.rests_until(), 0.0)
+        self.poll(started=True, wake=0, card=False)
+        self.assertEqual(len(self.recorded), 1)
+        first = unit.moved
+        self.assertEqual(link.rests_until(), first + 300)
+        self.poll(started=True, wake=0, card=False)  # woken all the same: nothing is recorded, and it may sleep at once
+        self.assertEqual((len(self.recorded), unit.moved), (1, first))
+        self.assertGreater(time.time() - link.busy, 40)
+        unit.moved -= 301
+        self.poll(started=True, wake=0, card=False)
+        self.assertEqual(len(self.recorded), 2)
+
+    def test_a_rest_from_before_counts_for_the_card_as_well(self):
+        link = self.state.unit.link
+        link.saved = {**link.saved, "wanted": {"coolDownSec": 180, "coolDownEnable": 1}}
+        link._save()
+        self.assertEqual(CameraLink(self.state.unit.data).saved["wanted"]["sdRecordCooldownSec"], 180)
 
     def test_roost_records_when_the_camera_does_not(self):
         self.poll(started=True, wake=0, card=True)

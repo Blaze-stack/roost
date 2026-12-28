@@ -30,9 +30,43 @@ timelapse has one picture a day from the hour you choose, taken from what the ca
 
 ## Garden
 
-Refills, cleanings and notes, and which birds came while which seed was out. For the weather, choose a town. Roost asks
-[Open-Meteo](https://open-meteo.com/) (weather data CC BY 4.0) once an hour and sends it the position rounded to about a
-kilometer. It compares only whole hours at a time of day when birds come at all.
+**Seed.** Every camera has its own feeder. Note each refill with the kind of seed and how much was left, or press "It ran
+empty". Kinds of feed are a list of your own: add mixes, remove what you never use.
+
+Roost counts the birds from one refill to the next. If 40 birds ate half a fill, a full one feeds about 80. It averages
+the last six fills with the same seed, or with any seed while that one is new. From then on it shows what is left and how
+many days that is at the pace of the last three days. You can also enter the number yourself. It counts only birds
+the camera has seen, so it is an estimate: rain, spilled seed and squirrels are not in it. A refill for which you choose
+"I don't know" is not used.
+
+It can only count the birds it gets to see. With a longer rest after each recording those are fewer, so after changing
+that setting, the number needs a refill or two to be right again.
+
+You get an alert when a feeder is down to the level you choose (20% at first), once per fill, between 7 AM and 9 PM.
+There is a second sign that needs no numbers: when far fewer birds come than usual since the last refill.
+
+**Weather.** Choose a town. Roost asks [Open-Meteo](https://open-meteo.com/) (weather data CC BY 4.0) once an hour and
+sends it the position rounded to about a kilometer. It compares only whole hours at a time of day when birds come at all.
+
+## Rest after a recording
+
+Camera Settings > Power Settings. While birds keep coming, each of them wakes the camera again as soon as it sleeps, and
+the battery pays for some 20 seconds every time. With a rest, its Wi-Fi chip ignores the motion sensor until the time is
+over. The camera itself stays off and nothing has to start in between. Connect and the button wake it as always. The
+battery planner makes the rest longer while the battery is low.
+
+## Sleep hours
+
+Camera Settings > Power Settings. In these hours the camera's motion sensor is off and nothing wakes it: use fixed times, or
+from dusk to dawn, which is 20 minutes after sunset until 20 minutes before sunrise in the town chosen under Garden. It
+looks in every three hours for a few seconds, in case you changed something. With "Connect may still wake it", its Wi-Fi
+chip stays connected. If Roost cannot be reached in the morning, the camera switches its motion sensor on by itself.
+
+## Status light
+
+Camera Settings > Indicator Light Settings. VicoHome's program has a switch for it that only its cloud could set. Roost
+does the same in the camera's memory after every start, so nothing is written to its flash. For a second at the start the
+light may still be on.
 
 ## Squirrel alarm
 

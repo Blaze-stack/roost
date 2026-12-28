@@ -69,6 +69,7 @@ GZIP_TYPES = ("application/json", "application/javascript", "image/svg+xml")
 GZIP_MIN_BYTES = 1024
 
 # Uploaded media is written once under a unique name and never edited.
+DISK_LOW = 2_000_000_000  # bytes
 CACHE_MEDIA = "private, max-age=2592000, immutable"
 CACHE_ASSET = "public, max-age=31536000, immutable"
 CACHE_REVALIDATE = "no-cache"
@@ -354,6 +355,7 @@ class State:
         self.here = threading.local()  # which camera the request in this thread is about
         self.units = Units(self)
         self.recordings_lock = threading.Lock()
+        self.disk_told = False
         self.small_lock = threading.BoundedSemaphore(2)
         self.classify_lock = threading.Lock()
         self.ota = ota.OtaHub(self)
@@ -405,6 +407,10 @@ class State:
         unit = next((u for u in self.units.all.values() if u.key == key), None)
         return self.units.name(unit) if unit else "the feeder"
 
+    @staticmethod
+    def write(path: Path, data: dict) -> None:
+        write_json(path, data)
+
     def camera_there(self, now: float) -> bool:
         """Whether a camera has been in touch the whole day, so that no visits means no birds."""
         return any(u.link.paired() and (u.link.online() or u.link.asleep()) for u in list(self.units.all.values())) and not self.gone
@@ -432,7 +438,7 @@ class State:
                 except Exception as exc:
                     print(f"roost: {name} failed: {exc!r}", flush=True)
         threading.Thread(target=self.shrink_all, daemon=True, name="roost-small").start()
-        for job in (("watching the cameras", 60, self.watch_cameras), ("the evening's recap", 300, self.movies.tick), ("the weather", 600, self.garden.tick), ("learning from confirmed visits", 120, self.learn), ("checking for an update", 900, self.updates.tick)):
+        for job in (("watching the cameras", 60, self.watch_cameras), ("the evening's recap", 300, self.movies.tick), ("the weather", 600, self.garden.tick), ("watching the disk", 600, self.watch_disk), ("learning from confirmed visits", 120, self.learn), ("checking for an update", 900, self.updates.tick)):
             threading.Thread(target=loop, args=job, daemon=True, name="roost-watch").start()
         proven = threading.Timer(STAYED_UP, self.updates.started)
         proven.daemon = True
@@ -608,12 +614,19 @@ class State:
     def motion(self, unit: Unit, woke: bool, report: dict) -> None:
         """The camera's motion sensor saw something."""
         now = time.time()
+        if not woke and unit.link.night_ends(now) and "dark" in unit.link.info:
+            return  # it is about to sleep through
         if not woke and (not unit.settings["pir"].get("pirSensor", True) or now - unit.moved < self.power.pause(unit)):
             return
-        unit.moved = now
+        # Its Wi-Fi chip should not have woken it so soon after a recording. If it did all the same: back to sleep.
+        early = woke and unit.moved and now - unit.moved < self.power.pause(unit) - 10
+        unit.moved = unit.moved if early else now
         self.record_event({"event": "pir_wake" if woke else "motion", "source": "camera"})
         if unit.main:
             self.unsub.forward({"event": "pir_wake" if woke else "motion", "source": "camera"})
+        if early:
+            unit.link.recorded()
+            return
         self.note_visit(source="event", camera=unit.key)
         # Woken by motion, the camera records to its card by itself, which starts sooner. Asking for live video at
         # the same time has made it start over, so Roost only records when it was awake already, or without a card,
@@ -766,6 +779,16 @@ class State:
             return to
         except (OSError, subprocess.SubprocessError):
             return big
+
+    def watch_disk(self) -> None:
+        """Say once when there is little space left, and again only after there was plenty."""
+        free = shutil.disk_usage(self.data).free
+        if free > 2 * DISK_LOW:
+            self.disk_told = False
+        elif free < DISK_LOW and not self.disk_told:
+            self.disk_told = True
+            self.record_event({"event": "disk_low", "free_mb": free >> 20, "alert": "battery"})
+            self.alerts.send("disk", {"message": f"Only {free / 1e9:.1f} GB are left where Roost keeps its recordings. When it is full, new visits are lost.", "free_mb": free >> 20})
 
     def shrink_all(self) -> None:
         """Make the small copies that are missing, the latest first, without getting in anybody's way."""
@@ -2555,6 +2578,7 @@ class Handler(BaseHTTPRequestHandler):
                 status["sleep"] = link["sleep"]
                 if link["info"].get("can_sleep") is not None:
                     status["dormancy"] = link["sleep"]["state"] in ("asleep", "waking")
+                status["seed"] = STATE.garden.glance.get(STATE.unit.key)
                 status["last_seen"] = updated
                 status["light"], status["controls"] = STATE.camera.light(), STATE.camera.controls()
                 status["control_error"] = STATE.camera.last_control

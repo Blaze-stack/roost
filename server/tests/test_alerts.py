@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
@@ -161,6 +162,18 @@ class TestServer(Base):
         self.state.watch_cameras()
         self.state.alerts.jobs.join()
         self.assertEqual([json.loads(b)["title"] for _, b in there.got], ["Hello from Roost", "Bird Feeder is gone", "Bird Feeder is back"])
+
+
+class TestDisk(Base):
+    def test_a_full_disk_is_told_once(self):
+        from types import SimpleNamespace
+        sent = []
+        self.state.alerts.send = lambda event, about, *a, **k: sent.append(event)
+        with mock.patch("server.shutil.disk_usage", side_effect=[SimpleNamespace(free=int(gb * 1e9)) for gb in (9, 1.5, 1.4, 3, 1.5, 9, 1)]):
+            for _ in range(7):
+                self.state.watch_disk()
+        self.assertEqual(sent, ["disk", "disk"])
+        self.assertEqual([e["free_mb"] for e in self.state.events if e["event"] == "disk_low"], [1430, 953])
 
 
 if __name__ == "__main__":

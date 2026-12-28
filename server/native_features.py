@@ -234,7 +234,7 @@ ENUMS = {
     ("pir", "pirRecordTime"): ["10s", "15s", "20s", "60s", "120s", "180s"],
     ("pir", "sdCardPirRecordTime"): ["10s", "15s", "20s", "60s", "120s", "180s"],
     ("pir", "pirCooldown"): ["10s", "30s", "60s", "180s", "300s", "600s", "1200s", "1800s"],
-    ("pir", "sdCardCooldownSeconds"): ["10s", "30s", "60s", "180s", "300s", "600s", "1200s", "1800s"],
+    ("pir", "sdCardCooldownSeconds"): ["10s", "30s", "60s", "180s", "300s", "600s", "1200s", "1800s"],  # no longer used: pirCooldown counts for both
     ("pir", "pirRecordingImageQuality"): ["auto", "low", "medium", "high"],
     ("sd", "sdCardVideoMode"): ["eventual"],
     ("image", "nightVisionMode"): [0, 1, "0", "1"],

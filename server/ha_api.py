@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-SERVER_VERSION = "0.3.3"
+SERVER_VERSION = "0.5.1"
 
 # Camera is considered online when it reported within this many seconds.
 ONLINE_WINDOW_SECONDS = 15 * 60

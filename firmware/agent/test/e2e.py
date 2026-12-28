@@ -233,6 +233,9 @@ def api(path, method="GET", data=None, raw=None):
         return {"http": e.code, **json.loads(e.read())}
 
 
+VERSION = re.search(r'define VERSION "(.+?)"', (Path(__file__).resolve().parents[1]/"roost_agent.c").read_text())[1]
+
+
 class StockProgram:
     """The stock dev_app as the agent sees it: two local sockets, three bytes of its memory, the shared
     memory with the sound, and the ring it plays speech from. All of it behaves as its machine code does."""
@@ -468,7 +471,7 @@ def main():
     runner = W/"mipsrun"
     sh("gcc", "-O2", "-w", "-o", str(runner), str(HERE/"mipsrun.c"))
     v1 = build_agent(W/"agent-1", [good, rsa])
-    v2 = build_agent(W/"agent-2", [good, rsa], ('VERSION "3.7"', 'VERSION "3.8"'))
+    v2 = build_agent(W/"agent-2", [good, rsa], (f'VERSION "{VERSION}"', 'VERSION "9.9"'))
     dead = build_agent(W/"agent-dead", [good, rsa], ('"/api/camera/poll"', '"/api/camera/pole"'))
     h264 = W/"cam.h264"
     sh("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=15", "-t", "8", "-c:v", "libx264", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", "-b:v", "900k", "-f", "h264", str(h264))
@@ -548,7 +551,7 @@ def main():
     # ---- at home
     power_on(card/"debug.sh")
     i = until(lambda: (d := info())["online"] and d, 40) or info()
-    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == "3.7", (i, clog and (W/"camera.log").read_text()[-600:]))
+    check("connects at home", i["online"] and i["via"] == "home" and i["info"].get("agent") == VERSION, (i, clog and (W/"camera.log").read_text()[-600:]))
     with InNet(cam):
         check("internet is blocked", reach(OTHER, 443) != "reachable" and i["info"].get("internet_blocked"))
     ev = [e["event"] for e in api("/api/events")["events"]]
@@ -652,7 +655,7 @@ def main():
     swap(v2)
     api("/api/camera/update", "POST", {})
     i = until(lambda: (d := info())["last_update"] and d, 120)
-    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "3.8" and not i["new_version"], i)
+    check("a good update installs", i and i["last_update"]["result"] == "finished" and i["info"]["agent"] == "9.9" and not i["new_version"], i)
     check("and is kept for the next start", all((p/"roost/roost-agent").read_bytes() == v2.read_bytes() for p in (card, R/"config")))
     power_off(); (R/"tmp/roost-agent.lock").unlink()
     (card/"roost/roost-agent").write_bytes(v1.read_bytes())  # an old card is put back in
@@ -726,7 +729,7 @@ def main():
     keep[0] = False; time.sleep(4.5); api("/api/live/disconnect", "POST", {"id": "e2e-test"})
     api("/api/settings", "POST", {"pir": {"pirSensitivity": "high", "pirRecordTime": "20s", "pirCooldown": "60s", "pirSensor": True}, "image": {"mirrorFlip": 1}})
     ok = until(lambda: "/usr/bin/reboot" in (R/"tmp/ran").read_text(), 60)
-    check("motion settings are stored, then the camera restarts once", ok and stockapp.settings == {"nightVisionMode": 1, "audioAlarmvol": 40, "detectSensitivity": 10, "detectPushRecPeriod": 20000, "coolDownSec": 60, "coolDownEnable": 1, "detectEnable": 1, "mirorFlipStatus": 1}, stockapp.settings)
+    check("motion settings are stored, then the camera restarts once", ok and stockapp.settings == {"nightVisionMode": 1, "audioAlarmvol": 40, "detectSensitivity": 10, "detectPushRecPeriod": 20000, "coolDownSec": 60, "coolDownEnable": 1, "sdRecordCooldownSec": 60, "sdRecordCooldownEnable": 1, "detectEnable": 1, "mirorFlipStatus": 1}, stockapp.settings)
     power_off(); (R/"tmp/roost-agent.lock").unlink(); (R/"tmp/ran").write_text(""); power_on(card/"debug.sh")
     until(lambda: st()["controls"], 60); time.sleep(12)
     check("and not again after that", not (R/"tmp/ran").read_text() and not info()["settings_waiting"])
@@ -847,6 +850,34 @@ def main():
     wake_up("0")
     check("motion wakes it", until(lambda: [e["event"] for e in api("/api/events")["events"]].count("pir_wake") == ev + 1, 60), st()["sleep"])
     api("/api/settings", "POST", {"power": {"batterySaver": "never"}}); time.sleep(8)
+
+    # ---- the status light, which the stock program keeps in memory
+    lit, why = lambda: stockapp.byte(0x9217ee), lambda: stockapp.byte(0x9116b0) & 4
+    stockapp.byte(0x9217ee, 1); stockapp.byte(0x9217ed, 0); time.sleep(3)
+    check("the status light is left alone", lit() == 1 and not why())
+    api("/api/camera/setup", "POST", {"lamp": "off"})
+    check("the status light goes dark", until(lambda: lit() == 0 and why() and stockapp.byte(0x9217ed) == 1, 30))
+    stockapp.byte(0x9217ee, 1)
+    check("also when the camera program lights it again", until(lambda: lit() == 0, 10))
+    api("/api/camera/setup", "POST", {"lamp": "on"})
+    check("and can be lit again", until(lambda: lit() == 1 and not why(), 30))
+
+    # ---- hours in which nothing wakes it
+    until(lambda: not sleeps_off[0], 60); n = len(sleeps); chip.messages.clear()
+    sensor = lambda: [b for w, b in chip.messages if w.endswith("set.pir.switch")]
+    clock = lambda add: time.strftime("%H:%M", time.gmtime(time.time() + add))
+    api("/api/camera/setup", "POST", {"night": {"on": True, "mode": "times", "from": clock(-120), "to": clock(420)}})
+    check("it sleeps through the hours that were set", until(lambda: len(sleeps) == n + 1, 120) and sleeps[-1] is None, (sleeps, st()["sleep"]))
+    check("with its motion sensor off", sensor() and sensor()[-1] == b"\0" and (R/"config/roost/dark").exists() and 60 <= alarms()[-1] <= 420, (sensor(), alarms()))
+    check("Roost knows", until(lambda: st()["sleep"]["state"] == "asleep", 30) and "sleeps through" in st()["sleep"]["why"], st()["sleep"])
+    chip.messages.clear(); wake_up("6")
+    check("it looks in and sleeps on", until(lambda: len(sleeps) == n + 2, 90) and sensor()[-1] == b"\0", (sleeps, sensor()))
+    api("/api/camera/setup", "POST", {"night": {"on": False}}); chip.messages.clear(); wake_up("6")
+    check("in the morning the motion sensor is on again", until(lambda: b"\1" in sensor() and not (R/"config/roost/dark").exists(), 40) and sensor()[-1] == b"\1", sensor())
+    srv.kill(); srv.wait(); (R/"config/roost/dark").write_text("1"); chip.messages.clear()
+    power_off(); (R/"tmp/roost-agent.lock").unlink(missing_ok=True); power_on(card/"debug.sh")
+    check("even when Roost is not there to say so", until(lambda: b"\1" in sensor() and not (R/"config/roost/dark").exists(), 60), sensor())
+    srv = roost(); until(lambda: info()["online"], 60)
 
     # ---- a direct address, for a camera on another router: the chip gets through again
     DIRECT = "192.168.50.78"

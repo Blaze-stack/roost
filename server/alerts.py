@@ -31,6 +31,7 @@ EVENTS = {
     "motion": "Motion",
     "battery": "Low battery",
     "camera": "The camera is gone, or back",
+    "disk": "The server's disk is almost full",
     "squirrel": "A squirrel or another animal",
     "feeder": "The feeder may be empty",
     "recap": "The daily recap is ready",
@@ -38,13 +39,13 @@ EVENTS = {
 }
 FORMATS = {"json": "JSON", "discord": "Discord", "slack": "Slack", "ntfy": "ntfy"}
 PICK = {"all": "Every bird", "daily": "The first of each kind each day", "rare": "Only rare ones", "new": "Only new kinds", "chosen": "Only these"}
-URGENT = {"battery", "camera"}  # not held back by quiet hours
+URGENT = {"battery", "camera", "disk"}  # not held back by quiet hours
 RARE = 5  # a kind that has been here on fewer visits than this in the last 30 days is rare
 CERTAIN = 0.7  # a kind that has never been here has to be this clear to be announced as new
 MAX_HOOKS = 10
 TRIES = (0, 5, 60)  # seconds to wait before each try
 MAX_PICTURE = 6 * 1024 * 1024
-TITLES = {"motion": "Motion at the feeder", "battery": "Low battery", "recap": "Your daily recap is ready", "update": "A new version of Roost", "squirrel": "Squirrel!", "feeder": "Is the feeder empty?"}
+TITLES = {"motion": "Motion at the feeder", "disk": "The disk is almost full", "battery": "Low battery", "recap": "Your daily recap is ready", "update": "A new version of Roost", "squirrel": "Squirrel!", "feeder": "Is the feeder empty?"}
 
 
 def _hhmm(value, name: str) -> str:

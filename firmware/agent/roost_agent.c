@@ -25,7 +25,7 @@
 #include <mbedtls/ssl.h>
 #include "certs.h"
 
-#define VERSION "3.7"
+#define VERSION "3.8"
 #define CARD "/tmp/sdcard"
 #define DCIM CARD "/DCIM"
 #define SEEN_FILE CARD "/roost/uploaded.txt"
@@ -754,6 +754,9 @@ static int store_settings(const char *list) {
 #define APP_BATTERY 0x96b79c   /* u8 percent, u8 flags: bits 4-5 are 0 while power comes in */
 #define APP_VOLTAGE 0x96b79f   /* u16 millivolts. The percentage is worked out from it slowly, and starts over with the camera */
 #define APP_STANDBY 0x9211ec   /* u8: 1 = go to sleep when idle. longlive=1 starts it as 0 */
+#define APP_LAMP 0x9217ed      /* u8 changed, u8 lit or not: the status light, as the stock program's light manager keeps it */
+#define APP_LAMP_WHY 0x9116b0  /* u32: a bit for every reason to keep it dark. Bit 2 is VicoHome's own switch for it */
+#define APP_LAMP_SET 0x910d88  /* u32: that switch as it was read from flash, or -1 */
 static int g_app = -1; static long app_at; /* /proc/<pid>/mem */
 
 static int app_get(u32 at, void *b, int n) {
@@ -776,7 +779,8 @@ static void app_open(void) {
             put(&s, "/stat");
             if (slurp(p, w, sizeof w) <= 0 || !strstr(w, "(dev_app)")) continue;
             s.n = k; put(&s, "/mem");
-            g_app = (int)sys_open(p, O_RDONLY, 0);
+            g_app = (int)sys_open(p, O_RDWR, 0); /* it is only written to for the status light */
+            if (g_app < 0) g_app = (int)sys_open(p, O_RDONLY, 0);
             if (app_get(0x75692c, &a, 4) || app_get(0x477fb0, &b, 4) || a != 0x906211ec || b != 0x9043b79c) {
                 if (g_app >= 0) sys_close(g_app);
                 g_app = -1;
@@ -788,6 +792,25 @@ static int app_byte(u32 at) {
     u8 v;
     if (app_get(at, &v, 1)) { app_open(); if (app_get(at, &v, 1)) return -1; }
     return v;
+}
+
+static int app_put(u32 at, const void *b, int n) {
+    if (g_app < 0 || sys_lseek(g_app, (long)at, SEEK_SET) < 0) return -1;
+    return sys_write(g_app, b, n) == n ? 0 : -1;
+}
+/* The status light. The stock program has a switch for it that only VicoHome could set, and keeps it in raw flash.
+ * This does what the switch does, in memory, after every start: nothing is written to flash. */
+static int g_lamp = -1; /* what Roost wants: 1 lit, 0 dark, -1 has not said */
+static void lamp_tend(void) {
+    static int dark; int lit = app_byte(APP_LAMP + 1); u32 why, set; u8 say[2] = {1, 0};
+    if (g_lamp < 0 || lit < 0 || lit > 1 || app_get(APP_LAMP_WHY, &why, 4) || (why & ~0xffu)) return;
+    if (!g_lamp && (lit || !(why & 4))) {
+        why |= 4; set = 0; dark = 1;
+        app_put(APP_LAMP_WHY, &why, 4); app_put(APP_LAMP_SET, &set, 4); app_put(APP_LAMP, say, 2);
+    } else if (g_lamp && dark) {
+        why &= ~4u; set = 1; dark = 0; say[1] = 1;
+        app_put(APP_LAMP_WHY, &why, 4); app_put(APP_LAMP_SET, &set, 4); if (!why) app_put(APP_LAMP, say, 2);
+    }
 }
 
 /* ---- sleep --------------------------------------------------------------------------------
@@ -1029,8 +1052,19 @@ static int set_alarm(int seconds) {
 /* On its way down the stock program misses the chip's connection and sets the timer itself: to 15 seconds,
  * and twice as long each time it wakes up for nothing. So keep saying ours until the power goes. */
 static void hold_alarm(void) { for (int i = 0; i < 4; i++) if (set_alarm(g_alarm)) { nap(1); return; } }
+
+/* The hours in which nothing should wake the camera: its motion sensor is off while it sleeps. The file is there
+ * from then until the sensor is on again, so that no start leaves it off by mistake. */
+#define DARK_FILE "/config/roost/dark"
+static int g_dark = -1; /* 1: these are such hours, 0: they are not, -1: Roost has not said */
+static int sensor(u8 on) { return chip_send("signal.addx.mcu.set.pir.switch", &on, 1); }
+static void dark_tend(long since) { /* since: seconds since the start */
+    if (g_down || g_dark == 1 || (g_dark < 0 && since < 25) || !exists(DARK_FILE) || !chip_there()) return;
+    if (!sensor(1)) sys_unlink(DARK_FILE);
+}
 static void let_sleep(int seconds) {
     if (g_down || (g_alone ? chip_alone() : !exists(WAKE_REAL))) return;
+    if (g_dark == 1) { sys_mkdir("/config/roost", 0755); if (spit(DARK_FILE, "1", 1) < 0 || sensor(0)) return; }
     if (set_alarm(g_alarm = seconds)) return;
     sys_sync();
     if (standby(1) == 0) g_down = g_now = 1; /* tell Roost before it happens */
@@ -1176,6 +1210,8 @@ static void order(void) { /* act on a signed answer to a poll or to live video *
     if (field("home", v, sizeof v)) learn_home(v);
     if (field("probe", v, sizeof v)) probe(); else g_probe[0] = 0;
     g_pir = field("pir", v, sizeof v) ? v[0] == '1' : -1;
+    g_dark = field("dark", v, sizeof v) ? v[0] == '1' : 0;
+    g_lamp = field("lamp", v, sizeof v) ? v[0] == '1' : -1;
     if (field("saver", v, sizeof v)) { /* 0, or 1 + the way of writing the address that works, or a: sleep without a connection */
         char old[8]; if (slurp(SAVER_FILE, old, sizeof old) <= 0) old[0] = '0';
         if (v[0] == '0' && old[0] != '0') { sys_unlink(SAVER_FILE); wake_forget(); }
@@ -1238,6 +1274,7 @@ static int poll_roost(void) {
     put(&b, ",\"card\":"); put(&b, exists(CARD "/roost") ? "true" : "false");
     if (g_ip) { put(&b, ",\"ip\":\""); putip(&b, g_ip); put(&b, "\""); }
     put(&b, ",\"controls\":"); put(&b, C.block ? "true" : "false"); put(&b, ",\"light\":"); put(&b, g_light ? "true" : "false");
+    put(&b, ",\"dark\":"); put(&b, g_dark == 1 ? "true" : "false"); put(&b, ",\"lamp\":"); put(&b, app_byte(APP_LAMP + 1) == 1 ? "true" : "false");
     if (g_rssi) { put(&b, ",\"rssi\":"); puti(&b, g_rssi); }
     if (g_probe[0]) { put(&b, ",\"probe\":\""); put(&b, g_probe); put(&b, "\""); }
     if (g_done[0]) { put(&b, ",\"done\":\""); put(&b, g_done); put(&b, "\""); }
@@ -1732,7 +1769,8 @@ static int main_(int argc, char **argv) {
         if (t >= reread) { load_conf(argc, argv); reread = t + 10; }
         guard(); ipc_tend(); trail();
         { int m = g_moves; chip_events(); if (g_moves != m) g_now = 1; }
-        if (!g_trial && g_http == 200 && !g_down) motion_on();
+        if (!g_trial && g_http == 200 && !g_down && g_dark != 1) motion_on();
+        if (!g_trial) { dark_tend(t - born); lamp_tend(); }
         if (!g_trial) firmware_state();
         if (C.haskey && (t >= beat || (g_now && g_http == 200))) {
             int was = g_http, e = reach_roost();
@@ -1759,6 +1797,7 @@ static int main_(int argc, char **argv) {
             if (g_alone || g_chip >= 0 || chip_link(w[0] - '1') == 0) let_sleep(LOST_ALARM);
         }
         if (Rn > 16384) { Rn = 0; give_back(R, sizeof R); }
+        if (g_down && g_dark == 1) sensor(0); /* the stock program may switch it on again on its way down */
         if (g_down && g_alone && g_alarm && !g_now) hold_alarm(); else nap(1);
     }
 }

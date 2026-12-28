@@ -848,9 +848,9 @@
     const body = events.length ? events.map((e) => {
       const kind = e.event || e.type || e.kind || "event";
       const t = e.ts || e.time || e.timestamp || e.received;
-      const detail = e.file || (e.species ? [e.species].concat(e.also || []).join(" + ") : "") || (e.battery != null ? "Battery " + e.battery + "%" : "") + (e.did ? " · turned on the " + e.did : "");
+      const detail = e.file || (e.species ? [e.species].concat(e.also || []).join(" + ") : "") || (e.battery != null ? "Battery " + e.battery + "%" : "") + (e.left != null ? (e.seed || "Seed") + ", about " + e.left + "% left" : "") + (e.did ? " · turned on the " + e.did : "") + (e.free_mb != null ? (e.free_mb / 1000).toFixed(1) + " GB left" : "");
       const ico = /pir|motion|bird|visit/.test(kind) ? "motion" : /clip/.test(kind) ? "videoSet" : /snapshot/.test(kind) ? "camera" : /batt|charg|solar/.test(kind) ? "battery" : "bell";
-      return '<div class="event-item"><div class="event-ico">' + icon(ico) + '</div><div><strong>' + esc(kind === "bird_seen" ? "Bird at the feeder" : kind === "animal_seen" ? "Not a bird" : kind === "feeder_quiet" ? "Is the feeder empty?" : titleCase(kind)) + "</strong><span>" + esc(fmtTime(t)) + (detail ? " · " + esc(detail) : "") + "</span></div></div>";
+      return '<div class="event-item"><div class="event-ico">' + icon(ico) + '</div><div><strong>' + esc(kind === "bird_seen" ? "Bird at the feeder" : kind === "animal_seen" ? "Not a bird" : kind === "feeder_quiet" ? "Is the feeder empty?" : kind === "feeder_low" ? "Time to refill the feeder" : kind === "disk_low" ? "The server's disk is almost full" : titleCase(kind)) + "</strong><span>" + esc(fmtTime(t)) + (detail ? " · " + esc(detail) : "") + "</span></div></div>";
     }).join("") : '<div class="empty">' + icon("bell") + "<strong>No alerts yet</strong><span>Motion, snapshot, and clip events from the camera will appear here.</span></div>";
     openSheet({ title: "Notifications", drawer: true, body });
     store.set("alertsSeen", Date.now());
@@ -1156,6 +1156,7 @@
       ["Status", S.status && S.status.recording ? "Recording" : asleepNow() ? "Asleep, saving battery" : cameraState() === "online" ? "Online" : titleCase(cameraState())],
       ["Battery", batteryText() + (voltageText() ? " · " + voltageText() : "") + (isCharging() ? " · charging" : "")],
       ...(solarText() ? [["Solar panel", solarText()]] : []),
+      ...(st.seed ? [["Feeder", (st.seed.seed || "Refilled") + (st.seed.left != null ? " · " + (st.seed.left ? "about " + st.seed.left + "% left" : "empty") : "")]] : []),
       ["Wi-Fi", wifiLabel() + (st.rssi != null ? " (" + st.rssi + ")" : "")],
       ["SD card", sd.used != null && sd.total != null ? sd.used.toFixed(1) + " / " + sd.total.toFixed(1) + " GB" : sd.free != null ? sd.free.toFixed(1) + " GB free" : "—"],
       ["Last update", st.updated ? fmtTime(st.updated) : "—"],
@@ -1448,6 +1449,7 @@
   function sleepNote() {
     const s = sleepState();
     if (s.alone && s.why) return s.why;
+    if (s.state === "asleep" && s.rests_until) return "It rests after the last recording until " + new Date(s.rests_until * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + ". Connect or a button wakes it before";
     if (s.state === "asleep") return "It is asleep. Motion, a button or Connect wakes it";
     if (s.state === "waking") return "It is waking up";
     if (s.state === "falling_asleep") return "It is going to sleep";
@@ -2162,6 +2164,19 @@
     $$("[data-animal]", box).forEach((b) => b.addEventListener("click", () => save({ which: d.which.includes(b.dataset.animal) ? d.which.filter((x) => x !== b.dataset.animal) : d.which.concat(b.dataset.animal) })));
   }
 
+  /* How full one feeder is, by the birds it has fed. See garden.py. */
+  function feederHtml(f, d) {
+    const admin = !S.auth.enabled || S.auth.role === "admin", low = f.left != null && f.left <= d.low;
+    const text = !f.seed && !f.since ? "Note a refill, and Roost keeps count of the birds."
+      : f.empty ? "Empty since the note below."
+      : f.left == null ? f.birds + (f.birds === 1 ? " bird" : " birds") + " since the refill " + ago(f.since) + ". After the next refill Roost knows how long one lasts."
+      : f.birds + " of about " + f.lasts + " birds since the refill " + ago(f.since) + (f.days != null ? ". At this pace it lasts " + (f.days < 1 ? "less than a day" : "about " + Math.round(f.days) + (Math.round(f.days) === 1 ? " more day" : " more days")) : "") + ".";
+    return '<div class="feeder"><div class="row"><div class="grow"><strong>' + esc(f.seed || (f.since ? "Seed not noted" : "No seed noted")) + '</strong><small class="muted">' + esc(f.name) + "</small></div>" + (f.left != null ? '<strong class="feeder-left' + (low ? " low" : "") + '">' + (f.empty ? "Empty" : f.left + "%") + "</strong>" : "") + "</div>" +
+      (f.left != null ? '<div class="bar-track' + (low ? " low" : "") + '" role="img" aria-label="' + f.left + '% left"><i style="width:' + f.left + '%"></i></div>' : "") +
+      '<p class="muted small">' + esc(text) + (f.lasts ? " " + (f.from === "you" ? "You set how long a fill lasts." : "Averaged over " + f.from + (f.from === 1 ? " fill." : " fills.")) : "") + "</p>" +
+      '<div class="row"><button class="btn sm primary" data-refill="' + esc(f.camera) + '" type="button">Refilled</button>' + (f.since && !f.empty ? '<button class="btn sm" data-ran-empty="' + esc(f.camera) + '" type="button">It ran empty</button>' : "") + (admin ? '<button class="linkish small" data-lasts="' + esc(f.camera) + '" type="button">Set how long a fill lasts</button>' : "") + "</div></div>";
+  }
+
   /* Garden: what is in the feeder, and the weather. See garden.py. */
   async function renderGarden(body, now) {
     if (!now) body.innerHTML = skeletonCard(6);
@@ -2170,11 +2185,13 @@
     if (!r.ok) return loadFailed(body, r);
     const d = r.data, admin = !S.auth.enabled || S.auth.role === "admin", w = d.weather, deg = d.fahrenheit ? "°F" : "°C";
     const temp = (c) => Math.round(d.fahrenheit ? c * 9 / 5 + 32 : c) + deg, bars = (rows, label) => { const top = Math.max(...rows.map((x) => x.per_hour), 0.01); return rows.map((x) => '<div class="bar-row"><span class="name">' + esc(label(x)) + '</span><div class="bar-track"><i style="width:' + Math.round((x.per_hour / top) * 100) + '%"></i></div><span class="num" title="' + x.hours + ' hours">' + x.per_hour + "</span></div>").join(""); };
-    const last = d.log.find((e) => e.what === "refill");
     body.innerHTML = '<div class="garden">' + (d.maybe_empty ? '<div class="banner">' + icon("info") + "<div><strong>Is the feeder empty?</strong> There are far fewer birds than usual since yesterday.</div></div>" : "") +
-      '<div class="two-col"><section class="card pad"><div class="card-title"><h3>Feeder log</h3><span class="muted small">' + (last ? "Refilled " + ago(last.ts) : "") + "</span></div>" +
+      '<section class="card pad"><div class="card-title"><h3>Seed</h3></div><div class="feeders">' + d.feeders.map((f) => feederHtml(f, d)).join("") + "</div>" +
+        (admin ? line("Tell me when a feeder is down to", selectHtml("g-low", String(d.low), d.low_choices.map((n) => [String(n), n + "%"])), "In the app and to the webhooks that want to hear about the feeder") : "") + "</section>" +
+      '<div class="two-col section-gap"><section class="card pad"><div class="card-title"><h3>Feeder log</h3></div>' +
         '<form id="g-log" class="stack"><div class="form-grid"><label class="field">What<select id="g-what">' + Object.entries(d.kinds).map(([k, v]) => '<option value="' + k + '">' + v + "</option>").join("") + '</select></label>' +
         '<label class="field" id="g-seed-box">Seed<input id="g-seed" list="g-seeds" placeholder="Black oil sunflower" maxlength="60"><datalist id="g-seeds">' + d.seeds.map((s) => '<option value="' + esc(s) + '"></option>').join("") + '</datalist></label></div>' +
+        '<div class="form-grid">' + (d.feeders.length > 1 ? '<label class="field">Camera' + selectHtml("g-camera", d.feeders[0].camera, d.feeders.map((f) => [f.camera, f.name])) + "</label>" : "") + '<label class="field" id="g-left-box">How much was left' + selectHtml("g-left", "0", [["0", "Nothing, it was empty"], ["25", "About a quarter"], ["50", "About half"], ["75", "About three quarters"], ["", "I don\'t know"]]) + "</label></div>" +
         '<label class="field">Note<input id="g-note" placeholder="Optional" maxlength="300"></label><div class="row"><button class="btn primary" type="submit">' + icon("plus") + "Add</button></div></form>" +
         (d.log.length ? '<div class="list g-list">' + d.log.slice(0, 12).map((e) => '<div class="list-row static"><span class="li-label">' + esc(d.kinds[e.what]) + (e.seed ? ": " + esc(e.seed) : "") + "<small>" + esc(fmtTime(e.ts)) + (e.note ? " · " + esc(e.note) : "") + '</small></span><button class="icon-btn" data-unlog="' + e.id + '" type="button" aria-label="Delete this entry">' + icon("x") + "</button></div>").join("") + "</div>" : '<p class="muted small">Note every refill, and Roost shows which seed brings which birds.</p>') + "</section>" +
       '<section class="card pad"><div class="card-title"><h3>Which seed brings the birds</h3></div>' + (d.by_seed.length ? d.by_seed.map((s) => '<div class="g-seed"><div class="row"><strong class="grow">' + esc(s.seed) + "</strong><span>" + s.per_day + ' visits a day</span></div><small class="muted">' + s.days + (s.days === 1 ? " day" : " days") + (s.species.length ? " · " + s.species.map((x) => esc(x.species) + " " + x.count).join(", ") : "") + "</small></div>").join("") : '<p class="muted small">This fills up after the first refill you note.</p>') + "</section></div>" +
@@ -2182,13 +2199,26 @@
         (d.place ? '<p class="muted small">' + esc(d.place.name) + (d.error ? " · " + esc(d.error) : "") + (admin ? ' · <button class="linkish" id="g-change" type="button">Change</button> · <button class="linkish" id="g-unit" type="button">Show ' + (d.fahrenheit ? "°C" : "°F") + "</button>" : "") + "</p>" +
           (w && w.hours > 5 ? '<div class="two-col"><div><h4>Visits an hour by temperature</h4>' + bars(w.temps, (x) => x.from + " to " + x.to + deg) + "</div><div><h4>Visits an hour by weather</h4>" + bars(w.kinds, (x) => x.kind) + "</div></div>" + '<p class="muted small">From ' + w.hours + " daytime hours. More days make it more telling.</p>" : '<p class="muted small">Roost is collecting. Come back in a day or two.</p>')
         : '<p class="muted small">Choose where your feeder is, and Roost compares visits with temperature, rain, snow and wind. It asks Open-Meteo, a free weather service, which learns the rough position (about a kilometer) and nothing else.</p>' + (admin ? "" : '<p class="muted small">Only the admin can set this up.</p>')) +
-        (admin ? '<form id="g-find" class="row"' + (d.place ? " hidden" : "") + '><input class="input grow" id="g-town" placeholder="Your town" aria-label="Your town" maxlength="80"><button class="btn" type="submit">Find</button></form><div id="g-places" class="list"></div>' : "") + '</section><section class="card pad section-gap stack" id="g-animals"></section></div>';
+        (admin ? '<form id="g-find" class="row"' + (d.place ? " hidden" : "") + '><input class="input grow" id="g-town" placeholder="Your town" aria-label="Your town" maxlength="80"><button class="btn" type="submit">Find</button></form><div id="g-places" class="list"></div>' : "") + '</section><section class="card pad section-gap stack" id="g-animals"></section>' +
+      (admin ? '<section class="card pad section-gap stack"><div class="card-title"><h3>Kinds of feed</h3></div><div class="chips" id="g-feeds">' + d.feeds.map((s) => '<span class="chip">' + esc(s) + ' <button data-drop-feed="' + esc(s) + '" type="button" aria-label="Remove ' + esc(s) + '">' + icon("x") + "</button></span>").join("") + '</div><form id="g-new-feed" class="row"><input class="input grow" id="g-feed-name" placeholder="Your own mix" aria-label="Another kind of feed" maxlength="60"><button class="btn" type="submit">Add</button></form></section>' : "") + "</div>";
     drawAnimals(admin);
     const post = async (path, json) => { const s = await api(path, { method: "POST", json }); if (!s.ok) { toast(s.error, true); return false; } await renderGarden(body, s); return true; };
-    $("#g-what").addEventListener("change", (e) => { $("#g-seed-box").hidden = e.target.value !== "refill"; });
-    $("#g-log").addEventListener("submit", async (e) => { e.preventDefault(); const what = val("g-what"); if (await post("/api/garden/log", { what, seed: what === "refill" ? val("g-seed") : "", note: val("g-note") })) toast("Noted"); });
+    $("#g-what").addEventListener("change", (e) => { $("#g-seed-box").hidden = $("#g-left-box").hidden = e.target.value !== "refill"; });
+    $("#g-log").addEventListener("submit", async (e) => { e.preventDefault(); const what = val("g-what"); if (await post("/api/garden/log", { what, seed: what === "refill" ? val("g-seed") : "", note: val("g-note"), ...($("#g-camera") ? { camera: val("g-camera") } : {}), ...(what === "refill" && val("g-left") !== "" ? { left: Number(val("g-left")) } : {}) })) toast("Noted"); });
+    $$("[data-refill]", body).forEach((b) => b.addEventListener("click", () => { const f = d.feeders.find((x) => x.camera === b.dataset.refill); $("#g-what").value = "refill"; $("#g-what").dispatchEvent(new Event("change")); $("#g-seed").value = f.seed || ""; if ($("#g-camera")) $("#g-camera").value = f.camera; $("#g-log").scrollIntoView({ behavior: "smooth", block: "center" }); $("#g-seed").focus(); }));
+    $$("[data-ran-empty]", body).forEach((b) => b.addEventListener("click", async () => { if (await post("/api/garden/log", { what: "empty", camera: b.dataset.ranEmpty })) toast("Noted. That tells Roost how long a fill lasts"); }));
     $$("[data-unlog]", body).forEach((b) => b.addEventListener("click", () => post("/api/garden/unlog", { id: Number(b.dataset.unlog) })));
     if (!admin) return;
+    $("#g-low").addEventListener("change", (e) => post("/api/garden", { low: Number(e.target.value) }));
+    $$("[data-lasts]", body).forEach((b) => b.addEventListener("click", () => {
+      const f = d.feeders.find((x) => x.camera === b.dataset.lasts);
+      const said = prompt("About how many birds does one fill feed? Leave it empty, and Roost works it out from your refills.", f.from === "you" ? f.lasts : "");
+      if (said === null) return;
+      if (said.trim() && !(Number(said) >= d.few)) { toast("Enter " + d.few + " or more", true); return; }
+      post("/api/garden", { lasts: { [f.camera]: said.trim() ? Math.round(Number(said)) : null } });
+    }));
+    $("#g-feeds").addEventListener("click", (e) => { const b = e.target.closest("[data-drop-feed]"); if (b) post("/api/garden", { feeds: d.feeds.filter((x) => x !== b.dataset.dropFeed) }); });
+    $("#g-new-feed").addEventListener("submit", (e) => { e.preventDefault(); const name = val("g-feed-name").trim(); if (name) post("/api/garden", { feeds: [name].concat(d.feeds) }); });
     if (d.place) {
       $("#g-change").addEventListener("click", () => { $("#g-find").hidden = false; $("#g-town").focus(); });
       $("#g-unit").addEventListener("click", () => post("/api/garden", { fahrenheit: !d.fahrenheit }));
@@ -3023,7 +3053,7 @@
   /* The camera's own connection: how it finds Roost, the SD card files, restart and updates. */
   /* How soon the camera sleeps, and how often it looks in. Kept with the connection, because the server decides it. */
   function lingerLines(d) {
-    return line("After a recording", selectHtml("su-linger", d.linger || 0, [[0, "Sleep right away"], [5, "Stay on for 5 seconds"], [15, "Stay on for 15 seconds"], [45, "Stay on for 45 seconds"]]), "Every second awake uses battery") +
+    return line("Stay on after a recording", selectHtml("su-linger", d.linger || 0, [[0, "Not at all"], [5, "5 seconds"], [15, "15 seconds"], [45, "45 seconds"]]), "Every second awake uses battery") +
       line("While asleep, look in every", selectHtml("su-look", d.look_in || 15, [[5, "5 minutes"], [15, "15 minutes"], [30, "30 minutes"], [60, "Hour"], [180, "3 hours"]]), "Only when Roost cannot wake it from here");
   }
   async function saveLinger(d) {
@@ -3076,7 +3106,7 @@
             line("Battery saver", selectHtml("su-saver", setting("power", "batterySaver", "always"), SAVERS), "It sleeps when nobody is watching. Motion still wakes it") +
             line("Motion sensitivity", selectHtml("su-sens", setting("pir", "pirSensitivity", "high"), [["high", "High"], ["mid", "Medium"], ["low", "Low"]])) +
             line("Length of a recording", selectHtml("su-len", setting("pir", "sdCardPirRecordTime", "10s"), DURATIONS), "Shorter ones save battery") +
-            line("Pause between recordings", selectHtml("su-cool", setting("pir", "pirCooldown", "60s"), COOLDOWNS), "A longer pause saves battery when birds stay for a while") +
+            restLine("su-cool") +
             lingerLines(m) + "</details>" +
           '<label class="check"><input name="install" type="checkbox"' + (m.install === "yes" ? " checked" : "") + "> Keep Roost on the camera when the card is taken out</label>" +
           '<label class="check"><input name="high" type="checkbox"' + (m.live_quality === "high" ? " checked" : "") + "> Send full quality from away from home too (needs a fast connection there)</label>" +
@@ -3480,7 +3510,8 @@
   /* The camera's program does not use these, or decides them itself. */
   const NOT_YET = ["p-recResolution", "p-imageQuality", "p-nightVisionSensitivity", "p-chargingMode", "p-resumeChargeCapacity", "p-quantityCharge"];
   const DURATIONS = ["10s", "15s", "20s", "60s", "120s", "180s"];
-  const COOLDOWNS = ["10s", "30s", "60s", "180s", "300s", "600s", "1200s", "1800s"];
+  const COOLDOWNS = [["10s", "10 seconds"], ["30s", "30 seconds"], ["60s", "1 minute"], ["180s", "3 minutes"], ["300s", "5 minutes"], ["600s", "10 minutes"], ["1200s", "20 minutes"], ["1800s", "30 minutes"]];
+  const restLine = (id) => line("Rest after a recording", selectHtml(id, setting("pir", "pirCooldown", "60s"), COOLDOWNS), "Motion does not wake the camera in this time. Longer saves battery on busy days, but some birds are missed");
   const QUALITY = ["auto", "low", "medium", "high"];
   const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
@@ -3506,10 +3537,8 @@
         line("Sensitivity", selectHtml("p-pirSensitivity", setting("pir", "pirSensitivity", "mid"), [["high", "High"], ["mid", "Medium"], ["low", "Low"]])) +
         line("Recording length", selectHtml("p-pirRecordTime", setting("pir", "pirRecordTime", "15s"), DURATIONS)) +
         line("SD card recording length", selectHtml("p-sdCardPirRecordTime", setting("pir", "sdCardPirRecordTime", "15s"), DURATIONS)) +
-        line("Cooldown", selectHtml("p-pirCooldown", setting("pir", "pirCooldown", "60s"), COOLDOWNS), "Minimum time between motion events") +
-        line("Recording image quality", selectHtml("p-pirRecordingImageQuality", setting("pir", "pirRecordingImageQuality", "auto"), QUALITY.map((q) => [q, titleCase(q)]))) +
-        line("SD card cooldown", switchHtml("p-sdCardCooldownSwitch", !!setting("pir", "sdCardCooldownSwitch", false))) +
-        line("SD card cooldown time", selectHtml("p-sdCardCooldownSeconds", setting("pir", "sdCardCooldownSeconds", "60s"), COOLDOWNS)),
+        restLine("p-pirCooldown") +
+        line("Recording image quality", selectHtml("p-pirRecordingImageQuality", setting("pir", "pirRecordingImageQuality", "auto"), QUALITY.map((q) => [q, titleCase(q)]))),
         "save-motion");
     }
     if (panel === "notifications") {
@@ -3541,7 +3570,7 @@
         line("White light", switchHtml("p-whiteLight", Number(setting("image", "whiteLight", 0)) === 1), "On now, for up to 10 minutes") +
         line("Night vision", selectHtml("p-nightVisionMode", setting("image", "nightVisionMode", 0), [[0, "Infrared (black and white)"], [1, "Color, with the white light"]]), "What the camera does by itself in the dark") +
         line("Night vision sensitivity", selectHtml("p-nightVisionSensitivity", String(setting("image", "nightVisionSensitivity", "20")), [["50", "Low (50)"], ["20", "Medium (20)"], ["8", "High (8)"]])) +
-        '<p class="muted small">The status LED is controlled by the camera firmware and has no separate Roost setting yet.</p>',
+        '<div id="lamp-box"></div>',
         "save-lights");
     }
     if (panel === "power") {
@@ -3549,10 +3578,11 @@
       const st = cam();
       return panelShell("Power Settings",
         "<h4>Battery saver</h4>" +
-        line("Sleep when nobody is watching", selectHtml("p-batterySaver", setting("power", "batterySaver", "always"), [["always", "Always"], ["schedule", "Only in the hours below"], ["never", "Never, stay awake"]]), sleepState().alone ? "Motion still wakes the camera and records" : "Motion still wakes the camera and records. So does Connect") + '<div id="linger-box"></div>' +
+        line("Sleep when nobody is watching", selectHtml("p-batterySaver", setting("power", "batterySaver", "always"), [["always", "Always"], ["schedule", "Only in the hours below"], ["never", "Never, stay awake"]]), sleepState().alone ? "Motion still wakes the camera and records" : "Motion still wakes the camera and records. So does Connect") + restLine("p-pirCooldown") + '<div id="linger-box"></div>' +
         '<p class="muted small" role="status">' + esc(sleepNote()) + (sleepState().failed ? ' <button class="btn sm" data-action="retry-sleep" type="button">Try again</button>' : "") + "</p>" +
         '<div id="p-hours" class="stack" style="gap:12px"' + (setting("power", "batterySaver", "always") === "schedule" ? "" : " hidden") + '><div class="form-grid"><label class="field">Sleep start<input type="time" id="p-sleepStart" value="' + esc(sp.start) + '"></label><label class="field">Wake time<input type="time" id="p-sleepEnd" value="' + esc(sp.end) + '"></label></div>' +
         '<div class="days" id="p-days">' + DAYS.map((d, i) => '<button type="button" data-day="' + i + '" class="' + (sp.days.includes(i) ? "on" : "") + '">' + d + "</button>").join("") + "</div></div>" +
+        "<h4>Sleep hours</h4>" + '<div id="night-box" class="stack"></div>' +
         "<h4>Charging</h4>" +
         line("Auto turn on at full charge", switchHtml("p-chargeAutoPowerOnSwitch", !!setting("power", "chargeAutoPowerOnSwitch", false))) +
         rangeLine("p-chargeAutoPowerOnCapacity", "Auto turn-on capacity", setting("power", "chargeAutoPowerOnCapacity", 100), 1, 100, "%") +
@@ -3562,7 +3592,7 @@
         line("Quantity charge", switchHtml("p-quantityCharge", !!setting("power", "quantityCharge", false))) +
         "<h4>Battery planner</h4>" + '<div id="planner" class="planner"></div>' +
         line("Record less often when it is low", switchHtml("p-planOn", setting("power", "planOn", true) !== false), "Keeps the camera going through dark days") +
-        '<div class="form-grid"><label class="field">Low means below' + selectHtml("p-planBelow", setting("power", "planBelow", 15), [10, 15, 20, 25, 30, 40, 50].map((n) => [n, n + "%"])) + '</label><label class="field">Then pause between recordings' + selectHtml("p-planCooldown", setting("power", "planCooldown", "300s"), [["180s", "3 minutes"], ["300s", "5 minutes"], ["600s", "10 minutes"], ["1200s", "20 minutes"], ["1800s", "30 minutes"]]) + "</label></div>" +
+        '<div class="form-grid"><label class="field">Low means below' + selectHtml("p-planBelow", setting("power", "planBelow", 15), [10, 15, 20, 25, 30, 40, 50].map((n) => [n, n + "%"])) + '</label><label class="field">Then rest after a recording for' + selectHtml("p-planCooldown", setting("power", "planCooldown", "300s"), [["180s", "3 minutes"], ["300s", "5 minutes"], ["600s", "10 minutes"], ["1200s", "20 minutes"], ["1800s", "30 minutes"]]) + "</label></div>" +
         "<h4>Battery status</h4>" +
         '<div class="today-strip"><div class="stat"><div class="k">Battery</div><div class="v sm">' + esc(batteryText()) + '</div></div><div class="stat"><div class="k">Charging</div><div class="v sm">' + (isCharging() ? "Yes" : st.charging === false ? "No" : "—") + '</div></div>' + (solarText() ? '<div class="stat"><div class="k">Solar panel</div><div class="v sm">' + esc(solarText()) + "</div></div>" : "") + '<div class="stat"><div class="k">Camera</div><div class="v sm">' + (asleepNow() ? "Asleep" : titleCase(cameraState())) + "</div></div></div>",
         "save-power");
@@ -3598,6 +3628,8 @@
     const root = $("#settings-panel");
     if (!root) return;
     if (panel === "notifications") loadAlertSettings();
+    if (panel === "lights") drawLamp();
+    if (panel === "power") drawNight();
     if (panel === "power") api("/api/power").then((r) => { const box = $("#planner"); if (box && r.ok) box.innerHTML = plannerHtml(r.data); });
     if (panel === "power" && !(S.auth.enabled && S.auth.role !== "admin")) api("/api/camera").then((r) => { const box = $("#linger-box"); if (box && r.ok) { box.innerHTML = lingerLines(r.data); box.linger = r.data; } });
     $$('input[type="range"]', root).forEach((r) => r.addEventListener("input", () => { const v = $("#" + r.id + "-v"); if (v) v.textContent = r.value + (r.dataset.unit || ""); }));
@@ -3613,7 +3645,7 @@
     if (!save) return;
     save.addEventListener("click", async () => {
       let patch = null;
-      if (panel === "motion") patch = { pir: { pirSensor: chk("p-pirSensor"), pirSensitivity: val("p-pirSensitivity"), pirRecordTime: val("p-pirRecordTime"), sdCardPirRecordTime: val("p-sdCardPirRecordTime"), pirCooldown: val("p-pirCooldown"), pirRecordingImageQuality: val("p-pirRecordingImageQuality"), sdCardCooldownSwitch: chk("p-sdCardCooldownSwitch"), sdCardCooldownSeconds: val("p-sdCardCooldownSeconds") } };
+      if (panel === "motion") patch = { pir: { pirSensor: chk("p-pirSensor"), pirSensitivity: val("p-pirSensitivity"), pirRecordTime: val("p-pirRecordTime"), sdCardPirRecordTime: val("p-sdCardPirRecordTime"), pirCooldown: val("p-pirCooldown"), pirRecordingImageQuality: val("p-pirRecordingImageQuality") } };
       if (panel === "notifications") {
         const ok = await saveSettings({ notifications: { motion: chk("n-motion"), birds: chk("n-birds"), battery: chk("n-battery") } }, true) && await saveAlertSettings();
         if (ok) { store.del("notify"); notifyMigrated = true; toast("Notification preferences saved for all devices"); renderTopbar(); }
@@ -3634,6 +3666,7 @@
         patch = {
           sleep: { dormancyPlanSwitch: saver === "schedule", plans, utcOffset: -new Date().getTimezoneOffset() },
           power: { batterySaver: saver, chargeAutoPowerOnSwitch: chk("p-chargeAutoPowerOnSwitch"), chargeAutoPowerOnCapacity: Number(val("p-chargeAutoPowerOnCapacity")), chargingMode: Number(val("p-chargingMode")), resumeChargeCapacity: resume === "" ? null : Number(resume), fullChargeMaxDuration: full === "" ? null : Number(full), quantityCharge: chk("p-quantityCharge"), planOn: chk("p-planOn"), planBelow: Number(val("p-planBelow")), planCooldown: val("p-planCooldown") },
+          pir: { pirCooldown: val("p-pirCooldown") },
         };
       }
       if (!patch) return;
@@ -3643,6 +3676,38 @@
       save.disabled = false;
       if (ok) renderSettings();
     });
+  }
+
+  /* The status light at the front of the camera. */
+  async function drawLamp(now) {
+    const r = now || await api("/api/camera"), box = $("#lamp-box");
+    if (!box || !r.ok) return;
+    const old = r.data.info && r.data.info.agent && r.data.info.lamp === undefined;
+    box.innerHTML = line("Status light", switchHtml("lamp-on", r.data.lamp !== "off"), old ? "Update the camera software first, then this works" : "The small light on the camera while it is awake. Off, it may still blink for a second when the camera starts");
+    $("#lamp-on").addEventListener("change", async (e) => {
+      const s = await api("/api/camera/setup", { method: "POST", json: { lamp: e.target.checked ? "on" : "off" } });
+      toast(s.ok ? "Saved. The camera does it when it is awake" : s.error, !s.ok); drawLamp(s.ok ? s : null);
+    });
+  }
+
+  /* The hours in which the camera sleeps through. See night.py. */
+  async function drawNight(now) {
+    const [r, g] = await Promise.all([now || api("/api/camera"), api("/api/garden")]), box = $("#night-box");
+    if (!box || !r.ok) return;
+    const n = r.data.night, place = g.ok && g.data.place, sleep = r.data.sleep || {}, old = r.data.info && r.data.info.agent && r.data.info.dark === undefined;
+    const clock = (t) => { const d = new Date(t * 1000); return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+    box.innerHTML = line("Sleep through certain hours", switchHtml("nt-on", n.on), "Nothing wakes the camera then, not even motion, so it uses next to no battery") +
+      (n.on ? line("Which hours", selectHtml("nt-mode", n.mode, [["times", "The times below"], ["sun", "From dusk to dawn"]])) +
+        (n.mode === "sun" ? '<p class="muted small">' + (place ? "It goes to sleep 20 minutes after sunset in " + esc(place.name) + " and is up 20 minutes before sunrise." : 'Roost needs to know roughly where the feeder is. <button class="linkish" data-go="birds/garden" type="button">Choose your town</button>. Until then the times 8 PM to 6:30 AM or your own count.') + "</p>" : "") +
+        (n.mode === "times" || !place ? '<div class="form-grid"><label class="field">From<input id="nt-from" type="time" value="' + esc(n.from) + '"></label><label class="field">To<input id="nt-to" type="time" value="' + esc(n.to) + '"></label></div>' : "") +
+        line("Connect may still wake it", switchHtml("nt-connect", n.connect), "Keeps its Wi-Fi chip connected, which uses a little battery all night") +
+        (old ? '<div class="banner">' + icon("info") + "<div>Update the camera software, then it can do this.</div></div>" : sleep.until ? '<p class="small">These hours are on now, until ' + esc(clock(sleep.until)) + ".</p>" : "") : "");
+    const save = async (json) => { const s = await api("/api/camera/setup", { method: "POST", json: { night: json } }); toast(s.ok ? "Saved" : s.error, !s.ok); drawNight(s.ok ? s : null); };
+    $("#nt-on").addEventListener("change", (e) => save({ on: e.target.checked }));
+    if (!n.on) return;
+    $("#nt-mode").addEventListener("change", (e) => save({ mode: e.target.value }));
+    $("#nt-connect").addEventListener("change", (e) => save({ connect: e.target.checked }));
+    if ($("#nt-from")) { $("#nt-from").addEventListener("change", (e) => e.target.value && save({ from: e.target.value })); $("#nt-to").addEventListener("change", (e) => e.target.value && save({ to: e.target.value })); }
   }
 
   function plannerHtml(d) {

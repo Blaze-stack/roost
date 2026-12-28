@@ -385,6 +385,105 @@ class TestSleep(WakeBase):
         self.cam.recorded()
         self.assertGreater(seconds(), 40)
 
+    def test_a_late_word_about_its_sleep_does_not_count_as_a_start(self):
+        """Right after it woke up, the camera may still say that it sleeps, from before."""
+        self.report(started=True, wake=0, sleeping=True, uptime=2)
+        self.report(sleeping=False, uptime=4)
+        self.cam.recorded()
+        self.assertGreater(time.time() - self.cam.busy, camera.SETTLE - camera.LINGER[0] - 1)
+        self.report(sleeping=True, uptime=300)  # but when it changes its mind later, somebody or something is there
+        self.report(sleeping=False, uptime=302)
+        self.assertLess(time.time() - self.cam.busy, 2)
+
+    NIGHT = {"dark": False, "can_rest": True}
+
+    def night(self, hours=8.0, **more):
+        self.admin("/api/camera/setup", {"night": {"on": True, **more}})
+        ends = time.time() + hours * 3600
+        self.cam.night_ends = lambda now: ends if self.cam.saved["night"]["on"] and now < ends else 0.0
+
+    def ask(self, **more):
+        self.cam.called({**self.READY, **self.NIGHT, **more}, False)
+        return dict(line.partition("=")[::2] for line in self.cam.orders(False).decode().splitlines())
+
+    def test_it_sleeps_through(self):
+        self.cam._prove(way=camera.HOME_WAYS[0], proven=True, seconds=8)
+        self.assertEqual(self.ask()["dark"], "0")
+        self.night()
+        got = self.ask()
+        self.assertEqual((got["dark"], "sleep" in got), ("1", False))  # somebody may just have looked
+        self.settle()
+        got = self.ask()
+        self.assertEqual((got["dark"], got["alone"], "chip" in got), ("1", "1", False))
+        self.assertAlmostEqual(int(got["sleep"]), camera.NIGHT_LOOK, delta=3)
+        self.ask(sleeping=True)
+        self.cam.seen -= 2 * 3600
+        state = self.cam.sleep_state()
+        self.assertEqual((state["state"], self.cam.asleep()), ("asleep", True))
+        self.assertIn("sleeps through", state["why"])
+        self.cam.tick()  # nothing is sent to it
+        self.assertIsNone(self.cam.waking)
+        got = self.ask(started=True, wake=6)  # it looks in: still night
+        self.assertEqual(got["dark"], "1")
+        self.cam.busy -= 16
+        self.assertIn("sleep", self.ask(wake=6))
+        self.admin("/api/camera/setup", {"night": {"on": False}})
+        got = self.ask(wake=6)
+        self.assertEqual((got["dark"], self.cam.alone()), ("0", False))
+        self.assertTrue(self.cam.sleep_state()["proven"])
+
+    def test_the_last_part_of_the_night(self):
+        self.night(hours=0.5)
+        self.ask()
+        self.settle()
+        self.assertAlmostEqual(int(self.ask()["sleep"]), 1800, delta=5)
+
+    def test_connect_may_wake_it_at_night(self):
+        self.cam._prove(way=camera.HOME_WAYS[0], proven=True, seconds=8)
+        self.night(connect=True)
+        self.connect()
+        self.ask(chip=camera.HOME_WAYS[0])
+        self.settle()
+        got = self.ask(chip=camera.HOME_WAYS[0])
+        self.assertEqual((got["dark"], got.get("alone"), got["sleep"]), ("1", None, str(camera.ALARM)))
+
+    def test_older_camera_software_has_no_night(self):
+        self.night()
+        self.settle()
+        got = self.report()
+        self.assertNotIn("dark", self.cam.info)
+        self.assertNotIn(b"dark=1", self.cam.orders(False))
+        self.assertIn("Update the camera software", self.cam.sleep_state()["why"])
+
+    def test_motion_at_night_is_not_recorded(self):
+        self.night()
+        self.ask()
+        before = len(self.state.events)
+        self.state.motion(self.state.unit, woke=False, report={})
+        self.assertEqual(len(self.state.events), before)
+
+    def test_the_status_light(self):
+        self.assertNotIn("lamp", self.ask())
+        self.admin("/api/camera/setup", {"lamp": "off"})
+        self.assertEqual(self.ask()["lamp"], "0")
+        self.admin("/api/camera/setup", {"lamp": "on"})
+        self.assertEqual(self.ask()["lamp"], "1")
+        self.assertEqual(self.admin("/api/camera/setup", {"lamp": "blue"})[0], 400)
+
+    def test_which_hours_are_night(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        import night
+        tz = ZoneInfo("America/Chicago")
+        at = lambda text: datetime.fromisoformat(text).replace(tzinfo=tz).timestamp()
+        end = lambda plan, text, place=None: (lambda t: t and datetime.fromtimestamp(t, tz).strftime("%d %H:%M"))(night.ends(night.clean({"on": True, **plan}), at(text), tz, place))
+        self.assertEqual([end({}, f"2026-12-27T{t}") for t in ("19:59", "20:00", "23:30")] + [end({}, f"2026-12-28T{t}") for t in ("00:10", "06:29", "06:30")], [0, "28 06:30", "28 06:30", "28 06:30", "28 06:30", 0])
+        self.assertEqual([end({"from": "11:00", "to": "13:00"}, f"2026-12-27T{t}") for t in ("10:59", "12:00", "13:00")], [0, "27 13:00", 0])
+        here = {"lat": 37.2, "lon": -93.3}  # the sun rises at 7:26 and sets at 17:03
+        self.assertEqual([end({"mode": "sun"}, f"2026-12-27T{t}", here) for t in ("06:50", "07:10", "17:10", "17:40", "23:00")], ["27 07:06", 0, 0, "28 07:07", "28 07:07"])
+        for bad in ({"from": "25:00"}, {"mode": "moon"}, {"on": 1}, {"x": 1}, {"from": "06:30"}):
+            self.assertRaises(ValueError, night.clean, bad)
+
     def test_how_long_is_a_choice(self):
         self.cam.setup({"linger": 15, "look_in": 60})
         self.rest(started=True, wake=0)

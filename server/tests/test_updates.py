@@ -41,7 +41,7 @@ class TestUpdates(Base):
         self.u = self.state.updates
         self.u.can_install, self.u.version = True, "0.3.0"
         self.u.quit = mock.Mock()
-        self.publish("0.4.0", release("0.4.0", small("0.4.0", "print('hi')")))
+        self.publish("9.4.0", release("9.4.0", small("9.4.0", "print('hi')")))
 
     def publish(self, version, blob, digest=None):
         self.blob = blob
@@ -59,13 +59,13 @@ class TestUpdates(Base):
         data = Path(self.tmp.name)
         self.assertEqual(len(list((data / "backups").glob("*.sqlite3"))), 1)
         with mock.patch.object(launch, "HERE", HERE.parent):
-            self.assertEqual(launch.choose(data / "releases"), (data / "releases" / "0.4.0", "0.4.0"))
-        self.u.version = "0.4.0"
+            self.assertEqual(launch.choose(data / "releases"), (data / "releases" / "9.4.0", "9.4.0"))
+        self.u.version = "9.4.0"
         self.u.started()
         self.assertTrue(launch.read(data / "releases" / "current.json")["good"])
 
     def refused(self, blob, digest=None):
-        self.publish("0.4.0", blob, digest)
+        self.publish("9.4.0", blob, digest)
         self.u.ask()
         status, got = self.admin("/api/updates/install", {})[:2]
         self.assertEqual(status, 400, got)
@@ -74,14 +74,14 @@ class TestUpdates(Base):
         return got["error"]
 
     def test_what_is_refused(self):
-        good = small("0.4.0", "print(1)")
-        self.assertIn("checksum", self.refused(release("0.4.0", good), "0" * 64))
-        self.assertIn("another version", self.refused(release("0.5.0", good)))
-        self.assertIn("Docker image", self.refused(release("0.4.0", good, image=99)))
-        self.assertIn("server.py is damaged", self.refused(release("0.4.0", good, listed={n: "0" * 64 for n in good})))
-        self.assertIn("not complete", self.refused(release("0.4.0", good, listed={"server.py": "x", "b": "y"})))
-        self.assertIn("not allowed", self.refused(release("0.4.0", {**good, "../../evil.py": b""})))
-        self.assertIn("damaged", self.refused(release("0.4.0", {**good, "bad.py": b"def ("})))
+        good = small("9.4.0", "print(1)")
+        self.assertIn("checksum", self.refused(release("9.4.0", good), "0" * 64))
+        self.assertIn("another version", self.refused(release("9.5.0", good)))
+        self.assertIn("Docker image", self.refused(release("9.4.0", good, image=99)))
+        self.assertIn("server.py is damaged", self.refused(release("9.4.0", good, listed={n: "0" * 64 for n in good})))
+        self.assertIn("not complete", self.refused(release("9.4.0", good, listed={"server.py": "x", "b": "y"})))
+        self.assertIn("not allowed", self.refused(release("9.4.0", {**good, "../../evil.py": b""})))
+        self.assertIn("damaged", self.refused(release("9.4.0", {**good, "bad.py": b"def ("})))
         self.assertIn("damaged", self.refused(b"no zip"))
         self.u.can_install = False
         self.assertIn("launcher", self.admin("/api/updates/install", {})[1]["error"])
@@ -145,18 +145,18 @@ class TestLauncher(unittest.TestCase):
     STAY = "open(os.path.join(os.environ['ROOST_DATA_DIR'], '..', 'log'), 'a').write('stays '); time.sleep(60)"
 
     def test_a_good_one(self):
-        log, code, now = self.run_it(("0.3.0", "app", "raise SystemExit(75)"), ("0.4.0", "", self.STAY), current={"version": "0.4.0", "good": False, "tries": 0})
-        self.assertEqual((log, code, now["tries"]), (["0.4.0", "stays"], 0, 1))
+        log, code, now = self.run_it(("0.3.0", "app", "raise SystemExit(75)"), ("9.4.0", "", self.STAY), current={"version": "9.4.0", "good": False, "tries": 0})
+        self.assertEqual((log, code, now["tries"]), (["9.4.0", "stays"], 0, 1))
 
     def test_a_bad_one_is_taken_back(self):
-        log, _, now = self.run_it(("0.3.0", "app", "raise SystemExit(3)"), ("0.4.0", "", self.STAY), ("0.5.0", "", "raise SystemExit(1)"),
-                                  current={"version": "0.5.0", "before": "0.4.0", "good": False, "tries": 0})
-        self.assertEqual(log, ["0.5.0", "0.5.0", "0.4.0", "stays"])
-        self.assertEqual((now["version"], now["failed"]), ("0.4.0", "0.5.0"))
+        log, _, now = self.run_it(("0.3.0", "app", "raise SystemExit(3)"), ("9.4.0", "", self.STAY), ("9.5.0", "", "raise SystemExit(1)"),
+                                  current={"version": "9.5.0", "before": "9.4.0", "good": False, "tries": 0})
+        self.assertEqual(log, ["9.5.0", "9.5.0", "9.4.0", "stays"])
+        self.assertEqual((now["version"], now["failed"]), ("9.4.0", "9.5.0"))
 
     def test_a_newer_image_wins(self):
-        log, _, _ = self.run_it(("0.6.0", "app", self.STAY), ("0.5.0", "", self.STAY), current={"version": "0.5.0", "good": True})
-        self.assertEqual(log, ["0.6.0", "stays"])
+        log, _, _ = self.run_it(("9.6.0", "app", self.STAY), ("9.5.0", "", self.STAY), current={"version": "9.5.0", "good": True})
+        self.assertEqual(log, ["9.6.0", "stays"])
 
 
 if __name__ == "__main__":

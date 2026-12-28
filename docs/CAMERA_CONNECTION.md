@@ -96,11 +96,11 @@ late still gets the right time.
 The camera does not record by itself while it is already awake, for example during live video, or without a
 card. The agent asks the Wi-Fi chip's service about the motion sensor every second and passes it on. Roost
 then asks for live video and records it itself, for as long as **Motion Detection** says, at most once per
-cooldown, also while **Show live video** is off.
+**Rest after a recording**, also while **Show live video** is off.
 
 While the camera records a wake-up by itself, Roost leaves it alone: recording to the card and sending live
 video at the same time right after a start has made it start over, which ruins the recording. The camera's
-program does not record every time: it has a cooldown of its own, and checks whether something really moved.
+program does not record every time: it rests after a recording for as long as you set, and checks whether something really moved.
 Roost records instead when no recording has begun on the card after eight seconds. A recording that was cut
 short cannot be played by anything, and is left out.
 

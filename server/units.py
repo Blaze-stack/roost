@@ -16,6 +16,7 @@ from pathlib import Path
 from camera import CameraLink
 from card import Card
 from live import CAMERA, LiveStream
+import night
 from native_features import default_settings, may_sleep, merge_settings
 from recorder import Recorder
 
@@ -46,6 +47,8 @@ class Unit:
         self._load_settings()
         link, live, zone = self.link, self.live, str(state.cfg.get("timezone") or "")
         link.saver = lambda: may_sleep(self.settings, time.time(), zone)
+        link.night_ends = lambda now: night.ends(link.saved.get("night"), now, state.db.tz, getattr(getattr(state, "garden", None), "place", None))
+        link.rests_until = lambda: self.moved + state.power.pause(self) if self.moved else 0.0
         link.watched = live.wanted
         link.people = live.seen_by_people
         link.card = self.card

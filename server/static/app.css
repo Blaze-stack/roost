@@ -907,3 +907,13 @@ a.btn { text-decoration: none; }
 .bp-row:hover { background: var(--surface-2); }
 .bp-row[aria-selected="true"] { background: var(--accent-soft); }
 .bird-hint { color: var(--muted); margin-top: 2px; }
+.feeders { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 14px; margin-bottom: 14px; }
+.feeder { border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; display: grid; gap: 10px; align-content: start; }
+.feeder small { display: block; }
+.feeder p { margin: 0; }
+.feeder-left { font-size: 22px; font-variant-numeric: tabular-nums; }
+.feeder-left.low { color: var(--danger, #c0392b); }
+.feeder .bar-track { height: 10px; }
+.feeder .bar-track.low i { background: var(--danger, #c0392b); }
+#g-feeds .chip button { border: 0; background: none; padding: 0; color: var(--muted); cursor: pointer; display: inline-flex; }
+#g-feeds .chip button svg { width: 14px; height: 14px; }

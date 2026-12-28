@@ -15,8 +15,8 @@ is independent and starts empty.
 | Birds by day | Life list (dark theme) |
 | --- | --- |
 | ![Today's visits, with the birds named](docs/screenshots/birds-day.jpg) | ![Every kind of bird that has been here](docs/screenshots/life-list-dark.jpg) |
-| **Review** | **Garden: feeder log and weather** |
-| ![A visit to confirm or correct](docs/screenshots/review.jpg) | ![Which seed brings which birds](docs/screenshots/garden.jpg) |
+| **Review** | **Garden: seed and weather** |
+| ![A visit to confirm or correct](docs/screenshots/review.jpg) | ![How much seed is left, and which seed brings which birds](docs/screenshots/garden.jpg) |
 | **Patterns** | **The page you can share** |
 | ![Visits by hour and by day](docs/screenshots/patterns.jpg) | ![Today's birds, without the camera](docs/screenshots/public.jpg) |
 
@@ -28,53 +28,94 @@ The birds in these pictures are drawn (`tools/demo_art.py`). Your own feeder loo
 
 ## Features
 
-- **Local camera hub.** Accepts event, snapshot, and clip uploads, serves the
-  latest snapshot, and shows live video with sound on demand: press Connect and
-  the camera wakes up, talk through it, and it goes back to sleep afterwards.
-- **Native VicoHome features preserved.** Night sleep schedules, charge
-  auto power-on, solar and battery telemetry, PIR sensitivity and cooldowns,
-  SD card recording, live audio and speaker volume, white light, night vision,
-  mirror/flip, and resolution are represented in the local settings model.
-  The firmware overlay only adds files; stock partitions stay untouched.
-- **Several cameras.** Each with its own key, settings, live video and SD card files.
-- **The camera's SD card from the browser.** Look through all recordings and pictures on it, play, download
-  or add them to the library, without taking the card out.
-- **VicoHome-style dashboard.** A responsive four-tab layout (Home, Birds,
-  Library, User) with light and dark themes, a live view, alerts, and a full
-  Camera Settings area for the native VicoHome options.
-- **Built-in Bird ID and visit log.** Snapshots, clips, and motion or bird
-  events create visits in `roost.sqlite3`. Species can be corrected, verified,
-  or marked empty from the dashboard.
-- **Full Birds hub.** Review Queue with one-click confirm, mark empty, and
-  reopen; a filterable Gallery; Patterns & Species charts by hour and day; and
-  Dataset & Model tools with CSV/JSON export and classifier settings.
-- **Empty visits stay out of the way.** Birds by day, with visits that show no
-  bird filed and hidden, and their clips deleted after a while, by the rules of
-  [un-subscribird](https://github.com/jbuck2005/unsubscribird). See
-  [docs/BIRD_ID.md](docs/BIRD_ID.md#empty-visits).
-- **Every bird in a video.** Two cardinals and a junco in one recording are counted as that. A life list keeps
-  the first and last day, the best picture and the months and hours of every kind.
-- **Alerts that are worth it.** All birds, the first of each kind each day, only rare ones, only new ones or a list of
-  your own, with quiet hours, and webhooks for Discord, Slack, ntfy or anything that takes JSON.
-- **Recap and timelapse.** A short film of the day's best moments every evening, and a timelapse of the garden.
-- **Garden.** Note refills and see which seed brings which birds, how many come in which weather, and get a hint when
-  the feeder may be empty.
-- **Squirrel alarm.** Label a squirrel once or twice, and Roost recognizes the next ones. It can switch on the camera's
-  light or sound its alarm. See [docs/EXTRAS.md](docs/EXTRAS.md#squirrel-alarm).
-- **Battery planner and solar panel.** How full the battery really is, how long it lasts, what the panel brings in, and
-  less recording while it is low.
-- **Import.** Recordings from the camera's SD card or from your computer, named and ready to label.
-- **A page to share.** Today's birds for anyone with the link, without the camera, the videos or a way in.
-- **Updates.** Roost looks for a new version once a day, installs it if you want, and takes it back if it does not work.
-- **Zero-flash microSD RTSP.** A `hardware_test.conf` file on the camera's
-  microSD card can start the stock RTSP server without flashing.
-- **Home Assistant integration.** A HACS-ready custom integration in
-  `custom_components/roost/` (camera, sensors, binary sensors, switches,
-  selects, and buttons) backed by the `/api/ha/*` REST API, optional
-  webhooks for bird visits, motion, and low battery, enhanced MQTT discovery,
-  and MQTT command topics. See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md).
-- **Revocable sharing links.** Viewer and operator links can be created and
-  revoked. Only a hash of each share token is stored.
+**In short:** your bird camera, without VicoHome's cloud. The camera talks to your own server only, records every bird,
+and Roost tells you which one it was.
+
+### The camera
+
+| | |
+| --- | --- |
+| No cloud | The camera software closes every connection to VicoHome and opens one to your Roost. It only adds files, and the original firmware can be put back |
+| Works on any network | At home directly, elsewhere through your own tunnel or domain, always signed and encrypted on the internet |
+| Live video with sound | Press Connect: the camera wakes up, plays, and goes back to sleep afterwards. Talk through its speaker |
+| Light, alarm, color night vision | From the browser or Home Assistant |
+| Status light | On or off |
+| Several cameras | Each with its own key, name, emblem (bird feeder, bird house, bird bath, hummingbird feeder), settings and seed |
+| Set up from the SD card | Copy the files Roost makes for you. They can carry your Wi-Fi name and password |
+| Updates over the air | Camera software and firmware, checked before they are installed. Camera software that does not work is taken back |
+| Settings kept | Motion sensitivity, recording length, volume, night vision, mirror and flip, resolution, charging |
+
+### Battery
+
+| | |
+| --- | --- |
+| Asleep between birds | Awake for about 20 seconds a bird: record, send, sleep. Motion, a button or Connect wakes it |
+| Rest after a bird | From 10 seconds to 30 minutes in which motion does not wake it again. When birds stay all day, this is what saves the most. Connect still works |
+| Sleep hours | Hours in which nothing wakes it, not even motion: fixed times, or from dusk to dawn where your feeder is |
+| Battery planner | How full it really is, how it changes from day to day, how long it lasts, and less recording while it is low |
+| Solar panel | Whether it charges, its voltage, and for how long it had sun today |
+| Wi-Fi signal | In dBm, on the home screen and in Home Assistant |
+
+### Birds
+
+| | |
+| --- | --- |
+| Names every visitor | A classifier for 964 kinds of birds runs on your server, without a graphics card and without sending anything away |
+| Every bird in a video | Two cardinals and a junco in one recording are counted as that |
+| Learns your birds | What you confirm teaches it. The page says how often it is right |
+| Squirrel alarm | Label a squirrel, and Roost recognizes the next ones. It can switch on the light or sound the alarm. Chipmunks, raccoons, cats and others too |
+| Review | Confirm, correct or mark as empty, one by one or many at once. Names fill in as you type, so there is one spelling |
+| By day | Every day's visitors, filtered by bird |
+| Life list | Every kind that has been here: since when, how often, in which months and at which hours, with its best picture |
+| Best shot | The sharpest moment of every recording becomes its picture. Mark favorites |
+| Empty visits | Recordings of wind and shadows are filed away, and their clips deleted after some days, by the rules of [un-subscribird](https://github.com/jbuck2005/unsubscribird) |
+| Patterns | Visits by hour, by day and by kind |
+| Your data | Export as CSV or JSON. Other classifiers can be used too: ONNX, TensorFlow Lite, Hugging Face, SpeciesNet or a vision API |
+
+### Garden
+
+| | |
+| --- | --- |
+| Seed for every feeder | Choose from the usual kinds or add your own mix |
+| How full it is | Roost learns how many birds a fill feeds, and shows what is left and for how many days |
+| A word before it is empty | At the level you choose, and when birds suddenly stay away |
+| Which seed brings which birds | Visits a day and the most frequent guests for each |
+| Weather and birds | Visits by temperature, rain, snow and wind, from Open-Meteo, once you choose a town |
+
+### Pictures and videos
+
+| | |
+| --- | --- |
+| Library | All recordings and snapshots, to play and download |
+| SD card in the browser | Look through the card without taking it out |
+| Import | Recordings from the card or from your computer, named and ready to label |
+| Daily recap | The day's best moments in a short film, every evening |
+| Timelapse | The garden through the weeks |
+| A page to share | Today's birds for anyone with the link, without the camera or a way in |
+| Share links | For family, to watch or to control, with an end date, and revocable |
+
+### Alerts
+
+| | |
+| --- | --- |
+| Only what matters | Every bird, the first of each kind each day, rare ones, new ones, or a list of your own |
+| Also about | Squirrels, a low battery, a camera that is gone, an empty feeder, the recap, a full disk, a new version |
+| Quiet hours | A low battery and a lost camera come through at any time |
+| Webhooks | Discord, Slack, ntfy with pictures, or signed JSON for anything else |
+
+### The server
+
+| | |
+| --- | --- |
+| Runs anywhere | One Docker container, on a small computer too. SQLite, no other services |
+| Keeps itself up to date | Looks for a new version once a day, installs it if you want, and goes back if it does not stay up |
+| Home Assistant | An integration for HACS, a REST API, and MQTT discovery: motion, last bird, visits today, battery, solar, Wi-Fi, light, alarm and more. See [docs/HOME_ASSISTANT.md](docs/HOME_ASSISTANT.md) |
+| Remote access | With a password, through your own tunnel. Off until you turn it on |
+| Phone, tablet, desktop | Light and dark |
+
+More about most of these: [docs/EXTRAS.md](docs/EXTRAS.md), [docs/BIRD_ID.md](docs/BIRD_ID.md),
+[docs/CAMERA_CONNECTION.md](docs/CAMERA_CONNECTION.md), and for a camera that keeps its stock software,
+[docs/ZERO_FLASH_SDCARD.md](docs/ZERO_FLASH_SDCARD.md).
 
 ## Architecture
 

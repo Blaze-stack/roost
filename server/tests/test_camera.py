@@ -358,6 +358,25 @@ class TestControls(Base):
         self.order(done=f"{uid} failed: the camera program refused it")
         self.assertIn("refused", self.status()["control_error"])
 
+    def test_the_cameras_program_is_still_starting(self):
+        self.order()
+        self.press("audible_alarm")
+        uid = self.order().split()[0]
+        again = self.order(done=f"{uid} failed: the camera program does not answer", uptime=6)
+        self.assertEqual((again.split()[1], again.split()[0] != uid, self.status()["control_error"]), ("siren", True, ""))
+        self.order(done=f"{again.split()[0]} ok", uptime=9)
+        self.admin("/api/settings", {"pir": {"pirCooldown": "300s"}})
+        uid = self.order(uptime=6).split()[0]
+        self.assertEqual(self.order(done=f"{uid} failed: the camera program does not answer", uptime=6), "")
+        cam = self.state.camera
+        self.assertTrue(0 < cam.retry_settings - time.time() < 7)
+        self.assertEqual(cam.describe()["control_error"], "")
+        cam.retry_settings = 0
+        uid, what = self.order(uptime=12).split(" ", 1)
+        self.assertEqual(what, "set coolDownEnable=1,coolDownSec=300,sdRecordCooldownEnable=1,sdRecordCooldownSec=300")
+        self.order(done=f"{uid} failed: the camera program does not answer", uptime=90)
+        self.assertGreater(cam.retry_settings - time.time(), 200)
+
     def test_settings(self):
         self.order()
         self.admin("/api/settings", {"pir": {"pirSensitivity": "low", "pirRecordTime": "15s"}})
