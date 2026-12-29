@@ -63,6 +63,7 @@ and Roost tells you which one it was.
 | Names every visitor | A classifier for 964 kinds of birds runs on your server, without a graphics card and without sending anything away |
 | Every bird in a video | Two cardinals and a junco in one recording are counted as that |
 | Learns your birds | What you confirm teaches it. The page says how often it is right |
+| Birds you know | Tap what sets a bird apart, like a white feather, and name it. Roost looks for it on every later visit and asks "Is this Snowflake?" Each bird gets a page with its visits, hours and company |
 | Squirrel alarm | Label a squirrel, and Roost recognizes the next ones. It can switch on the light or sound the alarm. Chipmunks, raccoons, cats and others too |
 | Review | Confirm, correct or mark as empty, one by one or many at once. Names fill in as you type, so there is one spelling |
 | By day | Every day's visitors, filtered by bird |

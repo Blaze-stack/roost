@@ -101,6 +101,36 @@ class BirdNet:
         lo = total // 2
         return np.pad(x, ((0, 0), (lo, total - lo), (lo, total - lo), (0, 0)), constant_values=fill) if total else x
 
+    def map(self, image: np.ndarray, layers: tuple[int, ...]) -> list[np.ndarray]:
+        """What the network sees at every place of a picture of any size: after the given layers, rows x columns x channels.
+
+        The numbers are 0 to 255, as the network keeps them. See known.py."""
+        use = {i: n for n, (_, ins, *_) in enumerate(self.steps) for i in ins}
+        scale, zero = self.input
+        have, out = {self.first: (image[None].astype(np.float32) - zero) * scale}, []
+        with self.lock:
+            for n, (kind, ins, to, (scale, zero), more) in enumerate(self.steps[:max(layers) + 1]):
+                x = have[ins[0]]
+                if kind == ADD:
+                    y = x + have[ins[1]]
+                elif kind in (CONV, DEPTHWISE):
+                    w, stride = more["w"], more["stride"]
+                    k = w.shape[1]
+                    sides = [max((-(-m // stride) - 1) * stride + k - m, 0) for m in x.shape[1:3]]
+                    x = np.pad(x, ((0, 0), *((t // 2, t - t // 2) for t in sides), (0, 0)))
+                    a, b = ((m - k) // stride + 1 for m in x.shape[1:3])
+                    parts = [(i, j, x[:, i:i + (a - 1) * stride + 1:stride, j:j + (b - 1) * stride + 1:stride]) for i in range(k) for j in range(k)]
+                    y = sum(part * w[0, i, j] if kind == DEPTHWISE else part @ w[:, i, j].T for i, j, part in parts) + more["b"]
+                else:
+                    raise ValueError("that layer has no places")
+                kept = np.clip(np.rint(y / scale + zero), 0, 255)
+                have[to] = (kept - zero) * scale
+                if n in layers:
+                    out.append(kept[0].astype(np.uint8))
+                for i in [i for i in have if use.get(i, 1 << 30) <= n]:
+                    del have[i]
+        return out
+
     def scores(self, images: np.ndarray) -> np.ndarray:
         """images: N x 224 x 224 x 3, RGB, 0-255. Returns N x 965 probabilities."""
         return self.look(images)[0]

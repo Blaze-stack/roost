@@ -861,6 +861,21 @@ button.sd-card { width: 100%; text-align: left; font: inherit; color: inherit; c
 @media (max-width: 520px) { .emblems { grid-template-columns: repeat(2, 1fr); } }
 .life-head { display: flex; align-items: baseline; gap: 10px; margin: 2px 0 14px; }
 .life-head h3 { margin: 0; }
+/* Known birds: a spot on a picture, and "Is this it?" */
+.spot { position: relative; display: block; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 12px; background: var(--surface-3); }
+.spot img { position: absolute; display: block; max-width: none; height: auto; }
+.spot i, .tap i { position: absolute; width: 46px; height: 46px; margin: -23px 0 0 -23px; border-radius: 50%; border: 3px solid #fff; box-shadow: 0 0 0 2px rgba(0,0,0,.6), inset 0 0 0 2px rgba(0,0,0,.35); pointer-events: none; }
+.tap { position: relative; border-radius: 14px; overflow: hidden; cursor: crosshair; margin: 12px 0 16px; touch-action: manipulation; }
+.tap img { width: 100%; display: block; user-select: none; }
+.asks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 12px; margin: 14px 0; }
+.ask h3 { margin: 0 0 12px; }
+.ask-two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px; }
+.ask figure { margin: 0; }
+.ask figcaption { color: var(--muted); font-size: 12.5px; margin-top: 6px; overflow-wrap: anywhere; }
+.spots { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; }
+.kb-visit { display: grid; gap: 4px; align-content: start; font-size: 12.5px; color: var(--muted); }
+.kb-visit img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 12px; display: block; }
+.kb-visit .linkish { justify-self: start; }
 .life-photo { width: 100%; border-radius: 14px; display: block; margin-bottom: 14px; }
 .months { display: grid; grid-template-columns: repeat(12, 1fr); gap: 6px; height: 96px; margin: 6px 0 16px; }
 .months div { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); height: 100%; }

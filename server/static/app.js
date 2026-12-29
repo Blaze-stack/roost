@@ -345,6 +345,7 @@
     { id: "review", label: "Review" },
     { id: "gallery", label: "Gallery" },
     { id: "life", label: "Life List" },
+    { id: "known", label: "Known Birds" },
     { id: "patterns", label: "Patterns" },
     { id: "garden", label: "Garden" },
     { id: "dataset", label: "Dataset & Model" },
@@ -850,7 +851,7 @@
       const t = e.ts || e.time || e.timestamp || e.received;
       const detail = e.file || (e.species ? [e.species].concat(e.also || []).join(" + ") : "") || (e.battery != null ? "Battery " + e.battery + "%" : "") + (e.left != null ? (e.seed || "Seed") + ", about " + e.left + "% left" : "") + (e.did ? " · turned on the " + e.did : "") + (e.free_mb != null ? (e.free_mb / 1000).toFixed(1) + " GB left" : "");
       const ico = /pir|motion|bird|visit/.test(kind) ? "motion" : /clip/.test(kind) ? "videoSet" : /snapshot/.test(kind) ? "camera" : /batt|charg|solar/.test(kind) ? "battery" : "bell";
-      return '<div class="event-item"><div class="event-ico">' + icon(ico) + '</div><div><strong>' + esc(kind === "bird_seen" ? "Bird at the feeder" : kind === "animal_seen" ? "Not a bird" : kind === "feeder_quiet" ? "Is the feeder empty?" : kind === "feeder_low" ? "Time to refill the feeder" : kind === "disk_low" ? "The server's disk is almost full" : titleCase(kind)) + "</strong><span>" + esc(fmtTime(t)) + (detail ? " · " + esc(detail) : "") + "</span></div></div>";
+      return '<div class="event-item"><div class="event-ico">' + icon(ico) + '</div><div><strong>' + esc(kind === "bird_seen" ? "Bird at the feeder" : kind === "animal_seen" ? "Not a bird" : kind === "known_bird" ? "Is it back? Answer under Known Birds" : kind === "feeder_quiet" ? "Is the feeder empty?" : kind === "feeder_low" ? "Time to refill the feeder" : kind === "disk_low" ? "The server's disk is almost full" : titleCase(kind)) + "</strong><span>" + esc(fmtTime(t)) + (detail ? " · " + esc(detail) : "") + "</span></div></div>";
     }).join("") : '<div class="empty">' + icon("bell") + "<strong>No alerts yet</strong><span>Motion, snapshot, and clip events from the camera will appear here.</span></div>";
     openSheet({ title: "Notifications", drawer: true, body });
     store.set("alertsSeen", Date.now());
@@ -1636,6 +1637,7 @@
     if (sub === "review") await renderReview(body);
     else if (sub === "gallery") await renderGallery(body);
     else if (sub === "life") await renderLife(body);
+    else if (sub === "known") await renderKnown(body);
     else if (sub === "patterns") await renderPatterns(body);
     else if (sub === "garden") await renderGarden(body);
     else if (sub === "dataset") await renderDataset(body);
@@ -2080,12 +2082,14 @@
       '<div class="muted small">Visit #' + esc(v.id) + " · " + esc(fmtTime(v.time || v.ts)) + (conf != null && !v.empty ? " · " + conf + "% confidence" : "") + "</div>" +
       '<label class="field">Species<input id="lb-species" data-birds="one" placeholder="Start typing a species" value="' + esc(v.empty ? "" : v.species || "") + '"></label>' +
       alsoField(v, "lb-also") +
+      (!v.empty && v.species ? '<div id="lb-known"></div>' : "") +
       '<label class="field">Notes<textarea id="lb-notes" rows="3">' + esc(v.notes || "") + "</textarea></label>" +
       '<div class="review-actions"><button class="btn primary" data-lb="save" type="button">Save</button>' + (v.empty ? "" : '<button class="btn" data-lb="confirm" type="button">' + icon("check") + "Confirm</button>") + '' + (v.empty ? '<button class="btn" data-lb="reopen" type="button">Back to review</button>' : '<button class="btn" data-lb="empty" type="button">Mark empty</button>') + "</div>" +
       (v.clip_removed ? '<p class="muted small">Its clip was deleted ' + esc(fmtTime(v.clip_removed)) + ", as set under Birds > Settings.</p>" : "") +
       (v.clip_url ? '<a class="btn sm" href="' + esc(v.clip_url) + '" download>' + icon("download") + "Download clip</a>" : "") +
       (v.snapshot_url ? '<a class="btn sm" href="' + esc(v.snapshot_url) + '" download>' + icon("download") + "Download snapshot</a>" : "") +
       "</div>");
+    if (!v.empty && v.species) drawVisitKnown(v);
   }
 
   async function starVisit() {
@@ -2143,6 +2147,132 @@
         '<div class="row"><button class="btn primary" id="life-all" type="button">See all visits</button></div>' +
         '<p class="muted small">To choose the picture yourself, open a visit and give it a star.</p>',
       onMount: (el) => $("#life-all", el).addEventListener("click", () => { closeOverlay(); S.gallery.species = s.species; S.gallery.status = "birds"; S.gallery.q = ""; go("birds/gallery"); }) });
+  }
+
+  /* Birds that somebody knows by a mark. See known.py. */
+  const mayName = () => !S.auth.enabled || S.auth.role !== "viewer";
+  const knownKinds = (v) => [v.species].concat((v.also || []).map((b) => b.species));
+  /* A close-up of a picture around a spot, with a ring on it. */
+  function spotHtml(url, x, y, alt) {
+    const Z = 2.3, w = Z * 100, h = Z * 75; // how large the picture is in a frame of 4 to 3, in percent of its width and height
+    const left = Math.min(0, Math.max(100 - w, 50 - x * w)), top = Math.min(0, Math.max(100 - h, 50 - y * h));
+    return '<span class="spot"><img src="' + esc(url) + '" alt="' + esc(alt) + '" style="width:' + w + "%;left:" + left.toFixed(1) + "%;top:" + top.toFixed(1) + '%" decoding="async">' +
+      '<i style="left:' + (left + x * w).toFixed(1) + "%;top:" + (top + y * h).toFixed(1) + '%"></i></span>';
+  }
+  async function drawVisitKnown(v) {
+    const r = await api("/api/known?visit=" + v.id), box = $("#lb-known");
+    if (!box || !r.ok || !lightbox || lightbox.list[lightbox.index].id !== v.id) return;
+    const said = r.data.said, is = r.data.birds.filter((b) => said[b.id] === "yes"), maybe = r.data.birds.filter((b) => said[b.id] === "maybe");
+    box.innerHTML = (is.length ? '<div class="chips">' + is.map((b) => '<button class="chip on" data-bird="' + b.id + '" type="button">' + esc(b.name) + "</button>").join("") + "</div>" : "") +
+      maybe.map((b) => '<div class="row"><span class="grow">Is this ' + esc(b.name) + '?</span>' + (mayName() ? '<button class="btn sm primary" data-say="yes" data-of="' + b.id + '" type="button">Yes</button><button class="btn sm" data-say="no" data-of="' + b.id + '" type="button">No</button>' : "") + "</div>").join("") +
+      (mayName() && v.snapshot_url ? '<button class="btn sm" id="lb-i-know" type="button">' + icon("birds") + "I know this bird</button>" : "");
+    $$("[data-bird]", box).forEach((b) => b.addEventListener("click", () => openKnown(b.dataset.bird)));
+    $$("[data-say]", box).forEach((b) => b.addEventListener("click", async () => {
+      b.disabled = true;
+      const s = await api("/api/known/answer", { method: "POST", json: { id: Number(b.dataset.of), visit: v.id, answer: b.dataset.say } });
+      if (!s.ok) toast(s.error, true);
+      drawVisitKnown(v);
+    }));
+    if ($("#lb-i-know")) $("#lb-i-know").addEventListener("click", () => nameBird(v, r.data.birds.filter((b) => !said[b.id] || said[b.id] === "maybe")));
+  }
+  function nameBird(v, birds) {
+    let at = null;
+    const kinds = knownKinds(v), mine = birds.filter((b) => kinds.includes(b.species));
+    openSheet({ title: "I know this bird",
+      body: '<p class="muted">Tap the spot that sets this bird apart: a white feather, a bald patch, a band on its leg.</p>' +
+        '<div class="tap" id="kb-tap" tabindex="0" role="application" aria-label="Picture of the bird. Tap the mark, or move the ring with the arrow keys"><img src="' + esc(v.snapshot_url) + '" alt="' + esc(visitLabel(v)) + '" draggable="false"><i hidden></i></div>' +
+        '<div class="stack">' + (mine.length ? line("Which bird is it", selectHtml("kb-which", "", [["", "A new one"]].concat(mine.map((b) => [String(b.id), b.name])))) : "") +
+        '<div class="stack" id="kb-new"><label class="field">Its name<input id="kb-name" maxlength="40" placeholder="Patches" autocomplete="off"></label>' +
+          (kinds.length > 1 ? '<label class="field">Which of the birds' + selectHtml("kb-kind", kinds[0], kinds.map((k) => [k, k])) + "</label>" : "") +
+          '<label class="field">What to look for<input id="kb-mark" maxlength="120" placeholder="White feather on the left wing"></label></div></div>' +
+        '<p class="muted small">Pick something that lasts. A crest goes up and down with the bird\'s mood, and wet feathers look different.</p>',
+      foot: '<button class="btn" data-close type="button">Cancel</button><button class="btn primary" id="kb-save" type="button">Save</button>',
+      onMount: (el) => {
+        const tap = $("#kb-tap", el), ring = $("i", tap), which = $("#kb-which", el);
+        const put = (x, y) => { at = { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) }; ring.hidden = false; ring.style.left = at.x * 100 + "%"; ring.style.top = at.y * 100 + "%"; };
+        tap.addEventListener("click", (e) => { const b = tap.getBoundingClientRect(); put((e.clientX - b.left) / b.width, (e.clientY - b.top) / b.height); });
+        tap.addEventListener("keydown", (e) => {
+          const d = { ArrowLeft: [-0.02, 0], ArrowRight: [0.02, 0], ArrowUp: [0, -0.03], ArrowDown: [0, 0.03] }[e.key];
+          if (d) { e.preventDefault(); put((at ? at.x : 0.5) + d[0], (at ? at.y : 0.5) + d[1]); }
+        });
+        if (which) which.addEventListener("change", () => { $("#kb-new", el).hidden = !!which.value; });
+        $("#kb-save", el).addEventListener("click", async (e) => {
+          const old = which && which.value;
+          if (!at && !old) { toast("Tap the mark on the picture first", true); return; }
+          if (!old && !$("#kb-name", el).value.trim()) { toast("Give the bird a name", true); $("#kb-name", el).focus(); return; }
+          e.target.disabled = true; e.target.textContent = "Saving…";
+          const r = old ? await api("/api/known/spot", { method: "POST", json: { id: Number(old), visit: v.id, ...(at || {}) } })
+            : await api("/api/known", { method: "POST", json: { visit: v.id, name: $("#kb-name", el).value, mark: $("#kb-mark", el).value, species: $("#kb-kind", el) ? $("#kb-kind", el).value : v.species, ...at } });
+          if (!r.ok) { toast(r.error, true); e.target.disabled = false; e.target.textContent = "Save"; return; }
+          toast(old ? "Saved" : "Roost now looks for " + r.data.name);
+          openKnown(r.data.id, r);
+        });
+      } });
+  }
+  const askHtml = (q) => '<div class="card pad ask" data-ask="' + q.visit + '" data-of="' + q.bird + '"><h3>Is this ' + esc(q.name) + "?</h3>" +
+    '<div class="ask-two"><figure>' + spotHtml(q.picture, q.x, q.y, "The visit in question") + "<figcaption>" + esc(fmtTime(q.ts)) + "</figcaption></figure>" +
+      (q.known ? "<figure>" + spotHtml(q.known.picture, q.known.x, q.known.y, q.name) + "<figcaption>" + esc(q.name) + (q.mark ? ": " + esc(q.mark) : "") + "</figcaption></figure>" : "") + "</div>" +
+    (mayName() ? '<div class="row"><button class="btn primary" data-say="yes" type="button">Yes</button><button class="btn" data-say="no" type="button">No</button></div>' : "") + "</div>";
+  function wireAsks(root, then) {
+    $$("[data-say]", root).forEach((b) => b.addEventListener("click", async () => {
+      const card = b.closest("[data-ask]");
+      $$("button", card).forEach((x) => { x.disabled = true; });
+      const r = await api("/api/known/answer", { method: "POST", json: { id: Number(card.dataset.of), visit: Number(card.dataset.ask), answer: b.dataset.say } });
+      if (!r.ok) toast(r.error, true);
+      then(r.ok ? r : null);
+    }));
+  }
+  const workingNote = (n) => (n ? '<p class="muted small" role="status">Roost is looking through ' + n + (n === 1 ? " recording" : " recordings") + ". This takes about " + (n < 15 ? "a minute" : Math.ceil(n / 12) + " minutes") + ".</p>" : "");
+  async function renderKnown(body, quiet) {
+    if (!quiet) body.innerHTML = skeletonGrid(4);
+    const r = await api("/api/known");
+    if (!showing("birds", "known")) return;
+    if (!r.ok) return loadFailed(body, r);
+    const d = r.data;
+    body.innerHTML = d.birds.length ? workingNote(d.working) + (d.questions.length ? '<div class="asks">' + d.questions.slice(0, 4).map(askHtml).join("") + "</div>" : "") +
+        '<div class="visitor-grid">' + d.birds.map((b) => '<button class="media-card" data-bird="' + b.id + '" type="button"><div class="mc-img">' + (b.picture ? imgHtml(small(b.picture)) : icon("birds")) + (b.questions ? '<span class="pill accent">' + b.questions + (b.questions === 1 ? " question" : " questions") + "</span>" : "") + "</div>" +
+          '<div class="mc-body"><strong>' + esc(b.name) + "</strong><span>" + esc(b.species) + " · " + b.visits + (b.visits === 1 ? " visit" : " visits") + (b.last ? " · " + esc(ago(b.last)) : "") + "</span></div></button>").join("") + "</div>"
+      : '<div class="card"><div class="empty">' + icon("birds") + "<strong>Do you know one of your birds?</strong><span>Open a visit of a bird with something special about it, like a white feather, and press <b>I know this bird</b>. Roost then looks for it and asks you when it may be back.</span></div></div>";
+    $$("[data-bird]", body).forEach((b) => b.addEventListener("click", () => openKnown(b.dataset.bird)));
+    wireAsks(body, () => { if (showing("birds", "known")) renderKnown(body, true); });
+    if (d.working) setTimeout(() => { if (showing("birds", "known") && !$("[data-overlay]")) renderKnown(body, true); }, 8000);
+  }
+  async function openKnown(id, now) {
+    const r = now || await api("/api/known/bird?id=" + id);
+    if (!r.ok) { toast(r.error, true); return; }
+    const b = r.data, stat = (k, v) => '<div class="stat"><div class="k">' + k + '</div><div class="v sm">' + esc(v) + "</div></div>", peak = b.hours.indexOf(Math.max(...b.hours));
+    const mark = { good: ["check", "Its mark is easy to tell", "Hardly any other visit has a spot like it."],
+      weak: ["info", "Its mark is hard to tell", b.others + "% of the other visits have a spot like it, so expect some wrong questions. Marking it on another picture helps."],
+      usual: ["info", "Other birds look the same at that spot", b.others + "% of the other visits have a spot like it, so Roost does not ask about this bird. Open one of its visits and tap something only this bird has."],
+      waiting: ["info", b.working ? "Roost is getting to know it" : "Roost needs more visits", b.working ? "It is looking through " + b.working + " recordings. Come back in a few minutes." : "It takes " + b.need + " recorded visits of this kind of bird to know what is special about one. There are " + b.of + "."] }[b.mark_is];
+    const reload = (s) => { if (showing("birds", "known")) renderKnown($("#birds-body"), true); openKnown(b.id, s); };
+    openSheet({ title: b.name,
+      body: (b.picture ? '<img class="life-photo" src="' + esc(b.picture) + '" alt="' + esc(b.name) + '">' : "") + '<p class="muted">' + esc(b.species) + (b.mark ? ", " + esc(b.mark) : "") + "</p>" +
+        '<div class="today-strip">' + stat("Visits", b.visits) + stat("Days seen", b.days) + (b.first ? stat("First seen", fmtTime(b.first)) + stat("Last seen", fmtTime(b.last)) : "") + (b.visits > 2 ? stat("Busiest hour", new Date(2000, 0, 1, peak).toLocaleTimeString(undefined, { hour: "numeric" })) : "") + "</div>" +
+        '<div class="banner info">' + icon(mark[0]) + "<div><strong>" + esc(mark[1]) + "</strong><div>" + esc(mark[2]) + (b.right + b.wrong ? " Roost asked about it " + (b.right + b.wrong) + (b.right + b.wrong === 1 ? " time" : " times") + " and was right " + b.right + (b.right === 1 ? " time." : " times.") : "") + "</div></div></div>" +
+        (b.asking.length ? '<div class="asks">' + b.asking.slice(0, 2).map(askHtml).join("") + "</div>" : "") +
+        (b.company.length ? "<h4>Seen together with</h4><p>" + b.company.map((c) => esc(c[0]) + " (" + c[1] + ")").join(", ") + "</p>" : "") +
+        (b.marks.length ? '<h4>Its mark</h4><div class="spots">' + b.marks.map((m) => spotHtml(m.picture, m.x, m.y, "Its mark")).join("") + "</div>" : "") +
+        "<h4>Its visits</h4>" + '<div class="spots">' + b.all.map((v) => '<div class="kb-visit">' + (v.picture ? imgHtml(small(v.picture)) : icon("birds")) + "<span>" + esc(fmtTime(v.ts)) + "</span>" + (mayName() && b.visits > 1 ? '<button class="linkish small" data-not="' + v.id + '" type="button">Not this bird</button>' : "") + "</div>").join("") + "</div>" +
+        (mayName() ? '<h4>Change it</h4><div class="stack"><label class="field">Name<input id="kb-rename" maxlength="40" value="' + esc(b.name) + '"></label><label class="field">What to look for<input id="kb-remark" maxlength="120" value="' + esc(b.mark) + '"></label>' +
+          '<div class="row"><button class="btn" id="kb-change" type="button">Save</button><button class="btn danger" id="kb-forget" type="button">Forget this bird</button></div></div>' : ""),
+      onMount: (el) => {
+        wireAsks(el, (s) => reload(s));
+        $$("[data-not]", el).forEach((x) => x.addEventListener("click", async () => {
+          const s = await api("/api/known/answer", { method: "POST", json: { id: b.id, visit: Number(x.dataset.not), answer: "no" } });
+          if (!s.ok) toast(s.error, true); else reload(s);
+        }));
+        if (!$("#kb-change", el)) return;
+        $("#kb-change", el).addEventListener("click", async () => {
+          const s = await api("/api/known/change", { method: "POST", json: { id: b.id, name: $("#kb-rename", el).value, mark: $("#kb-remark", el).value } });
+          if (!s.ok) toast(s.error, true); else { toast("Saved"); reload(s); }
+        });
+        $("#kb-forget", el).addEventListener("click", async () => {
+          if (!await confirmDialog({ title: "Forget " + b.name + "?", message: "Its visits stay. What you marked and answered about it is deleted.", confirm: "Forget", danger: true })) return;
+          const s = await api("/api/known/forget", { method: "POST", json: { id: b.id } });
+          if (!s.ok) toast(s.error, true); else { toast("Forgotten"); if (showing("birds", "known")) renderKnown($("#birds-body"), true); }
+        });
+      } });
   }
 
   /* Squirrels and other animals. See animals.py. */

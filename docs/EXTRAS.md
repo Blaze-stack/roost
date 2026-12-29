@@ -68,6 +68,25 @@ Camera Settings > Indicator Light Settings. VicoHome's program has a switch for 
 does the same in the camera's memory after every start, so nothing is written to its flash. For a second at the start the
 light may still be on.
 
+## Birds you know
+
+Two healthy cardinals look the same, to people and to Roost. A bird with a lasting mark can be told apart: a white
+feather, a bald patch, a band on its leg, a damaged beak. Open a visit, press **I know this bird**, tap the mark and give
+the bird a name.
+
+Roost then looks through the latest 80 recordings of that kind of bird, and at every new one, for a spot that looks the
+same. It never decides by itself. It asks under Birds > Known Birds, with both pictures side by side. Every yes shows it
+the mark from one more side, every no makes it stricter. The bird's page says how often it was right, and tells you when
+too many other birds look the same at the spot you picked. It then does not ask at all.
+
+What does not work: a crest, which goes up and down with the bird's mood, wet feathers, and marks that are only in some
+light. Birds grow new feathers about once a year, so a mark in them can be gone after that. Tap it anew then. A mark on
+the left side is not seen while the bird shows its right side, so Roost misses some visits. You can add those yourself:
+open the visit, press **I know this bird** and pick its name.
+
+Looking at one recording takes the server a few seconds. It keeps up to about 100 MB for each kind of bird that you know
+one of.
+
 ## Squirrel alarm
 
 The bird classifier has never seen a squirrel, but it sees that two of them look alike. Label a visit **Squirrel** (or

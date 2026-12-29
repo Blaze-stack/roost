@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, urlparse
 from native_features import FEATURE_CATALOG, merge_settings
 from alerts import Alerts
 from animals import Animals, is_animal
+from known import Known
 from garden import Garden
 from updates import STAYED_UP, Updates
 from public_page import PublicPage
@@ -372,6 +373,7 @@ class State:
         self.movies = Movies(self)
         self.garden = Garden(self)
         self.animals = Animals(self)
+        self.known = Known(self)
         self.updates = Updates(self, SERVER_VERSION)
         self.public = PublicPage(self)
         self.told: collections.deque = collections.deque(maxlen=500)  # visits that had their alert
@@ -438,7 +440,7 @@ class State:
                 except Exception as exc:
                     print(f"roost: {name} failed: {exc!r}", flush=True)
         threading.Thread(target=self.shrink_all, daemon=True, name="roost-small").start()
-        for job in (("watching the cameras", 60, self.watch_cameras), ("the evening's recap", 300, self.movies.tick), ("the weather", 600, self.garden.tick), ("watching the disk", 600, self.watch_disk), ("learning from confirmed visits", 120, self.learn), ("checking for an update", 900, self.updates.tick)):
+        for job in (("watching the cameras", 60, self.watch_cameras), ("the evening's recap", 300, self.movies.tick), ("the weather", 600, self.garden.tick), ("watching the disk", 600, self.watch_disk), ("learning from confirmed visits", 120, self.learn), ("looking for known birds", 15, self.known.tick), ("checking for an update", 900, self.updates.tick)):
             threading.Thread(target=loop, args=job, daemon=True, name="roost-watch").start()
         proven = threading.Timer(STAYED_UP, self.updates.started)
         proven.daemon = True
@@ -1701,6 +1703,13 @@ EXTRAS = {
     ("POST", "/api/updates/install"): ("admin", lambda state, query, data: state.updates.install()),
     ("GET", "/api/animals"): ("viewer", lambda state, query, data: state.animals.describe()),
     ("POST", "/api/animals"): ("admin", lambda state, query, data: state.animals.save(data, write_json)),
+    ("GET", "/api/known"): ("viewer", lambda state, query, data: state.known.describe(query.get("visit"))),
+    ("GET", "/api/known/bird"): ("viewer", lambda state, query, data: state.known.describe_bird(query.get("id"))),
+    ("POST", "/api/known"): ("operator", lambda state, query, data: state.known.create(data)),
+    ("POST", "/api/known/spot"): ("operator", lambda state, query, data: state.known.spot(data)),
+    ("POST", "/api/known/answer"): ("operator", lambda state, query, data: state.known.answer(data)),
+    ("POST", "/api/known/change"): ("operator", lambda state, query, data: state.known.change(data)),
+    ("POST", "/api/known/forget"): ("operator", lambda state, query, data: state.known.forget(data)),
     ("GET", "/api/garden"): ("viewer", lambda state, query, data: state.garden.describe()),
     ("GET", "/api/garden/places"): ("admin", lambda state, query, data: state.garden.find(query.get("q", ""))),
     ("POST", "/api/garden"): ("admin", lambda state, query, data: state.garden.save(data, write_json)),
@@ -2668,7 +2677,7 @@ class Handler(BaseHTTPRequestHandler):
             parts = rel.split("/")
             # Only camera media is public through /media. Never expose the database,
             # settings, shares, or Home Assistant config (which holds secrets).
-            if len(parts) != 2 or parts[0] not in ("snapshots", "clips", "recaps", "timelapses") or parts[1].startswith(".") or not parts[1]:
+            if len(parts) != 2 or parts[0] not in ("snapshots", "clips", "recaps", "timelapses", "known") or parts[1].endswith(".frame") or parts[1].startswith(".") or not parts[1]:
                 self._json(404, {"error": "not found"})
                 return
             self._send_media(parts[0], parts[1])
